@@ -110,3 +110,52 @@ preparation has additional cost. Large-grid performance, extreme
 dynamic range, higher orders and sensitivity error bounds for general
 inputs remain unverified. The condition diagnostic describes the
 equilibrated Hessian, not parameter scaling or cancellation in a loss.
+
+## Neon R1 P3-D1 at 430ef46
+
+Run `cargo test --release --test cruise -- --nocapture` and
+`cargo test --lib wide` in addition to the CP-15 commands. Before
+the change, tests/cruise.rs sparse failed all three cases. On uniform
+rest-to-rest grids each left row bounds |u| by amax, and each interior
+left state has bounds [0,vmax²]. The first acceleration upper direction
+and unit losses on x[1] and u[0] gave the following results.
+
+| N | L (m) | vmax² | amax | μ (s) | equilibrated condition | new dx[1] | new dT |
+|---|---|---|---|---|---|---|---|
+|95|10|1|1|1e-4|4.64046|0.210450|−0.350687|
+|75|10|1|1|1e-5|2.65977|0.266657|−0.378403|
+|95|5|.25|2|1e-4|1.00184|0.105156|−0.070487|
+
+The first two JVPs failed during rescaling and the third during
+substitution. All six VJPs returned IllConditioned because the old
+wrapper mapped every factor error to that status. Factor range errors
+now map to Numerical. A forward Converged result above the derivative
+residual cap returns InsufficientAccuracy.
+
+The derivative path keeps a normalized binary64 mantissa with a separate
+integer exponent from contraction through equilibration, substitution,
+unscaling and final products. The cached pivots and multipliers are
+unchanged. Standalone LDLT remains strict. With A the equilibrated
+matrix, every row must satisfy |Az−b| ≤ 128ε (|A||z|+|b|) using
+the extended exponent. End conversion compares each rounded result
+to the retained value and requires absolute error ≤ ε times its group
+infinity norm. Groups are x, u, T, each row parameter column and fixed
+coordinates. This protects whole small groups and permits vanishing
+far tails. It gives no relative guarantee for a single tiny component
+within a group or subsequent amplification by external callers.
+A synthetic 2⁻¹²⁰⁰ intermediate recovered to 2⁻⁸⁰⁰ after unscaling,
+then to 1 after contraction. An isolated unexportable derivative,
+overflow, subnormal inputs and the existing ill-conditioned case fail.
+The extended exponent adds work per operation without changing linear
+complexity or significand precision. Cancellation and extreme ranges
+during forward assembly remain limitations.
+
+Across first, middle and last acceleration upper perturbations and
+h=1e-4, 1e-5, 1e-6, 54 independent forward solves (tolerance 1e-11)
+gave maximum absolute component discrepancy 1.925e-9 over x,u,T.
+Localized state and control losses differed by at most 3.345e-10,
+transpose mismatch 1.111e-16. Dense upper directions against time
+passed at 1e-11. Debug and release each passed 51 tests, including
+the range controls. Formatting, strict clippy, 17 Phase 0 tests,
+official TOPPRA, LP, LDLT, pivot and Phase 2–3 reference checks passed
+with saved outputs unchanged. No throughput or general error claim.

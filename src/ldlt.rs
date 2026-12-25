@@ -70,6 +70,10 @@ impl Ldlt {
         Ok(Self { diagonal, lower })
     }
 
+    pub(crate) fn multipliers(&self) -> &[f64] {
+        &self.lower
+    }
+
     pub fn pivots(&self) -> &[f64] {
         &self.diagonal
     }

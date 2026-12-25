@@ -1,11 +1,15 @@
 //! Implicit derivative of the stationary point at fixed grid and μ.
 use super::*;
+mod wide;
 use crate::grid::q;
+use wide::{Wide, export};
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
     Forward(Failure),
     NotConverged(Status),
+    /// Forward tolerance met, but the derivative residual limit was exceeded.
+    InsufficientAccuracy,
     Domain,
     Range,
 }
@@ -54,7 +58,10 @@ fn checked(v: f64) -> Result<f64, Error> {
 impl Grid {
     pub fn linearize(&self, options: Options) -> Result<Linearization<'_>, Error> {
         let p = self.barrier(options)?;
-        if p.status != Status::Converged || p.scaled_residual > Options::default().tolerance {
+        if p.scaled_residual > Options::default().tolerance && p.status == Status::Converged {
+            return Err(Error::InsufficientAccuracy);
+        }
+        if p.status != Status::Converged {
             return Err(Error::NotConverged(p.status));
         }
         let model = Problem::new(self).map_err(Failure::from)?;
@@ -159,11 +166,13 @@ impl Linearization<'_> {
             fixed: vec![0.; self.p.x.len()],
         }
     }
+    /// Export each of x, u and time with at most one binary64 epsilon
+    /// times its group peak in final conversion error.
     pub fn jvp(&self, d: &Parameters) -> Result<Profile, Error> {
         if d.fixed.len() != self.p.x.len() || d.rows.len() != self.blocks.len() {
             return Err(Error::Domain);
         }
-        let mut rhs = vec![0.; d.fixed.len()];
+        let mut rhs = vec![Wide::default(); d.fixed.len()];
         for (i, &v) in d.fixed.iter().enumerate() {
             checked(v)?;
             if v != 0. && !self.grid.fixed[i].is_some_and(|x| x > 0.) {
@@ -173,74 +182,81 @@ impl Linearization<'_> {
         for (block, row) in self.blocks.iter().zip(&d.rows) {
             for (k, m) in block.mixed.iter().enumerate() {
                 for (&a, &b) in m.iter().zip(row) {
-                    rhs[block.i + k] -= a * checked(b)?;
+                    rhs[block.i + k] = rhs[block.i + k] - Wide::of(checked(b)?) * a;
                 }
             }
         }
         for (i, c) in self.cross.iter().enumerate() {
             for k in 0..2 {
-                rhs[i + k] -= c[k] * d.fixed[i + 1 - k];
+                rhs[i + k] = rhs[i + k] - Wide::of(d.fixed[i + 1 - k]) * c[k];
             }
         }
-        let mut x = self.h.solve(&rhs)?.direction;
-        let mut seconds = 0.;
+        let mut x = self.h.sensitivity(&rhs)?;
+        let mut seconds = Wide::default();
         for (i, v) in x.iter_mut().enumerate() {
-            *v = checked(*v + d.fixed[i])?;
-            seconds += *v * self.time[i];
+            *v = *v + Wide::of(d.fixed[i]);
+            seconds = seconds + *v * self.time[i];
         }
-        let u = x
+        let u: Vec<_> = x
             .windows(2)
             .zip(&self.grid.spans)
-            .map(|(w, h)| checked((w[1] - w[0]) / h))
-            .collect::<Result<_, _>>()?;
+            .map(|(w, &h)| (w[1] - w[0]) / h)
+            .collect();
         Ok(Profile {
-            x,
-            u,
-            seconds: checked(seconds)?,
+            x: export(&x)?,
+            u: export(&u)?,
+            seconds: export(&[seconds])?[0],
         })
     }
-}
 
-impl Linearization<'_> {
     /// Pull back a scalar loss on (x,u,T). Locked coordinates return zero.
+    /// Final conversion is checked separately for each parameter column
+    /// and the prescribed-node vector, as for JVP.
     pub fn vjp(&self, loss: &Profile) -> Result<Parameters, Error> {
         let n = self.p.x.len();
         if loss.x.len() != n || loss.u.len() != n - 1 {
             return Err(Error::Domain);
         }
-        let mut rhs = loss.x.clone();
-        checked(loss.seconds)?;
-        for (r, &g) in rhs.iter_mut().zip(&self.time) {
-            *r = checked(checked(*r)? + loss.seconds * g)?;
+        let time = Wide::of(checked(loss.seconds)?);
+        let mut rhs = Vec::with_capacity(n);
+        for (&v, &g) in loss.x.iter().zip(&self.time) {
+            rhs.push(Wide::of(checked(v)?) + time * g);
         }
         for (i, (&w, &span)) in loss.u.iter().zip(&self.grid.spans).enumerate() {
-            let t = checked(checked(w)? / span)?;
-            rhs[i] = checked(rhs[i] - t)?;
-            rhs[i + 1] = checked(rhs[i + 1] + t)?;
+            let t = Wide::of(checked(w)?) / span;
+            rhs[i] = rhs[i] - t;
+            rhs[i + 1] = rhs[i + 1] + t;
         }
-        let mut out = self.zeros();
+        let mut fixed = vec![Wide::default(); n];
         for (i, f) in self.grid.fixed.iter().enumerate() {
             if let Some(x) = f {
                 if *x > 0. {
-                    out.fixed[i] = rhs[i];
+                    fixed[i] = rhs[i];
                 }
-                rhs[i] = 0.;
+                rhs[i] = Wide::default();
             }
         }
-        let lambda = self.h.solve(&rhs)?.direction;
-        for (b, row) in self.blocks.iter().zip(&mut out.rows) {
-            for (k, m) in b.mixed.iter().enumerate() {
-                for (r, &a) in row.iter_mut().zip(m) {
-                    *r = checked(*r - lambda[b.i + k] * a)?;
-                }
+        let lambda = self.h.sensitivity(&rhs)?;
+        let mut out = self.zeros();
+        for j in 0..4 {
+            let column: Vec<_> = self
+                .blocks
+                .iter()
+                .map(|b| {
+                    Wide::default() - lambda[b.i] * b.mixed[0][j] - lambda[b.i + 1] * b.mixed[1][j]
+                })
+                .collect();
+            for (row, v) in out.rows.iter_mut().zip(export(&column)?) {
+                row[j] = v;
             }
         }
         for (i, c) in self.cross.iter().enumerate() {
             for k in 0..2 {
-                let r = &mut out.fixed[i + 1 - k];
-                *r = checked(*r - lambda[i + k] * c[k])?;
+                let r = &mut fixed[i + 1 - k];
+                *r = *r - lambda[i + k] * c[k];
             }
         }
+        out.fixed = export(&fixed)?;
         Ok(out)
     }
 }

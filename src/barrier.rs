@@ -270,6 +270,13 @@ fn absmax(x: &[f64]) -> f64 {
     x.iter().fold(0f64, |m, v| m.max(v.abs()))
 }
 
+fn factor_failure(e: crate::ldlt::FactorError) -> Failure {
+    match e {
+        crate::ldlt::FactorError::Pivot(_) => Failure::IllConditioned,
+        _ => Failure::Numerical,
+    }
+}
+
 struct Equilibrated {
     scale: Vec<f64>,
     off: Vec<f64>,
@@ -288,7 +295,14 @@ impl Equilibrated {
             .enumerate()
             .map(|(i, e)| e / scale[i] / scale[i + 1])
             .collect();
-        let factor = Ldlt::factor(&vec![1.; n], &off).map_err(|_| Failure::IllConditioned)?;
+        if off
+            .iter()
+            .zip(&h.off)
+            .any(|(&v, &e)| e != 0. && !v.is_normal())
+        {
+            return Err(Failure::Numerical);
+        }
+        let factor = Ldlt::factor(&vec![1.; n], &off).map_err(factor_failure)?;
         // Signature transform gives a nonnegative inverse, so one signed
         // solve recovers its absolute row sums.
         let mut signs = vec![1.; n];
@@ -298,7 +312,7 @@ impl Equilibrated {
             let prev = if i == 0 { 0. } else { off[i - 1].abs() };
             norm = norm.max(1. + prev + e.abs());
         }
-        let condition = norm * absmax(&factor.solve(&signs).map_err(|_| Failure::IllConditioned)?);
+        let condition = norm * absmax(&factor.solve(&signs).map_err(factor_failure)?);
         if !condition.is_finite() || condition * f64::EPSILON > f64::EPSILON.sqrt() {
             return Err(Failure::IllConditioned);
         }
@@ -319,10 +333,7 @@ impl Equilibrated {
         if b.iter().zip(&rhs).any(|(&v, &r)| v != 0. && !r.is_normal()) {
             return Err(Failure::Numerical);
         }
-        let z = self
-            .factor
-            .solve(&rhs)
-            .map_err(|_| Failure::IllConditioned)?;
+        let z = self.factor.solve(&rhs).map_err(factor_failure)?;
         let mut residual = 0f64;
         for i in 0..n {
             let mut sum = z[i] - rhs[i];
