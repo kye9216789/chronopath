@@ -20,3 +20,21 @@ loss can produce Numerical. Joint and torque rows are checked at a pose.
 against q′=-2, q″=.75 and torque 3q̈+.5x+4. Maximum absolute torque
 difference 3.56e-15 N m, no acceptance mismatch. Tests include zero
 and negative tangents, incompatible signs, nonfinite and underflow cases.
+
+## CP-6 Adjacent constraints
+
+Grid nodes are strictly increasing metres. Prescribe squared speeds with
+Some(x), including isolated stops. Grid::expand restores fixed nodes in a
+free profile. Each interval has its own constant u=(right-left)/(2h).
+Add rows sampled at either endpoint explicitly. A left row has coefficients
+(b-a/(2h), a/(2h)), a right row (-a/(2h), b+a/(2h)). This models the
+same control on both sides of one interval, allowing control jumps between
+intervals. A fixed pair is checked directly. Adjacent prescribed zeros
+cannot traverse a positive step.
+
+`cargo test --test grid -- --nocapture` compares both forms on five stages
+from 1e-12 to 1 m with an internal stop, a=-1.75 and b=.3. Maximum
+absolute row error 1.12e-16 in row units. At h=1e-20 m and x=1 on both
+ends, the difference form preserves the state term 1 while the expanded
+coefficients lose it and return Numerical. Partial cancellation can still
+reduce accuracy. Grid inputs are interpreted as represented f64 values.
