@@ -6,9 +6,12 @@ pub enum Error {
     InvalidInput,
     Infeasible,
     Numerical,
+    /// Greedy trajectory has consecutive stops. Other trajectories may exist.
+    GreedyStop,
 }
 
 pub(crate) fn finite(x: f64) -> Result<f64, Error> {
     x.is_finite().then_some(x).ok_or(Error::Numerical)
 }
 pub mod grid;
+pub mod reachability;

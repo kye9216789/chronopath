@@ -91,10 +91,10 @@ impl Grid {
         let span = *self.spans.get(i).ok_or(Error::InvalidInput)?;
         let row = Row::new(row.a, row.b, row.bounds)?;
         let c = Adjacent { row, at, span };
-        if let (Some(l), Some(r)) = (self.fixed[i], self.fixed[i + 1]) {
-            if !row.bounds.contains(c.value(l, r)?) {
-                return Err(Error::Infeasible);
-            }
+        if let (Some(l), Some(r)) = (self.fixed[i], self.fixed[i + 1])
+            && !row.bounds.contains(c.value(l, r)?)
+        {
+            return Err(Error::Infeasible);
         }
         self.stages[i].push(c);
         Ok(())
