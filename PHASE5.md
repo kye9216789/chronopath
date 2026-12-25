@@ -517,3 +517,96 @@ No throughput guarantee. All ordinary lanes passed, μ=1e−6 still stalled
 large terms and downstream MPS arithmetic on subnormals remain limited.
 Ordinary output conversion can still return Numerical for a subnormal
 row component. No other GPU or release-wide matrix was tested.
+
+### CP-28 combined exponent stabilization after c4b7a59
+
+The mixed derivative uses the corrected slacks and the same polished
+LDLᵀ factors in both directions. A single lift chosen from the largest
+seed can erase a smaller sibling before assembly, and a finite RHS can
+overflow at a small pivot. The exceptional path keeps each nonzero
+intermediate as m·2^e with 1 ≤ |m| < 2 and a signed integer exponent.
+This includes the centered reciprocal difference, coefficient and bound
+terms, fixed-node coupling, triangular sweeps, pivot division, block
+residual and final contraction. Each pivot subtracts its own exponent.
+A common shift for the entire block would constrain unrelated components.
+Alignment rounds in FP32, so cancellation can still expose discarded
+bits. Only final conversion rounds to the subnormal grid or signals
+Numerical for overflow. Zero primal coefficients retain their derivatives.
+
+The ordinary path classifies saved factors once and checks seeds during
+packing. Its input window [2^-12,2^12) leaves room for products of seven
+factors, row summation and the residual. A failed residual or a nonzero
+step outside [2^-32,2^32] retries with extended exponents before writing
+any outputs. The condition gate, backward error test and forward polish
+remain in place. These are engineering guards, not a guarantee for every
+chain length, ill-conditioned cancellation or underflow in forward factors.
+
+#### Reproduction and sampled error
+
+Use the isolated Metal wheel recipe above and the Phase 7 SDK and linker.
+With single-threaded BLAS and OMP run the following in each environment.
+
+```sh
+"$VIRTUAL_ENV/bin/python" -I -B bindings/tests/identity.py "$D"/*.whl
+"$VIRTUAL_ENV/bin/python" -I -B validation/metal_exponents.py > "$D/products.jsonl"
+CP_RUST="$PWD/target/debug/examples/sensitivity" "$VIRTUAL_ENV/bin/python" -I -m pytest -qs bindings/tests
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 cargo run --release --locked --features metal --example metal_bench
+```
+
+M1 Pro, Python 3.12.9, NumPy 2.5.5, Torch 2.16.0 and JAX 0.12.2.
+The 373 scalar cases use quantized FP32 inputs, Decimal(185) stationarity
+and implicit differentiation, and CPU FP64 (maximum normal relative
+difference 1.04e-12). Both builds converged on all 373. Of the 372
+representable products per direction, c4b7a59 rejected 44 JVPs and 142
+VJPs and returned another 29 and 30 outside 1e-5 relative + 2^-149.
+The revision passed all 372 in each direction, including 14 JVPs and 30
+VJPs with subnormal components. Limit:-115 alone exceeded range
+(−6.568e38) and returned Numerical in both directions. The old isolation
+test now requires actual subnormal values at scales 2^114 and 2^127
+and still checks overflow at 2^-126 with weight 16.
+
+Maximum normal relative errors J/V were 2.85e-7/3.70e-7 against true
+re-solves, 1.80e-5/4.99e-5 at the rounded returned primal and
+2.85e-7/3.70e-7 after one reference Newton correction. Absolute maxima
+3.17e31/1.14e31 occurred at Limit:-114. Scalar equilibrated condition
+number is one even as H ranges from 1.88e-35 to 7.43e21. At spacing
+2^90 the relative 1/64 centered Metal re-solve gave 336.923828 versus
+Decimal secant 336.925229 and analytic 336.914946. Smaller steps lose
+resolution. Worst relative transpose discrepancy was 1.47e-4 on a
+4.52e-42 contraction. Stored subnormal rounding precedes contraction.
+
+All 372 raw MPS gradients matched Metal. Both amplified B3 chains rose
+from zero to 0.813797891 (reference 0.813798043). Downstream MPS
+arithmetic still flushed 14 subnormal B2 chains and 12 H2 chains using
+subnormal gradients, the latter losing up to 5.50e-37 despite a normal
+final reference. External tensor operations are outside the Metal solver.
+The tight sweep retained 3041/3041 representable controls (2.77e-7),
+222 forward stalls and 58 true overflows. All 2944 tiny-loss products
+passed including 1631 normal controls (1.85e-7). The existing weak lower
+exception remains 1e-4. The 12 earlier block regressions and the full
+99-test binding suite passed. No other GPU was tested.
+
+#### Paired samples in microseconds
+
+Saved-factor device J/V, 20 warmups and 101 pairs per process, ABBA
+with A=c4b7a59. Entries show both process medians to expose clock drift.
+
+| shape | A first | B first | B second | A last |
+|---|---:|---:|---:|---:|
+| 8×32 | 66/59 | 70/68 | 68/67 | 71/66 |
+| 16×32 | 114/98 | 118/106 | 115/105 | 128/105 |
+| 32×8 | 173/148 | 180/161 | 172/154 | 193/156 |
+| 64×128 | 420/337 | 398/356 | 398/357 | 753/581 |
+| 16×32 weak row | 155/108 | 165/140 | 163/139 | 438/302 |
+
+An ordinary-only diagnostic build passed all six saved shapes without
+extended solves. Caching classification and contracting the adjoint once
+before dividing by slacks reduced 16×32 candidate VJP from 121 to 105 µs
+in these runs. Weak rows cost more. Full setup/device forward/total
+(3 warm, 11 measured, paired process median averages) for 16×32 were
+9125/1267/9935 at fbf29b9, 9237/1231/9990 at c4b7a59 and
+8946/1295/9768 here. For 64×128 they were 153589/9208/156245,
+155443/9616/157675 and 154777/11122/156902. Forward includes the
+pre-existing polish and now classifies the factors. These variable clocks
+do not establish a speedup. Ordinary lanes passed and the benchmark's
+μ=1e-6 case still stalled 44/44 times.

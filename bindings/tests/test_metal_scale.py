@@ -133,7 +133,19 @@ def test_range_isolation():
     w = np.zeros((5, 6), dtype="f")
     w[:, -1] = [1, 1, 16, 1, 1]
     assert SPEC.solve(p).status == ("Converged",) * 5
-    assert SPEC.vjp(p, w).status == ("Ok", "Numerical", "Numerical", "Numerical", "Ok")
+    pull = SPEC.vjp(p, w)
+    assert pull.status == ("Ok", "Ok", "Numerical", "Ok", "Ok")
+    # Only lane 2 overflows. Require actual rounded subnormal tails on
+    # lanes 1 and 3, including their sign and the unaffected second row.
+    cpu = replace(SPEC, backend="cpu", tolerance=1e-12)
+    ref = cpu.vjp(p.astype(float), w.astype(float)).require()
+    assert np.max(abs(ref[2])) > np.finfo("f").max
+    keep = [0, 1, 3, 4]
+    np.testing.assert_allclose(pull.values[keep], ref[keep], rtol=1e-5, atol=2**-149)
+    assert np.all(
+        (abs(pull.values[[1, 3], 2]) > 0)
+        & (abs(pull.values[[1, 3], 2]) < np.finfo("f").tiny)
+    )
     v = np.zeros_like(p)
     v[:, 3] = p[:, 3]
     np.testing.assert_allclose(

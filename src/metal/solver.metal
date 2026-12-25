@@ -20,22 +20,51 @@ bool valid_slacks(float l,float h){
 void add_term(device Node& v,float g,float h){
     if (!v.fixed){ v.g+=g; v.scale+=abs(g); v.diag+=h; }
 }
-// Avoid subtracting two nearly equal rounded reciprocals. With opposite
-// bounds their sum is safe, and y can be evaluated before the ALU flushes it.
-// Away from the midpoint the direct difference is well conditioned.
-float reciprocal_gap(device Row &r,float y,float l,float h,float a,float b,bool lift){
-    if(lift)y=fma(r.a*0x1p96f,a,(r.b*0x1p96f)*b);
-    if(r.lo<=0 && r.hi>=0 && min(l,h)>=0.5f*max(l,h)){
-        float center=r.lo+r.hi;
-        if(lift)center*=0x1p96f;
-        // Halve first in the top binade so 2*y cannot overflow.
-        if(max(abs(y),abs(center))>=0x1p126f)
-            return ((y-0.5f*center)/max(l,h))/min(l,h)*2;
-        return ((y+(y-center))/max(l,h))/min(l,h);
-    }
-    return (1/h-1/l)*(lift?0x1p96f:1);
+// Extended range, binary32 precision. Each nonzero value is m*2^e,
+// 1 <= |m| < 2. Products and pivot divisions operate only on mantissas.
+// Align sums before rounding and defer IEEE range conversion to the ABI.
+struct Wide { float m; int e; };
+Wide wide(float x,int shift=0){
+    if(x==0)return {0,0};
+    uint bits=as_type<uint>(x);
+    return {as_type<float>((bits&0x807fffffu)|0x3f800000u),
+            int((bits>>23)&255)-127+shift};
 }
-
+Wide operator*(Wide a,Wide b){return wide(a.m*b.m,a.e+b.e);}
+Wide operator/(Wide a,Wide b){return wide(a.m/b.m,a.e-b.e);}
+Wide operator-(Wide a){return {-a.m,a.e};}
+Wide operator+(Wide a,Wide b){
+    if(!a.m)return b;
+    if(!b.m)return a;
+    if(a.e<b.e){Wide t=a;a=b;b=t;}
+    if(a.e-b.e>25)return a;
+    return wide(a.m+b.m*as_type<float>(uint(127+b.e-a.e)<<23),a.e);
+}
+Wide operator-(Wide a,Wide b){return a+(-b);}
+float rounded(Wide a){
+    if(!a.m || a.e < -150)return 0;
+    if(a.e>127)return INFINITY;
+    if(a.e>=-126)return a.m*as_type<float>(uint(a.e+127)<<23);
+    uint units=uint(rint(abs(a.m)*as_type<float>(uint(a.e+276)<<23)));
+    return as_type<float>((as_type<uint>(a.m)&0x80000000u)|units);
+}
+// A product row has no spare word. The low 11 bits select the
+// endpoint, the remaining exact integer bits encode a signed shift.
+bool modest(float x){return x==0 || (abs(x)>=0x1p-12f && abs(x)<0x1p12f);}
+float reciprocal_gap(device Row &r,float y,float l,float h,float a,float b){
+    bool centered=r.lo<=0 && r.hi>=0 && min(l,h)>=0.5f*max(l,h);
+    float center=r.lo+r.hi;
+    if(modest(r.a)&&modest(r.b)&&modest(a)&&modest(b)&&modest(l)&&modest(h)){
+        return centered ? ((y+(y-center))/max(l,h))/min(l,h) : 1/h-1/l;
+    }
+    Wide z;
+    if(centered){
+        Wide value=wide(r.a)*wide(a)+wide(r.b)*wide(b);
+        z=(value+value-wide(center))/wide(l)/wide(h);
+    }else z=wide(1)/wide(h)-wide(1)/wide(l);
+    r.endpoint+=float((z.e+1024)*2048);
+    return z.m;
+}
 // Reuse the eight floats of each forward row once Newton has converged.
 // The last correction can be below one ulp of x yet appreciable relative
 // to an active slack. Apply it directly to both slacks and update their
@@ -79,8 +108,7 @@ bool assemble(device Node *v,device Row *rows,uint n,uint m,float mu,thread floa
             l+=shift;h-=shift;
             float a=((v[i+1].trial-v[i].trial)+(dx.y-dx.x))/v[i].span;
             float b=v[i+(uint(r.endpoint)&1)].x;
-            bool weak=max(abs(r.left_d),abs(r.right_d))<0x1p-64f;
-            float gap=reciprocal_gap(r,y+shift,l,h,a,b,weak);
+            float gap=reciprocal_gap(r,y+shift,l,h,a,b);
             r.a=a;r.b=gap;r.lo=l;r.hi=h;
         }
         if(!valid_slacks(l,h))return false;
@@ -148,6 +176,25 @@ bool search(device Node *v,device Row *rows,uint n,uint m,float mu,float alpha){
     }
     return slope<0 && isfinite(change) && change<=1e-4f*slope;
 }
+// Classify the immutable factors once. A negative stored barrier marks
+// an exceptional lane after convergence. The host retains the original mu.
+bool ordinary_factors(device Node *v,device ProductRow *rows,uint n,uint m,float mu){
+    // Seven factors of at most 12 exponent bits plus 13 bits for
+    // row accumulation leave room for the residual. Retry from intact
+    // inputs before contracting any solution outside the output budget.
+    bool fast=modest(mu);
+    for(uint i=0;i<n;i++){
+        fast=fast && modest(v[i].span) && modest(v[i].x) && modest(v[i].time)
+             && (v[i].pivot>=0x1p-20f && v[i].pivot<=0x1p32f) && modest(v[i].lower);
+    }
+    for(uint j=0;j<m && fast;j++){
+        device ProductRow &r=rows[j];
+        fast=r.endpoint<2048 && modest(r.scale) && modest(r.slope) && modest(r.gap)
+            && modest(r.l) && modest(r.h) && modest(r.left_d) && modest(r.right_d);
+    }
+    return fast;
+}
+
 kernel void forward(device float *state [[buffer(0)]],device float *output [[buffer(1)]],
                     constant Params& p [[buffer(2)]],uint lane [[thread_position_in_grid]]){
     device float *s=state+lane*p.stride,*out=output+lane*p.width;
@@ -179,6 +226,7 @@ kernel void forward(device float *state [[buffer(0)]],device float *output [[buf
                 v[i].x+=v[i].step;
             }
             if(!assemble(v,rows,n,m,mu,t,true)||!factor(v,n))out[0]=2;
+            else if(!ordinary_factors(v,(device ProductRow *)rows,n,m,mu))s[0]=-mu;
             return;
         }
         solve(v,n);
@@ -192,11 +240,6 @@ kernel void forward(device float *state [[buffer(0)]],device float *output [[buf
     out[0]=4;
 }
 
-// Mixed free/fixed time curvature. Stops have no tangent.
-float cross_time(device Node *v,uint i){
-    float a=sqrt(v[i].x),b=sqrt(v[i+1].x),s=a+b;
-    return a*b>0 ? 0.5f*v[i].span/s/s/s/a/b : 0;
-}
 bool conditioned(device Node *v,uint n){
     float sign=1,norm=0,inv=0;
     for(uint i=0;i<n;i++){
@@ -219,6 +262,7 @@ bool checked_solve(device Node *v,uint n){
     solve(v,n);
     float err=0,size=0;
     for(uint i=0;i<n;i++){
+        if(v[i].step && (abs(v[i].step)<0x1p-32f || abs(v[i].step)>0x1p32f))return false;
         float t=v[i].diag*v[i].step,b=v[i].trial;
         float z=t-b,d=abs(t)+abs(b);
         if(i){float a=v[i-1].off*v[i-1].step;z+=a;d+=abs(a);}
@@ -237,246 +281,179 @@ bool checked_solve(device Node *v,uint n){
     return err<=1.526e-5f*size;
 }
 
-// Restore after applying the row scale. A lifted value below 2^-30
-// represents an IEEE subnormal. Store its bits without using FTZ arithmetic.
-float add_loss(float previous,float raw,float scale){
-    float value=raw*scale;
-    if(!isfinite(value))return previous+(raw*0x1p-96f)*scale;
-    if(abs(value)>=0x1p31f || abs(previous)>=0x1p31f)
-        return previous+value*0x1p-96f;
-    // A preceding weak-row pass may itself have stored a subnormal.
-    // Decode its bits before the ALU can flush it on the next addition.
-    uint bits=as_type<uint>(previous),mag=bits&0x7fffffffu;
-    float prior=mag<0x800000u ? float(mag)*((bits>>31)?-0x1p-53f:0x1p-53f)
-                               : previous*0x1p96f;
-    value+=prior;
-    if(value==0 || abs(value)>=0x1p-30f)return value*0x1p-96f;
-    float units=rint(abs(value)*0x1p53f);
-    return as_type<float>((as_type<uint>(value)&0x80000000u)|uint(units));
-}
+template<typename T> T number(float x);
+template<> float number<float>(float x){return x;}
+template<> Wide number<Wide>(float x){return wide(x);}
+float rounded(float x){return x;}
+void save(device Node &p,float z){p.step=z;}
+void save(device Node &p,Wide z){p.step=z.m;p.scale=float(z.e);}
+template<typename T> T current(device Node &p);
+template<> float current<float>(device Node &p){return p.step;}
+template<> Wide current<Wide>(device Node &p){return {p.step,int(p.scale)};}
+Wide magnitude(Wide a){return {abs(a.m),a.e};}
+Wide bigger(Wide a,Wide b){return (a-b).m>0?a:b;}
 
-float2 row_rhs(float4 seed,float a,float b,float span,uint right,
-               float2 low,float2 high,float l,float h,float mu,float gap){
-    float dy=seed.x*a+seed.y*b;
-    float2 dd=float2(-seed.x,seed.x)/span;
-    dd[right]+=seed.y;
-    // An uncoupled endpoint contributes exactly zero even if the
-    // opposite endpoint needs the overflow retry.
-    float2 curvature=low*((dy-seed.z)/l)+high*((dy-seed.w)/h);
-    return mu*(select(curvature,float2(0), (low==0)&(high==0))+dd*gap);
-}
-
-// Split only when both extremes are present. The two solves use the
-// same factors. A large cotangent (even on another block) must not
-// prevent a tiny one from being lifted before assembly and division.
-float loss_component(float value,bool split,bool tiny){
-    if(split && (abs(value)<0x1p-32f)!=tiny)return 0;
-    return tiny ? value*0x1p96f : value;
-}
-
-bool pullback(device Node *v,device ProductRow *rows,uint n,uint m,float mu,
-              device float *f,device float *dr,device float *x,device float *u,float mode){
-    bool split=mode==4;
-    for(uint pass=0;pass<=uint(split);pass++){
-        bool tiny=mode==3 || pass==1;
-        float time=loss_component(u[n-1],split,tiny);
-        for(uint i=0;i<n;i++){
-            float b=loss_component(x[i],split,tiny)+time*v[i].time;
-            if(i)b+=loss_component(u[i-1],split,tiny)/v[i-1].span;
-            if(i+1<n)b-=loss_component(u[i],split,tiny)/v[i].span;
-            // Forward gradient storage is scratch after factorization.
-            if(v[i].fixed && v[i].x>0)v[i].g=b;
-            v[i].step=v[i].fixed?0:b;
+bool extended_solve(device Node *v,uint n){
+    for(uint i=0;i<n;i++){
+        device Node &p=v[i];
+        p.g=p.step;p.trial=p.scale;
+        if(i)save(p,current<Wide>(p)-wide(p.lower)*current<Wide>(v[i-1]));
+    }
+    for(uint i=0;i<n;i++)save(v[i],current<Wide>(v[i])/wide(v[i].pivot));
+    for(uint i=n-1;i>0;i--)
+        save(v[i-1],current<Wide>(v[i-1])-wide(v[i].lower)*current<Wide>(v[i]));
+    Wide err=wide(0),size=wide(0);
+    for(uint i=0;i<n;i++){
+        device Node &p=v[i];
+        Wide t=wide(p.diag)*current<Wide>(p),b={p.g,int(p.trial)};
+        Wide z=t-b,d=magnitude(t)+magnitude(b);
+        if(i){
+            Wide a=wide(v[i-1].off)*current<Wide>(v[i-1]);
+            z=z+a;d=d+magnitude(a);
         }
-        if(!checked_solve(v,n))return false;
-        for(uint j=0;j<m;j++){
-            device ProductRow &r=rows[j];
-            uint i=uint(r.endpoint)>>1,right=uint(r.endpoint)&1;
-            float l=r.l,h=r.h,span=v[i].span,a=r.slope,b=v[i+right].x;
-            float2 d=float2(r.left_d,r.right_d),low=d/l,high=d/h;
-            float2 step=float2(v[i].step,v[i+1].step);
-            // Weak rows can lose both the value and the contraction even
-            // with ordinary loss weights. Lift the row independently.
-            bool weak=max(abs(d.x),abs(d.y))<0x1p-64f;
-            float gap=r.gap;
-            float cross=(mu*low.x)*low.y+(mu*high.x)*high.y;
-            if(weak){
-                low=(d*0x1p96f)/l;
-                high=(d*0x1p96f)/h;
-            }
-            // Cancel the row lift before contracting a large adjoint.
-            bool lifted=weak && all(abs(step)<0x1p16f);
-            float2 weight=weak && !lifted ? step*0x1p-96f : step;
-            float dl=mu*dot(weight,low)/l,dh=mu*dot(weight,high)/h;
-            float2 dd=float2((weight.y-weight.x)/span,weight[right]);
-            float4 raw=float4(-(dl+dh)*float2(a,b)-mu*gap*dd,dl,dh);
-            if(!tiny && !lifted){
-                float4 grad=raw*r.scale;
-                if(any((raw!=0) & (grad==0)))return false;
-                for(uint t=0;t<4;t++)dr[4*j+t]=grad[t];
-            }else{
-                for(uint t=0;t<4;t++){
-                    uint index=4*j+t;
-                    float scale=r.scale;
-                    if(tiny && lifted){
-                        if(scale>=0x1p-30f)scale*=0x1p-96f;
-                        else raw[t]*=0x1p-96f;
-                    }
-                    dr[index]=add_loss(dr[index],raw[t],scale);
-                }
-            }
-            if(v[i].fixed && v[i].x>0)v[i].g-=step.y*cross;
-            if(v[i+1].fixed && v[i+1].x>0)v[i+1].g-=step.x*cross;
+        if(i+1<n){
+            Wide a=wide(p.off)*current<Wide>(v[i+1]);
+            z=z+a;d=d+magnitude(a);
         }
-        for(uint i=0;i<n;i++){
-            if(!v[i].fixed || v[i].x==0)continue;
-            float g=v[i].g;
-            if(i)g-=cross_time(v,i-1)*v[i-1].step;
-            if(i+1<n)g-=cross_time(v,i)*v[i+1].step;
-            f[i]=tiny ? add_loss(f[i],g,1) : g;
+        err=bigger(err,magnitude(z));size=bigger(size,d);
+        if(p.off==0){
+            if((err-wide(1.526e-5f)*size).m>0)return false;
+            err=size=wide(0);
         }
     }
     return true;
 }
 
-// Accumulate moving endpoints in the same units as large row directions.
-void fixed_rhs(float cross,float seed,thread float &rhs,device float &heavy,thread bool &large){
-    float term=cross*seed;
-    if(abs(term)<0x1p108f)rhs-=term;
-    else{
-        heavy-=cross*(seed*0x1p-96f);
-        large=true;
+template<typename T> T mixed_time(device Node *v,uint i){
+    float a=sqrt(v[i].x),b=sqrt(v[i+1].x),s=a+b;
+    if(!a || !b)return number<T>(0);
+    return number<T>(v[i].span)/number<T>(2)/number<T>(s)/number<T>(s)/
+           number<T>(s)/number<T>(a)/number<T>(b);
+}
+template<typename T> T gap(device ProductRow &r);
+template<> float gap<float>(device ProductRow &r){return r.gap;}
+template<> Wide gap<Wide>(device ProductRow &r){
+    int code=int(r.endpoint)>>11;
+    return wide(r.gap,code?code-1024:0);
+}
+
+// Both directions use the same mixed columns. In particular, varying a
+// zero primal coefficient still differentiates the row's spatial gradient.
+template<typename T,bool extended>
+bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
+             device float *f,device float *dr,device float *x,device float *u,bool reverse){
+    T zero=number<T>(0),mu=number<T>(barrier);
+    for(uint i=0;i<n;i++){
+        T rhs=zero;
+        if(reverse){
+            rhs=number<T>(x[i])+number<T>(u[n-1])*number<T>(v[i].time);
+            if(i)rhs=rhs+number<T>(u[i-1])/number<T>(v[i-1].span);
+            if(i+1<n)rhs=rhs-number<T>(u[i])/number<T>(v[i].span);
+        }else if(!v[i].fixed){
+            if(i && f[i-1])rhs=rhs-mixed_time<T>(v,i-1)*number<T>(f[i-1]);
+            if(i+1<n && f[i+1])rhs=rhs-mixed_time<T>(v,i)*number<T>(f[i+1]);
+        }
+        save(v[i],v[i].fixed?zero:rhs);
     }
+    for(uint pass=0;pass<2;pass++){
+        if(bool(pass)==reverse){
+            for(uint j=0;j<m;j++){
+                device ProductRow &r=rows[j];
+                uint i=(uint(r.endpoint)&2047)>>1,right=uint(r.endpoint)&1;
+                T l=number<T>(r.l),h=number<T>(r.h),span=number<T>(v[i].span);
+                T a=number<T>(r.slope),b=number<T>(v[i+right].x),scale=number<T>(r.scale);
+                T d[2]={number<T>(r.left_d),number<T>(r.right_d)};
+                T z=mu*gap<T>(r),lo=zero,hi=zero,da=zero,db=zero;
+                device float *row=dr+4*j;
+                if(reverse){
+                    // A fixed slot accumulates parameter gradients and
+                    // never participates in the free adjoint contraction.
+                    T left=v[i].fixed?zero:current<T>(v[i]);
+                    T right_step=v[i+1].fixed?zero:current<T>(v[i+1]);
+                    T q=mu*(left*d[0]+right_step*d[1]);
+                    lo=q/l/l;hi=q/h/h;
+                    da=(right_step-left)/span;
+                    db=right?right_step:left;
+                    row[0]=rounded(-scale*((lo+hi)*a+z*da));
+                    row[1]=rounded(-scale*((lo+hi)*b+z*db));
+                    row[2]=rounded(scale*lo);row[3]=rounded(scale*hi);
+                    if(v[i].fixed!=v[i+1].fixed){
+                        uint k=v[i].fixed?0:1;
+                        device Node &p=v[i+k];
+                        if(p.x){
+                            T cross=mu*d[0]*d[1]/l/l+mu*d[0]*d[1]/h/h;
+                            save(p,current<T>(p)-cross*(k?left:right_step));
+                        }
+                    }
+                }else{
+                    da=number<T>(row[0]);db=number<T>(row[1]);
+                    T dy=da*a+db*b;
+                    lo=mu*(dy-number<T>(row[2]))/l/l;
+                    hi=mu*(dy-number<T>(row[3]))/h/h;
+                    for(uint k=0;k<2;k++){
+                        device Node &p=v[i+k];
+                        if(p.fixed)continue;
+                        uint other=i+1-k;
+                        T dd=(k?da:-da)/span;
+                        if(k==right)dd=dd+db;
+                        T rhs=current<T>(p)-scale*((lo+hi)*d[k]+z*dd);
+                        if(f[other]){
+                            T cross=mu*d[0]*d[1]/l/l+mu*d[0]*d[1]/h/h;
+                            rhs=rhs-cross*number<T>(f[other]);
+                        }
+                        save(p,rhs);
+                    }
+                }
+            }
+        }
+        if(pass==0){
+            if(!(extended?extended_solve(v,n):checked_solve(v,n)))return false;
+        }
+    }
+    T dt=zero,prev=zero;
+    for(uint i=0;i<n;i++){
+        T y=current<T>(v[i]);
+        if(reverse){
+            if(!v[i].fixed || !v[i].x)continue;
+            y=y+number<T>(x[i])+number<T>(u[n-1])*number<T>(v[i].time);
+            if(i){
+                y=y+number<T>(u[i-1])/number<T>(v[i-1].span);
+                if(!v[i-1].fixed)y=y-mixed_time<T>(v,i-1)*current<T>(v[i-1]);
+            }
+            if(i+1<n){
+                y=y-number<T>(u[i])/number<T>(v[i].span);
+                if(!v[i+1].fixed)y=y-mixed_time<T>(v,i)*current<T>(v[i+1]);
+            }
+            f[i]=rounded(y);
+        }else{
+            y=y+number<T>(f[i]);
+            x[i]=rounded(y);dt=dt+number<T>(v[i].time)*y;
+            if(i)u[i-1]=rounded((y-prev)/number<T>(v[i-1].span));
+            prev=y;
+        }
+    }
+    if(!reverse)u[n-1]=rounded(dt);
+    return true;
 }
 
 kernel void products(device float *state [[buffer(0)]],device float *output [[buffer(1)]],
                      constant Params& p [[buffer(2)]],uint lane [[thread_position_in_grid]]){
     device float *s=state+lane*p.stride,*io=output+lane*p.width;
     if(io[0]==0)return;
-    float mode=io[0];
+    bool ordinary=io[0]>0,reverse=abs(io[0])==2;
     io[0]=-1;
-    uint n=p.n,m=uint(s[1]);float mu=s[0];
+    uint n=p.n,m=uint(s[1]);float mu=abs(s[0]);
     device Node *v=(device Node *)(s+2);
     device ProductRow *rows=(device ProductRow *)(v+n);
     device float *f=io+1,*dr=f+n,*x=io+p.width-2*n,*u=x+n;
-    // Only a successful final assemble can supply a product lane. It
-    // checked and saved the corrected slacks. Products never change
-    // x or the rows, so both directions reuse that finite-slack invariant.
     if(!conditioned(v,n)){io[0]=-2;return;}
-    if(mode>=2){
-        if(pullback(v,rows,n,m,mu,f,dr,x,u,mode))io[0]=1;
-        return;
-    }
-    bool large=false,small=false;
-    for(uint i=0;i<n;i++){
-        float b=0;
+    bool fast=s[0]>0 && ordinary;
+    if(!reverse)for(uint i=0;i<n;i++)
         if(f[i]!=0 && (!v[i].fixed || v[i].x==0))return;
-        if(!v[i].fixed && i && f[i-1]!=0)fixed_rhs(cross_time(v,i-1),f[i-1],b,x[i],large);
-        if(!v[i].fixed && i+1<n && f[i+1]!=0)fixed_rhs(cross_time(v,i),f[i+1],b,x[i],large);
-        v[i].g=0;
-        v[i].step=v[i].fixed?0:b;
+    if(fast){
+        bool ok=reverse?product<float,false>(v,rows,n,m,mu,f,dr,x,u,true)
+                       :product<float,false>(v,rows,n,m,mu,f,dr,x,u,false);
+        if(ok){io[0]=1;return;}
     }
-    for(uint j=0;j<m;j++){
-        device ProductRow &r=rows[j];
-        uint i=uint(r.endpoint)>>1,right=uint(r.endpoint)&1;
-        float l=r.l,h=r.h,span=v[i].span,a=r.slope,b=v[i+right].x;
-        float2 d=float2(r.left_d,r.right_d),low=d/l,high=d/h;
-        float cross=(mu*low.x)*low.y+(mu*high.x)*high.y;
-        float4 input=float4(dr[4*j],dr[4*j+1],dr[4*j+2],dr[4*j+3]);
-        // b multiplies a prescribed zero at a stop. Discard this exact
-        // null column before unit conversion can turn it into Inf * 0.
-        if(b==0)input.y=0;
-        bool weak=max(abs(d.x),abs(d.y))<0x1p-64f;
-        float gap=r.gap;
-        if(weak){
-            low=(d*0x1p96f)/l;
-            high=(d*0x1p96f)/h;
-        }
-        float4 seed=input*r.scale;
-        bool lift=weak;
-        if(weak && any(abs(seed)>=0x1p16f)){
-            seed=r.scale>1 ? input*(r.scale*0x1p-96f) : seed*0x1p-96f;
-            lift=false;
-        }else if(!weak && all(abs(seed)<0x1p-64f) && any(input!=0)){
-            seed=r.scale>1 ? seed*0x1p96f : input*(r.scale*0x1p96f);
-            lift=true;
-        }
-        if(any((input!=0) & (seed==0)))return;
-        float2 rhs=row_rhs(seed,a,b,span,right,low,high,l,h,mu,gap);
-        if(lift){
-            // Keep tiny solutions lifted through differencing and time
-            // contraction. A large tangent on a weak row may already
-            // produce an ordinary result.
-            for(uint k=0;k<2;k++){
-                if(v[i+k].fixed)continue;
-                if(abs(rhs[k])<0x1p32f){
-                    v[i+k].g-=rhs[k];
-                    small=true;
-                    rhs[k]=0;
-                }else rhs[k]*=0x1p-96f;
-            }
-        }
-        // The mixed derivative can amplify even a modest seed by two
-        // inverse slacks. Route by the actual RHS, leaving 20 bits for
-        // summation (<=8192 rows) and the residual. On overflow recompute
-        // in smaller units, before multiplying by the row scale.
-        bool2 big=!(abs(rhs)<0x1p108f);
-        if(any(big)){
-            large=true;
-            // A shift of 96 leaves the smallest routed magnitude at
-            // 2^12, with headroom for both curvature and accumulation.
-            float2 scaled=rhs*0x1p-96f;
-            if(!all(isfinite(rhs))){
-                float4 heavy=!weak && r.scale>1 ? input*(r.scale*0x1p-96f) : seed*0x1p-96f;
-                scaled=row_rhs(heavy,a,b,span,right,low,high,l,h,mu,gap);
-            }
-            // The zeroed output slots hold a separate RHS. Never shrink
-            // the other endpoint, other rows or prescribed directions.
-            for(uint k=0;k<2;k++){
-                if(!big[k] || v[i+k].fixed)continue;
-                if(!isfinite(scaled[k]) || scaled[k]==0)return;
-                x[i+k]-=scaled[k];
-                rhs[k]=0;
-            }
-        }
-        for(uint k=0;k<2;k++){
-            if(v[i+k].fixed)continue;
-            v[i+k].step-=rhs[k];
-            uint z=i+1-k;
-            if(f[z]!=0){
-                float b0=v[i+k].step;
-                fixed_rhs(cross,f[z],b0,x[i+k],large);
-                v[i+k].step=b0;
-            }
-        }
-    }
-    if(!checked_solve(v,n))return;
-    if(large){
-        for(uint i=0;i<n;i++){
-            float ordinary=v[i].step;
-            v[i].step=x[i];
-            x[i]=ordinary;
-        }
-        if(!checked_solve(v,n))return;
-        for(uint i=0;i<n;i++)v[i].step=x[i]+v[i].step*0x1p96f;
-    }
-    float dt=0;
-    for(uint i=0;i<n;i++){
-        x[i]=v[i].step+f[i];dt+=v[i].time*x[i];
-        if(i)u[i-1]=(x[i]-x[i-1])/v[i-1].span;
-    }
-    u[n-1]=dt;
-    if(small){
-        for(uint i=0;i<n;i++)v[i].step=v[i].g;
-        if(!checked_solve(v,n))return;
-        float time=0;
-        for(uint i=0;i<n;i++){
-            float dx=v[i].step;
-            x[i]=add_loss(x[i],dx,1);
-            time+=v[i].time*dx;
-            if(i)u[i-1]=add_loss(u[i-1],(dx-v[i-1].step)/v[i-1].span,1);
-        }
-        u[n-1]=add_loss(dt,time,1);
-    }
-    io[0]=1;
+    if(product<Wide,true>(v,rows,n,m,mu,f,dr,x,u,reverse))io[0]=1;
 }

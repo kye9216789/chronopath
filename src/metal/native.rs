@@ -76,6 +76,12 @@ fn fp(v: f64) -> Result<f32, Error> {
         Err(Error::Unsupported)
     }
 }
+// Match modest() in solver.metal. Test the biased exponent while packing
+// so saved-factor products need no extra device scan of their seeds.
+fn ordinary_seed(x: f32) -> bool {
+    x == 0. || (115..139).contains(&((x.to_bits() >> 23) & 255))
+}
+
 fn prepare(g: &Grid, mu: f64, s: &mut [f32]) -> Result<(), Error> {
     if mu <= 0. {
         return Err(Error::Unsupported);
@@ -357,13 +363,15 @@ impl Batch<'_> {
                 if v.fixed.len() != n || v.rows.len() != m {
                     return Err(Error::Shape);
                 }
+                let mut ordinary = true;
                 for (out, &x) in lane[1..]
                     .iter_mut()
                     .zip(v.fixed.iter().chain(v.rows.iter().flatten()))
                 {
                     *out = fp(x)?;
+                    ordinary &= ordinary_seed(*out);
                 }
-                Ok(1.)
+                Ok(if ordinary { 1. } else { -1. })
             },
             |_, lane| {
                 let a = &lane[lane.len() - 2 * n..];
@@ -384,30 +392,16 @@ impl Batch<'_> {
                 if v.x.len() != n || v.u.len() != n - 1 {
                     return Err(Error::Shape);
                 }
-                // Classify already-packed cotangents here to avoid a second
-                // device scan. Mode 2 is ordinary, 3 tiny, 4 mixed. A 96-bit
-                // exponent shift brings minimum normal inputs to 2^-30.
-                let mut tiny = false;
-                let mut ordinary = false;
                 let start = lane.len() - 2 * n;
+                let mut ordinary = true;
                 for (out, &x) in lane[start..]
                     .iter_mut()
                     .zip(v.x.iter().chain(&v.u).chain([&v.seconds]))
                 {
                     *out = fp(x)?;
-                    if *out != 0. {
-                        if out.abs() < 2.0_f32.powi(-32) {
-                            tiny = true;
-                        } else {
-                            ordinary = true;
-                        }
-                    }
+                    ordinary &= ordinary_seed(*out);
                 }
-                Ok(match (tiny, ordinary) {
-                    (false, _) => 2.,
-                    (true, false) => 3.,
-                    (true, true) => 4.,
-                })
+                Ok(if ordinary { 2. } else { -2. })
             },
             |i, lane| Parameters {
                 fixed: lane[1..=n].iter().map(|&v| v as f64).collect(),
