@@ -114,6 +114,9 @@ impl<'a> Newton<'a> {
     // Enclose the original difference-form physical evaluation. A strict
     // trial must be separated from both endpoints even after rounding.
     fn slacks(&self, x: &[f64]) -> Option<Vec<f64>> {
+        if !self.grid.physical_feasible(x) {
+            return None;
+        }
         let mut slacks = Vec::new();
         for (&v, fixed) in x.iter().zip(&self.grid.fixed) {
             if fixed.is_none() {
@@ -142,7 +145,10 @@ impl<'a> Newton<'a> {
                 lo = a.min(b).next_down();
                 hi = a.max(b).next_up();
             }
-            if row.b != 0. {
+            if row.a == 0. && row.b.abs() == 1. {
+                // A signed identity has no multiplication or addition error.
+                (lo, hi) = (value, value);
+            } else if row.b != 0. {
                 let bx = row.b * state;
                 lo = (lo + bx.next_down()).next_down();
                 hi = (hi + bx.next_up()).next_up();
@@ -295,7 +301,11 @@ fn direction(h: &System) -> Result<Step, Failure> {
         residual = residual.max(sum.abs());
     }
     let condition = norm * absmax(&solve(&signs)?);
-    residual /= norm * absmax(&z) + absmax(&rhs);
+    let denominator = norm * absmax(&z) + absmax(&rhs);
+    if !denominator.is_normal() {
+        return Err(Failure::Numerical);
+    }
+    residual /= denominator;
     if !(condition * f64::EPSILON <= f64::EPSILON.sqrt() && residual <= 128. * f64::EPSILON) {
         return Err(Failure::IllConditioned);
     }

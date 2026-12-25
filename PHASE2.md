@@ -137,3 +137,45 @@ allowance 1.89e-12 s. At a .001 s target the initial scalar gap was
 or less with total allowance .000500001 s or less. Tests replace a
 stored residual with zero and move x to a different interior point,
 then to the boundary and NaN. Invalid exports cannot inherit a certificate.
+
+## CP-12 Degeneracy and replay
+
+```sh
+cargo test --test degenerate -- --nocapture
+cargo fmt --check && cargo clippy --all-targets -- -D warnings
+cargo test --locked && cargo test --release --locked
+cargo build --locked --examples
+python3 -B -W error -m unittest
+python3 -B -W error validation/compare_interior.py
+python3 -B -W error validation/compare_barrier.py
+python3 -B -W error validation/compare_budget.py
+```
+
+Two tests failed before the replay and signed identity fixes. At span
+1, x_left in [1e18,2e18] and x_right=1, the exact equality u+x_left=1
+is constant after substitution. Reconstructing binary64 u loses the 1,
+giving 0. The seed, every trial and budget audit now replay all physical
+rows, including eliminated constants. Nonzero state differences require
+normal finite controls even on unconstrained stages. An overflowing
+control at h=1.5e-307 m and x=(0,100) yields Unresolved. A signed
+identity state row has exact evaluation, so the single strict float
+between 1 and 1+2 ulps is usable. General arithmetic still uses outward
+guards and can reject narrow feasible inputs. No bounds are widened.
+
+With one free node, unit spans and μ=.001 s, 1, 2 and 10 duplicate
+bands (alternating row scales 1 and 8) counted 3, 5 and 21 inequalities.
+Maximum absolute independent scalar stationarity residual was 1.11e-10
+s per squared-speed unit. Under squared-speed scales 1e-60, 1 and 1e60
+with path lengths scaled by their square roots, maximum normalized x
+difference was 1.12e-16. Fixed-length scales 1e±250 returned errors.
+The suite also covers a fixed active equality, an isolated stop, adjacent
+stops, and a forced free equality. Scaled stationarity in a thin band
+can coexist with a large absolute gradient. Use the separate budget
+audit for time claims. Conditioning checks apply to attempted solves.
+
+All 39 Rust tests passed in debug and release, along with 17 Phase 0
+tests. Phase 0 output, Phase 1 compare_ldlt, pivot_sign, compare_toppra
+(isolated official v0.6.2) and compare_lp outputs matched their saved
+files using the PHASE1.md commands. projection_edges also passed.
+Phase 2 Decimal results reproduced byte for byte. These small reference
+problems do not establish large-grid throughput or continuous feasibility.

@@ -261,6 +261,9 @@ impl<'a> Problem<'a> {
             });
         }
 
+        if !self.grid.physical_feasible(&x) {
+            return Err(PhaseFailure::Unresolved);
+        }
         Ok(Interior {
             x,
             inequalities: self.m,
@@ -270,6 +273,19 @@ impl<'a> Problem<'a> {
 }
 
 impl Grid {
+    // Substitution can remove a constant whose rounded acceleration
+    // no longer cancels the state term. Replay even those original rows.
+    pub(crate) fn physical_feasible(&self, x: &[f64]) -> bool {
+        self.stages.iter().enumerate().all(|(i, rows)| {
+            let d = x[i + 1] - x[i];
+            (d == 0. || (d / self.spans[i]).is_normal())
+                && rows.iter().all(|r| {
+                    r.value(x[i], x[i + 1])
+                        .is_ok_and(|v| r.bounds().contains(v))
+                })
+        })
+    }
+
     pub fn phase_one(&self) -> Result<Interior, PhaseFailure> {
         Problem::new(self)?.seed()
     }
