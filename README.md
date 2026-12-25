@@ -15,31 +15,51 @@ in (u,x) intersected with x+2hu in K_next onto x to obtain K_i.
 Convexity makes this an interval, and backward induction characterizes
 all continuations. Empty sets or a start outside K_0 imply infeasibility.
 From a viable start maximize x+2hu at fixed x, preserving viability.
-Theorem 1 addresses exact discrete feasibility. If each maximum successor
+Theorem 1 addresses exact discrete feasibility. The polygon description
+is the paper's linear case. With auxiliary variables (e.g. contact forces)
+project the full feasible set existentially. The conic extensions discussed
+in the paper may require conic programs, with no polygon assumption.
+The pinned forward code stores entries after (u,x) as auxiliary variables.
+Our sufficient condition for monotone costs is as follows. If each maximum successor
 map is nondecreasing, induction gives componentwise dominance and hence
 optimality for any decreasing time cost. On an upper facet au+bx<=c
 with a>0 the slope is 1-2hb/a. Coarse grids can reverse its sign.
-Theorem 2 requires sufficiently small steps without zero inertia.
+Theorem 2 uses sufficiently small uniform steps without zero inertia.
+Appendix B uses continuity over a compact path with finitely many rows
+to bound |a| away from zero and the positive-a ratios b/a from above.
 At a=0 retain the state constraint without division. Theorem 3 gives
 an O(h) gap for the paper's sampled cost under its isolated-point
-analysis (Appendix C assumes grid alignment). This does not certify
+analysis. Appendix C aligns the point to the grid. Lemma 3 expands a
+at a simple zero (nonzero slope), and Lemma 4 bounds admissible controls.
+For the displayed inverse-speed estimate we additionally require a
+uniformly positive local speed in the perturbation strip, keeping
+max K minus the O(h) strip width away from zero. This is a sufficient
+reading of the proof, not an explicit hypothesis of Theorem 3.
+This does not certify
 arbitrary grids, zero-inertia arcs or the exact stop times below.
 Under Appendix D smoothness and boundedness, left collocation incurs
 O(h) constraint error. Enforcing both ends with the same u gives O(h²)
-by linear interpolation remainder. Neither guarantees continuous safety.
+by linear interpolation remainder. Appendix D assumes bounded coefficient
+derivatives. For uniform constants we require bounded first derivatives
+for collocation and bounded derivatives through order two for interpolation,
+bounded coefficients, u and x along the stages (x′=2u, x″=0).
+Neither guarantees continuous safety.
 
 In the pinned source _one_step uses opposite objectives ±(1e-9 u - x),
 a scale-sensitive perturbation of exact projection. _forward_step minimizes
 -x-2hu. compute_parameterization flags FailUncontrollable for invalid
 sets/start, retries failed forward solves by reducing x, and can leave
-NaNs with ErrUnknown. Clipping to K and numerical reductions warrant
+NaNs with ErrUnknown. Even successful steps reduce the raw successor
+using max(x_next-TINY, 0.9999 x_next) before clipping. Clipping to K and numerical reductions warrant
 rechecking dynamics and physical rows even on Ok. Source comparison only.
 
 ## CP-2. Finite-grid theorem
 
 Use SI units for a straight path in metres, forward motion only.
 Integrating d(v²)/ds=2u gives u_i=(x_{i+1}-x_i)/(2h_i).
-Average velocity gives exact time
+Since velocity is affine in elapsed time, its time average is the
+arithmetic mean of the two endpoint speeds. Distance divided by this
+time average gives exact time
 T=Σ 2h_i/(√x_i+√x_{i+1}), including one zero endpoint by continuity.
 Two zeros on one positive interval require infinite time. This model
 cannot accelerate then brake *within* that interval.
@@ -110,8 +130,8 @@ Run `python3 -B -m unittest -v > /tmp/chronopath-results.txt` at repo root.
 Recorded in results.txt using Python 3.13.7, NumPy 2.2.1, SciPy 1.18.0,
 float64, deterministic inputs. No TOPP-RA runtime dependency.
 The dense SLSQP reference solves the convex formulation independently
-with linear difference constraints and numerical objective gradients.
-It checks solver status and primal feasibility. This is a small-scale
+with linear difference constraints and analytic objective gradients.
+It checks solver status, primal feasibility and the attainable envelope. This is a small-scale
 research check without a general dual certificate.
 
 From rest to rest, acceleration magnitude a and speed cap V imply
@@ -124,8 +144,8 @@ of x between nodes can fall below it at missed switches, increasing time.
 * grid rows give V (m/s), interval count, max squared-speed error (m²/s²),
   absolute discrete time error and signed continuous gap (s), acceleration
   and speed excess (m/s² and m/s). For L=1 m, a=1 m/s², 20 cases had
-  maxima 2.89e-14, 7.73e-14, 0.007689, 1.58e-13 and 0 respectively
-  (rounded up). The smallest signed gap was -5.33e-15 s. The 1e-8
+  maxima 1.34e-15, 8.89e-16, 0.007689, 1.94e-14 and 0 respectively
+  (rounded up). The smallest signed gap was -2.22e-16 s. The 1e-8
   regression budgets at unit scale allow solver variation while resolving
   the smallest tested misalignment. A nonuniform moving-start case,
   invalid grids, nonfinite limits, unreachable speed and adjacent stops
@@ -135,13 +155,61 @@ of x between nodes can fall below it at missed switches, increasing time.
   absolute hard derivative bias (None at switch), and absolute errors
   against re-solved central differences at 1e-6, 1e-7, 1e-8 in p.
   Across 12 cases max gap was 0.028799 s, minimum slack 7.15e-6
-  (rounded down), max residual 5.11e-12, H from 39.38 to 1.96e5
+  (rounded down), max residual 1.16e-15, H from 39.38 to 1.96e5
   (scalar condition number 1). Max bias away from the switch was
-  0.01723. Max difference errors were 8.23e-5, 8.24e-7 and 1.05e-8.
+  0.01723. Max difference errors were 8.23e-5, 8.24e-7 and 1.36e-8.
   The coarse step crosses appreciable curvature near μ=1e-5. The two
   smaller steps are checked to 2e-6 to allow truncation and root rounding.
-  D<=1 here. Each case checks the residual-adjusted gap and strict slack.
+  D=min(p,1) here. Each case checks the residual-adjusted gap and strict slack.
 
 These are sampled results at ordinary SI scales. Extreme magnitudes,
 ill-conditioned multivariate barriers, arbitrary robot paths, continuous
 constraint certification and production performance remain untested.
+
+### Helium R1 replication and numerical limits
+
+To replay the pre-fix cases, copy test_scales.py into a temporary directory
+with `git show 2c9e143:reference.py` saved there as reference.py and run
+`python3 -B -m unittest -v test_scales` there. At L=100 m, 10 equal
+steps, a=V numerically 1000, 5000, 10000 and 100000, the original
+solver accepted 0.636396, 0.422140, 0.379473 and 0.120000 s. Exact
+times were 0.632456, 0.282843, 0.200000 and 0.063246 s. Absolute
+finite-difference steps and unscaled gradients allowed false convergence.
+
+The revised solve scales nodes by local distance, normalizes constraint
+rows and time, and differentiates the two incident time terms per node.
+A positive machine-epsilon floor in scaled coordinates keeps the gradient
+finite. After optimization it checks the relative node error against the
+independent envelope min(V²,start²+2as,end²+2a(L-s)) for s measured
+from the first node. The envelope never supplies the optimizer result.
+A 1e-8 relative budget on each interior node and on physical limits
+rejects false success including floor bias. This is a research acceptance
+threshold at the tested scales. Very small intervals with moving boundaries
+can lose accuracy by subtraction and trigger rejection. Inputs must yield
+normal positive squared speeds (except stops), stage budgets and times.
+The continuous formula compares V with √L √a to avoid squaring V.
+
+Scaled rows list L, minimum interval, a, V, computed and envelope seconds,
+and max relative interior error. The eight cases include two irregular grids,
+a small path and a tight speed cap. Max relative node error was 1.06e-14.
+The largest absolute time difference was 1.14e-13 s. Boundary and invalid
+input checks are in test_scales.py.
+
+The barrier solver brackets log(z/(upper-z)) on [-40,40] for
+upper=min(p,1). It retains upper-z separately and divides stationarity
+by the sum of absolute terms. An unbracketed root, nonfinite diagnostics,
+scaled residual above 1e-10 or a rounded boundary value raises ValueError.
+F, H and dz/dp describe the internally resolved slack. Reconstructing
+slack from rounded z can lose digits, so recompute F at the actual
+iterate for a rigorous residual bound on an exported profile.
+The cases (p,μ)=(1,1e-17) and (1e-12,1e-10) round to the upper bound
+even with 85-digit Decimal bisection followed by float64 conversion.
+They are rejected. For (1.2,1e-14) the old relative derivative error
+was 0.02366. Stress rows give p, μ, cap multiplicity k, relative z and
+dz/dp errors and scaled residual. Independent 240-step Decimal bisection
+and central differences at 1e-25 min(p,1) give maxima 2.23e-16,
+3.11e-15 and 7.89e-16 respectively across three accepted cases,
+including μ=1e155. With k=2, m=7 (four acceleration rows, positivity
+and two caps). The test uses diameter min(p,1) and checks the gap
+with the corresponding residual allowance. These samples provide no
+uniform error bound for arbitrary scales or cap multiplicities.
