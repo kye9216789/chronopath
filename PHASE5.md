@@ -610,3 +610,68 @@ in these runs. Weak rows cost more. Full setup/device forward/total
 pre-existing polish and now classifies the factors. These variable clocks
 do not establish a speedup. Ordinary lanes passed and the benchmark's
 μ=1e-6 case still stalled 44/44 times.
+
+### CP-28 fixed time and velocity-only slopes after d633101
+
+Newton needs time derivatives only at free nodes. A prescribed positive
+node now computes its direct time column during the product. For each
+incident edge add −span/(sqrt(x)+sqrt(y))², then divide the sum by
+2 sqrt(x), where span is twice the grid spacing. Stops have no column.
+This keeps both incident edges and the indirect response of adjacent
+free nodes in the same product units. A velocity-only row can also have
+an out-of-range acceleration partial even though its primal coefficient
+is zero. In that case the saved row retains the polished numerator and
+marks it with the sign of the normally positive scale. Division then
+uses extended exponents. No layout or public API change.
+
+Reserved IEEE exponents now propagate failure through Wide conversion,
+alignment and rounding. A probe using the Metal shader directly passed
+±Inf and NaN through normalization, multiplication by zero and addition
+to 2^90. Each stayed nonfinite. Final conversion retains the sign of
+overflow and of a negative result rounding to zero. True output overflow
+returns Numerical through the existing per-lane finite check.
+
+Reproduce with the isolated builds above, then run the binding suite,
+including `bindings/tests/test_metal_fixed_time.py`. M1 Pro, same
+versions and budgets as the previous section. The module went from
+24 failures and 8 passes to 32 passes, including both signs of slope,
+reversed grids, all-fixed interiors, nextafter, half-quantum ties and
+overflow neighbors. The full suite passed 131 tests. At x₀=2^-126,
+free bounds [2^-31,2^-29], spacing 2^40 and μ=2^55, the time JVP for
+dx₀=x₀ changed from +1.911796 to −80.674591 (CPU −80.67460). MPS
+backward at weight 2^-10 gave −6.702183e36. Unit weight now fails
+explicitly (reference −6.863036e39). At spacing 2^89, x₀=2^-120 and
+μ=FP32(0.02·2^89), time weight 2^-50 gave −6.341740e29 instead of
++1.196342e28. Weight 2^-21 overflows (−3.404696e38).
+
+For 30 mixed cases (five exponent triples in the test, both orientations,
+x₀=2^-126 through 2^-124), Decimal(180) bisection and differentiated
+stationarity gave maximum relative errors 1.25e-7 for both time products
+and 2.47e-7 for the free-node tangent. Maximum absolute time errors were
+0.01151 for dx₀=x₀ and 7.47e30 for weight −2^-16. The scalar Hessian
+ranged from 3.38e35 to 1.96e37. Decimal centered re-solves at relative
+step 2^-28 agreed within 1.74e-18. FP32 primal output lacks the resolution
+for that difference. At spacing 2^-101 and symmetric bound 2^50 the
+velocity-only acceleration gradient changed from ±5.649269e21 to
+±1.412317e22. Python forward still reports Range when its own acceleration
+cannot fit. Separately requested finite products remain available.
+
+The 373-case replay retained 372 representable products per direction
+and one true overflow. All 372 raw MPS gradients matched bitwise. Pure
+Torch MPS reproduced 19 subnormal input flushes and 7 product flushes,
+including 12 normal final references. No single rescaling is guaranteed.
+The 3041 tight and 1631 normal tiny-loss controls passed, with maximum
+relative errors 2.77e-7 and 1.85e-7. The separate reciprocal-gap
+cancellation issue on mixed rows with a structurally absent endpoint
+remains open.
+
+With OMP and OpenBLAS limited to one thread, the isolated BAAB saved
+run (20 warm, 101 measured pairs per process) gave device J/V in µs
+of 115/103–104 → 121–123/105–106 at 16×32, 394–395/354 → 412–414/368–369
+at 64×128 and 158–161/136–138 → 165–167/138 on the 16×32 weak row.
+The additional checks and time-column work cost up to about 7% in
+these ordinary samples. The interleaved ABBA run varied substantially
+(16×32 candidate JVP 123–334 µs). Full benchmark 16×32 device forward
+3621–3626 → 2479–2543 µs and setup including forward 11427–11787 →
+10705–10786 µs, total 12339–12792 → 11709–11826 µs. Clock variation
+precludes a speedup claim. No ordinary failures, 44/44 stalls at μ=1e-6.

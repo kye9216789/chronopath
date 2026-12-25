@@ -25,6 +25,8 @@ void add_term(device Node& v,float g,float h){
 // Align sums before rounding and defer IEEE range conversion to the ABI.
 struct Wide { float m; int e; };
 Wide wide(float x,int shift=0){
+    // Never decode the reserved IEEE exponent as a finite binade.
+    if(!isfinite(x))return {NAN,0};
     if(x==0)return {0,0};
     uint bits=as_type<uint>(x);
     return {as_type<float>((bits&0x807fffffu)|0x3f800000u),
@@ -37,13 +39,16 @@ Wide operator+(Wide a,Wide b){
     if(!a.m)return b;
     if(!b.m)return a;
     if(a.e<b.e){Wide t=a;a=b;b=t;}
-    if(a.e-b.e>25)return a;
-    return wide(a.m+b.m*as_type<float>(uint(127+b.e-a.e)<<23),a.e);
+    // Keep exceptional mantissas in the arithmetic even when the smaller
+    // term rounds away. With fast math disabled NaN * 0 propagates.
+    float align=a.e-b.e>25?0:as_type<float>(uint(127+b.e-a.e)<<23);
+    return wide(a.m+b.m*align,a.e);
 }
 Wide operator-(Wide a,Wide b){return a+(-b);}
 float rounded(Wide a){
-    if(!a.m || a.e < -150)return 0;
-    if(a.e>127)return INFINITY;
+    if(!isfinite(a.m))return NAN;
+    if(!a.m || a.e < -150)return copysign(0.0f,a.m);
+    if(a.e>127)return copysign(INFINITY,a.m);
     if(a.e>=-126)return a.m*as_type<float>(uint(a.e+127)<<23);
     uint units=uint(rint(abs(a.m)*as_type<float>(uint(a.e+276)<<23)));
     return as_type<float>((as_type<uint>(a.m)&0x80000000u)|units);
@@ -83,11 +88,13 @@ bool assemble(device Node *v,device Row *rows,uint n,uint m,float mu,thread floa
         time+=t;
         for(uint k=0;k<2;k++){
             device Node &p=v[i+k];
-            if(p.x==0)continue;
+            // Fixed time derivatives are not needed by Newton. Their
+            // unweighted values need not fit even when the product does.
+            if(p.fixed)continue;
             float speed=k?b:a,g=0.5f*t/s/speed;
             p.time-=g;
             add_term(p,-g,g*(0.5f/p.x+1/speed/s));
-            if(!k && !p.fixed && !v[i+1].fixed)v[i].off=g/b/s;
+            if(!k && !v[i+1].fixed)v[i].off=g/b/s;
         }
     }
     for(uint j=0;j<m;j++){
@@ -106,10 +113,19 @@ bool assemble(device Node *v,device Row *rows,uint n,uint m,float mu,thread floa
             float2 dx=float2(v[i].step,v[i+1].step);
             float shift=dot(float2(r.left_d,r.right_d),dx);
             l+=shift;h-=shift;
-            float a=((v[i+1].trial-v[i].trial)+(dx.y-dx.x))/v[i].span;
+            float delta=(v[i+1].trial-v[i].trial)+(dx.y-dx.x);
+            float a=delta/v[i].span;
+            // A velocity-only row never uses the slope in its value, but
+            // the derivative wrt acceleration still needs it. Preserve the
+            // polished numerator if the quotient exceeds the ALU range.
+            bool deferred=r.a==0 && (!isfinite(a) || (a==0 && delta!=0));
             float b=v[i+(uint(r.endpoint)&1)].x;
-            float gap=reciprocal_gap(r,y+shift,l,h,a,b);
-            r.a=a;r.b=gap;r.lo=l;r.hi=h;
+            float gap=reciprocal_gap(r,y+shift,l,h,deferred?0:a,b);
+            if(!isfinite(gap) || !isfinite(delta) || (!deferred && !isfinite(a)))return false;
+            // Scale is a positive power of two. Its sign marks a saved
+            // numerator and forces the extended product path.
+            if(deferred)r.scale=-r.scale;
+            r.a=deferred?delta:a;r.b=gap;r.lo=l;r.hi=h;
         }
         if(!valid_slacks(l,h))return false;
         // Form dimensionless ratios before multiplication. mu/slack² can
@@ -189,7 +205,7 @@ bool ordinary_factors(device Node *v,device ProductRow *rows,uint n,uint m,float
     }
     for(uint j=0;j<m && fast;j++){
         device ProductRow &r=rows[j];
-        fast=r.endpoint<2048 && modest(r.scale) && modest(r.slope) && modest(r.gap)
+        fast=r.endpoint<2048 && r.scale>0 && modest(r.scale) && modest(r.slope) && modest(r.gap)
             && modest(r.l) && modest(r.h) && modest(r.left_d) && modest(r.right_d);
     }
     return fast;
@@ -324,6 +340,25 @@ bool extended_solve(device Node *v,uint n){
     return true;
 }
 
+// d(span/(sqrt(x)+sqrt(y)))/dx. A prescribed stop has no column.
+// Evaluate incident edges in product units before rounding, including
+// both sides of an interior fixed node. Free nodes reuse the saved sum.
+template<typename T> T time_column(device Node *v,uint i,uint n){
+    if(!v[i].fixed)return number<T>(v[i].time);
+    if(!v[i].x)return number<T>(0);
+    float speed=sqrt(v[i].x);
+    T sum=number<T>(0);
+    if(i){
+        T pair=number<T>(speed+sqrt(v[i-1].x));
+        sum=sum-number<T>(v[i-1].span)/pair/pair;
+    }
+    if(i+1<n){
+        T pair=number<T>(speed+sqrt(v[i+1].x));
+        sum=sum-number<T>(v[i].span)/pair/pair;
+    }
+    return sum/number<T>(speed)/number<T>(2);
+}
+
 template<typename T> T mixed_time(device Node *v,uint i){
     float a=sqrt(v[i].x),b=sqrt(v[i+1].x),s=a+b;
     if(!a || !b)return number<T>(0);
@@ -345,7 +380,7 @@ bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
     T zero=number<T>(0),mu=number<T>(barrier);
     for(uint i=0;i<n;i++){
         T rhs=zero;
-        if(reverse){
+        if(reverse && !v[i].fixed){
             rhs=number<T>(x[i])+number<T>(u[n-1])*number<T>(v[i].time);
             if(i)rhs=rhs+number<T>(u[i-1])/number<T>(v[i-1].span);
             if(i+1<n)rhs=rhs-number<T>(u[i])/number<T>(v[i].span);
@@ -361,7 +396,8 @@ bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
                 device ProductRow &r=rows[j];
                 uint i=(uint(r.endpoint)&2047)>>1,right=uint(r.endpoint)&1;
                 T l=number<T>(r.l),h=number<T>(r.h),span=number<T>(v[i].span);
-                T a=number<T>(r.slope),b=number<T>(v[i+right].x),scale=number<T>(r.scale);
+                T a=number<T>(r.slope),b=number<T>(v[i+right].x),scale=number<T>(abs(r.scale));
+                if(extended && r.scale<0)a=a/span;
                 T d[2]={number<T>(r.left_d),number<T>(r.right_d)};
                 T z=mu*gap<T>(r),lo=zero,hi=zero,da=zero,db=zero;
                 device float *row=dr+4*j;
@@ -415,7 +451,7 @@ bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
         T y=current<T>(v[i]);
         if(reverse){
             if(!v[i].fixed || !v[i].x)continue;
-            y=y+number<T>(x[i])+number<T>(u[n-1])*number<T>(v[i].time);
+            y=y+number<T>(x[i])+number<T>(u[n-1])*time_column<T>(v,i,n);
             if(i){
                 y=y+number<T>(u[i-1])/number<T>(v[i-1].span);
                 if(!v[i-1].fixed)y=y-mixed_time<T>(v,i-1)*current<T>(v[i-1]);
@@ -427,7 +463,7 @@ bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
             f[i]=rounded(y);
         }else{
             y=y+number<T>(f[i]);
-            x[i]=rounded(y);dt=dt+number<T>(v[i].time)*y;
+            x[i]=rounded(y);dt=dt+time_column<T>(v,i,n)*y;
             if(i)u[i-1]=rounded((y-prev)/number<T>(v[i-1].span));
             prev=y;
         }

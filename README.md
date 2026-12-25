@@ -55,6 +55,13 @@ Free and stop slots cannot be perturbed as prescribed speeds.
 Refinement requires a new solve and linearization. A Metal stall
 requires an explicit caller decision. No automatic CPU retry occurs.
 
+PyTorch MPS arithmetic can flush FP32 subnormal gradients or products
+to zero after Metal returns a correct gradient. Even a normal final loss
+derivative can disappear if an intermediate is subnormal. Compare raw
+gradients and the full loss chain with CPU FP64 when working near the
+range limits. Rescaling can help individual cases but has no universal
+safe factor.
+
 JAX failed lanes produce NaNs. Mask **both losses and per-lane
 gradients before reduction**, including when parameters are shared.
 A finite forward alone does not validate its pullback. For example,
