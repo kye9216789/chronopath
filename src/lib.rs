@@ -1,0 +1,13 @@
+//! Forward path timing in SI units. x = (ds/dt)^2, u = d²s/dt².
+pub mod physical;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    InvalidInput,
+    Infeasible,
+    Numerical,
+}
+
+pub(crate) fn finite(x: f64) -> Result<f64, Error> {
+    x.is_finite().then_some(x).ok_or(Error::Numerical)
+}
