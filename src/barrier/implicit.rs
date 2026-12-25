@@ -200,3 +200,47 @@ impl Linearization<'_> {
         })
     }
 }
+
+impl Linearization<'_> {
+    /// Pull back a scalar loss on (x,u,T). Locked coordinates return zero.
+    pub fn vjp(&self, loss: &Profile) -> Result<Parameters, Error> {
+        let n = self.p.x.len();
+        if loss.x.len() != n || loss.u.len() != n - 1 {
+            return Err(Error::Domain);
+        }
+        let mut rhs = loss.x.clone();
+        checked(loss.seconds)?;
+        for (r, &g) in rhs.iter_mut().zip(&self.time) {
+            *r = checked(checked(*r)? + loss.seconds * g)?;
+        }
+        for (i, (&w, &span)) in loss.u.iter().zip(&self.grid.spans).enumerate() {
+            let t = checked(checked(w)? / span)?;
+            rhs[i] = checked(rhs[i] - t)?;
+            rhs[i + 1] = checked(rhs[i + 1] + t)?;
+        }
+        let mut out = self.zeros();
+        for (i, f) in self.grid.fixed.iter().enumerate() {
+            if let Some(x) = f {
+                if *x > 0. {
+                    out.fixed[i] = rhs[i];
+                }
+                rhs[i] = 0.;
+            }
+        }
+        let lambda = self.h.solve(&rhs)?.direction;
+        for (b, row) in self.blocks.iter().zip(&mut out.rows) {
+            for (k, m) in b.mixed.iter().enumerate() {
+                for (r, &a) in row.iter_mut().zip(m) {
+                    *r = checked(*r - lambda[b.i + k] * a)?;
+                }
+            }
+        }
+        for (i, c) in self.cross.iter().enumerate() {
+            for k in 0..2 {
+                let r = &mut out.fixed[i + 1 - k];
+                *r = checked(*r - lambda[i + k] * c[k])?;
+            }
+        }
+        Ok(out)
+    }
+}

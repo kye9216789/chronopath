@@ -40,3 +40,22 @@ right-row parameters, independent solves at ±h with tolerance 1e-12
 gave maximum absolute component errors 1.62e-8, 1.62e-10, 6.15e-12,
 5.06e-11 for h=1e-3 through 1e-6. Final equilibrated condition 1.28.
 These maxima mix output units and describe this direction only.
+
+## CP-14 VJP
+
+Linearization::vjp takes a Profile of Euclidean output cotangents.
+First form r = x_bar + Dᵀ u_bar + T_x T_bar with D the span difference.
+Keep positive prescribed components as direct derivatives. Solve
+H λ=r_free with the same cached symmetric factors as JVP, then subtract
+Bᵀ λ from the parameter cotangents. Masked slots return zero. No dense
+solution Jacobian is assembled. There is no API accepting detached
+factors or caller-supplied solutions. Shapes and finite values are
+checked. Callers must preserve the documented row order.
+
+Run `cargo test --test implicit -- --nocapture`. Reusing one
+linearization on the CP-13 coupled case, eight output axes and one
+mixed loss had maximum absolute scalar central difference error
+2.25e-11 (h=1e-5) and maximum transpose mismatch 8.33e-17. The
+all-prescribed case x=(1,4), length 1, loss weights (3,4,2,9) gave
+exact fixed derivatives (1,4.5). Wrong control length and infinite
+time cotangents failed. These tests exercise first derivatives only.

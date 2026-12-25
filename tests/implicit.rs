@@ -105,3 +105,66 @@ fn scalar_and_domain() {
         Err(Error::NotConverged(Status::IterationLimit))
     ));
 }
+
+fn dot(p: &Profile, q: &Profile) -> f64 {
+    flat(p).zip(flat(q)).map(|(x, y)| x * y).sum()
+}
+fn contract(d: &Parameters, g: &Parameters) -> f64 {
+    d.fixed
+        .iter()
+        .chain(d.rows.iter().flatten())
+        .zip(g.fixed.iter().chain(g.rows.iter().flatten()))
+        .map(|(x, y)| x * y)
+        .sum()
+}
+#[test]
+fn loss_and_transpose() {
+    let grid = coupled(0.);
+    let l = grid.linearize(options()).unwrap();
+    let d = direction(&l);
+    let j = l.jvp(&d).unwrap();
+    let mut w = Profile {
+        x: vec![0.3, -0.1, 0.9, -0.6],
+        u: vec![-0.5, 1.2, 0.3],
+        seconds: 1.4,
+    };
+    for k in 0..9 {
+        let a = contract(&d, &l.vjp(&w).unwrap());
+        let h = 1e-5;
+        let b = (dot(&forward(h), &w) - dot(&forward(-h), &w)) / (2. * h);
+        println!(
+            "loss {k} diff {:e} transpose {:e}",
+            (a - b).abs(),
+            (a - dot(&j, &w)).abs()
+        );
+        assert!((a - b).abs() < 1e-9);
+        assert!((a - dot(&j, &w)).abs() < 1e-14);
+        w.x.fill(0.);
+        w.u.fill(0.);
+        w.seconds = 0.;
+        if k < 4 {
+            w.x[k] = 1.;
+        } else if k < 7 {
+            w.u[k - 4] = 1.;
+        } else {
+            w.seconds = 1.;
+        }
+    }
+    w.seconds = f64::INFINITY;
+    assert!(l.vjp(&w).is_err());
+    w.seconds = 0.;
+    w.u.pop();
+    assert!(l.vjp(&w).is_err());
+}
+#[test]
+fn direct_fixed_only() {
+    let g = Grid::new(&[0., 1.], &[Some(1.), Some(4.)]).unwrap();
+    let l = g.linearize(options()).unwrap();
+    let w = Profile {
+        x: vec![3., 4.],
+        u: vec![2.],
+        seconds: 9.,
+    };
+    let v = l.vjp(&w).unwrap();
+    assert_eq!(v.fixed, [1., 4.5]);
+}
