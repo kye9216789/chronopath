@@ -170,7 +170,10 @@ fn device(
     use chronopath::metal::Metal;
     let err = |e| PyRuntimeError::new_err(format!("Metal {e:?}"));
     let gpu = Metal::new().map_err(err)?;
-    let mut out: Vec<_> = grids.iter().map(|g| failed(g.as_ref().err())).collect();
+    let mut out: Vec<_> = grids
+        .iter()
+        .map(|g| g.as_ref().map_or_else(failed, |_| Lane::default()))
+        .collect();
     let valid: Vec<_> = grids
         .iter()
         .enumerate()

@@ -112,3 +112,76 @@ factor bandwidth and leaves impulses. Quintic timing costs more
 travel time here and does not address general coupled torque limits.
 Neither the CP-11 time certificate nor CP-13 factors can be reused
 unchanged for the penalized objective. No production APIs were changed.
+
+## CP-27 Local release checks
+
+P6-D1 reproduced with the Phase 6 Metal wheel. Malformed lanes exposed
+`Some(InvalidInput)` through the binding. Formatting the underlying
+error gives the same `InvalidInput` as CPU. The regression exercises
+solve and both derivative products alongside a valid lane.
+
+P6-D2 did not reproduce. With NumPy 1.26.4 and 2.5.5, the original
+mask and its pullback preserved float32 for CPU-staged and MPS
+Metal calls. Mixed batches with a NaN lane retained float32 outputs
+and gradients. The dependency floor and masking implementation remain
+unchanged. The JAX regression masks per-lane losses and gradients
+before reduction. See README for device and failure contracts.
+
+Run `bash validation/check_wheels.sh` on the tested Mac. The script
+builds in a fresh target directory, checks binding formatting and
+Clippy, installs the wheels outside the checkout and compares each
+loaded extension byte for byte with its archive member. All four
+environments ran example.py and the full environments ran transforms.py.
+Local host was an M1 Pro with 16 GB on macOS 27.3, Rust 1.90,
+CPython 3.12.9, maturin 1.17.0 and SDK 26.5 with ld64.lld.
+Framework versions were torch 2.16.0 and JAX/jaxlib 0.12.2.
+
+| Wheel | NumPy | Frameworks | Passed | Skipped |
+|---|---|---|---:|---:|
+| CPU | 1.26.4 | none | 4 | 3 |
+| CPU | 2.5.5 | both | 11 | 6 |
+| Metal | 1.26.4 | torch | 11 | 1 |
+| Metal | 2.5.5 | both | 17 | 0 |
+
+Skips reflect missing optional frameworks or Metal. SHA-256 for
+this build only, in wheel then loaded extension order per backend.
+
+```text
+CPU   1d8474079a3f7a4545a79063fc219cf1b9744217ef6643e23f8792c335c22e8b
+      f2134ceb7abf62b9728e9c0d65073d9d5245b06247fdb6f3f651674b0dc9586e
+Metal 8b690e385f6eb0a76a2e48cb4317943deb591180ca7242ad29e76a33110f788e
+      d949c0d65a1f821656a46317d33fa83b3d66c6464eee9ee2af7a79743663abe4
+```
+
+### Regression scope
+
+```sh
+cargo fmt --check
+for features in '' metal; do
+    cargo clippy --locked --all-targets --features "$features" -- -D warnings
+    cargo test --locked --features "$features"
+    cargo test --locked --release --features "$features"
+done
+cargo build --locked --examples
+python3 -B -W error -m unittest
+# Use the isolated toppra environment from PHASE1.md for compare_toppra.
+for check in pivot_sign projection_edges compare_ldlt compare_lp compare_interior compare_barrier compare_budget compare_sensitivity compare_dynamics closed_loop; do
+    python3 -B "validation/$check.py"
+done
+cargo run --release --locked --features metal --example metal_bench
+```
+
+Both profiles passed 60 CPU and 65 Metal-enabled Rust tests each.
+All 17 Phase 0 tests passed. The earlier numerical comparisons,
+including isolated toppra 0.6.2, reproduced the stored numerical
+outputs. The jerk rerun matched excluding timings. Metal at μ=.02
+had zero failures in 814 lane runs across 2–32 stages, with the
+largest entry in the Phase 5 error columns 3.183e-5 (rounded up).
+At μ=1e-6 all 44 Metal lane runs stalled and derivative products
+were unavailable. CPU FP64 succeeded on the same cases.
+
+Ready for independent review of this local build. Other platforms,
+Python ABIs, accelerators and higher derivatives remain unverified
+or unsupported. Stalls, the adverse tracking failures above and
+acceleration jumps limit deployment. No hardware test or publication
+was performed.

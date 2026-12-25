@@ -65,3 +65,31 @@ def test_metal(device):
     err=np.max(abs(ref-p.grad.cpu().numpy()))
     print("torch", device, err)
     assert err<1e-5 and y.device == p.device
+
+
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+def test_mask_dtype(device):
+    if not cp.has_metal() or (device == "mps" and not torch.backends.mps.is_available()):
+        pytest.skip("Metal or MPS unavailable")
+    spec = cp.Problem((0., .5, 1.), ("stop", "free", "stop"),
+                      ((0, False), (1, False)), .02, "metal")
+    p = np.tile(np.array([1., 0., -1., 1.] * 2, dtype="f"), (3, 1))
+    p[1, 2] = np.nan
+    result = spec.solve(p)
+    valid = np.array([True, False, True])
+    masked = np.where(valid[:, None], result.values, np.nan)
+    loss = np.zeros((3, 6), dtype="f")
+    loss[valid, -1] = 1
+    pull = spec.vjp(p, loss)
+    grad = np.where(valid[:, None], pull.values, 0.)
+    x = torch.tensor(p, device=device, requires_grad=True)
+    y, mask = solve_with_status(spec, x)
+    y[mask, -1].sum().backward()
+    print(np.__version__, device, result.values.dtype, masked.dtype, pull.values.dtype,
+          grad.dtype, y.dtype, x.grad.dtype)
+    assert all(v.dtype == np.float32 for v in (result.values, masked, pull.values, grad))
+    assert y.dtype == x.grad.dtype == torch.float32
+    assert mask.tolist() == valid.tolist()
+    np.testing.assert_array_equal(y.detach().cpu().numpy(), masked)
+    np.testing.assert_array_equal(x.grad.cpu().numpy(), grad)
+    assert np.isfinite(grad).all() and not grad[1].any() and grad[0].any()

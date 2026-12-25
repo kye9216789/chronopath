@@ -128,3 +128,15 @@ def test_independent_scalar_and_nested_batch():
     outer = jnp.broadcast_to(p, (2, 3, 4))
     nested = jax.jit(jax.vmap(jax.vmap(scalar)))(outer)
     np.testing.assert_array_equal(nested, np.broadcast_to(y, (2, 3, 6)))
+
+
+def test_mask_before_batch_reduction():
+    p = jnp.asarray(P)
+    batch = jnp.stack([p, p.at[3].set(jnp.nan), p])
+    loss = lambda a: solve(SPEC, a)[-1]
+    values, grads = jax.jit(jax.vmap(jax.value_and_grad(loss)))(batch)
+    valid = jnp.isfinite(values) & jnp.isfinite(grads).all(axis=-1)
+    assert valid.tolist() == [True, False, True]
+    assert jnp.isnan(grads.sum(axis=0)).all()
+    safe = jnp.where(valid[:, None], grads, 0).sum(axis=0)
+    np.testing.assert_array_equal(safe, 2 * SPEC.vjp(P, np.eye(8)[-1]).require())

@@ -1,4 +1,93 @@
-# ChronoPath | Phase 0 research reference
+# ChronoPath
+
+ChronoPath computes finite-grid timing for prescribed robot paths.
+The default Rust solver uses FP64 and a log barrier with strict
+feasibility checks. Native Metal FP32 and Python integrations are
+optional. This is a local research build. No hardware safety, hard
+real-time performance or bounded jerk is certified.
+
+## Build and run locally
+
+```sh
+cargo test --locked
+cargo run --locked --example barrier
+# On a Metal-capable Mac
+cargo test --release --locked --features metal
+```
+
+For Python follow [the wheel instructions](PHASE6.md), including
+the tested macOS linker workaround, then run
+`python -I bindings/example.py`. The full local macOS install matrix
+is `bash validation/check_wheels.sh`. It uses uv, Cargo, Python 3.12,
+the installed macOS 26.5 SDK and the Apple Silicon linker described
+in PHASE6.md. It creates fresh environments and prints their temporary
+directory. No package registry release is required.
+
+| Interface | Tested placement | Precision and restrictions |
+|---|---|---|
+| Rust and NumPy | CPU | FP64, strict interior required for barrier |
+| Native Metal | Apple M1 Pro | FP32 Newton and products, CPU seed and replay, explicit lane errors |
+| PyTorch | eager CPU, explicit Metal via CPU or MPS tensors | FP64 CPU or FP32 Metal, host copies, first-order backward |
+| JAX | CPU arrays and CPU lowering | FP64 with x64 enabled, optional FP32 Metal host callback, first order |
+
+Only arm64 macOS was release-tested. No CUDA, distributed transforms,
+higher derivatives or implicit device fallback. See [Phase 7](PHASE7.md)
+for final artifact checks and known limitations.
+
+## Read results before using a trajectory
+
+Use strictly increasing metre coordinates, squared path speed x≥0
+and constant stage acceleration u=Δx/(2Δs). Joint motion follows
+q̇=q'√x and q̈=q'u+q''x. Supply physically derived two-sided rows
+lower ≤ a u + b x ≤ upper. No friction or uncertainty model is
+added automatically. Adjacent prescribed stops are infeasible.
+Node checks alone miss interior peaks. Require an appropriate
+inter-sample audit for the chosen interpolation and model.
+
+Check each lane status before using its values. In Python
+`result.require()` raises for failures including finite stalled
+iterates. A CPU time budget concerns the represented discrete
+objective only. BoundExceeded means the bound was too large and
+Unverified means no certificate. Even Met does not establish
+stationarity or derivative eligibility. JVP and VJP concern the
+stationary barrier solution at fixed grid and positive fixed μ.
+Free and stop slots cannot be perturbed as prescribed speeds.
+Refinement requires a new solve and linearization. A Metal stall
+requires an explicit caller decision. No automatic CPU retry occurs.
+
+JAX failed lanes produce NaNs. Mask **both losses and per-lane
+gradients before reduction**, including when parameters are shared.
+A finite forward alone does not validate its pullback. For example,
+with static Problem `spec`, a batch `p` and x64 enabled on CPU
+
+```python
+import jax
+import jax.numpy as jnp
+from chronopath.jax import solve
+
+loss = lambda row: solve(spec, row)[-1]
+values, grads = jax.jit(jax.vmap(jax.value_and_grad(loss)))(p)
+ok = jnp.isfinite(values) & jnp.isfinite(grads).all(axis=-1)
+loss_sum = jnp.where(ok, values, 0).sum()
+grad_sum = jnp.where(ok[:, None], grads, 0).sum(axis=0)
+rejected = (~ok).sum()  # report and handle explicitly, including all failed
+```
+
+Multiplying NaN by zero does not remove it. For PyTorch use strict
+solve or select converged lanes before loss arithmetic with
+`solve_with_status`. Failed lanes must receive zero cotangent.
+
+## Evidence by phase
+
+- [Path physics, grid, reachability and LDLT](PHASE1.md)
+- [Strict interior, Newton diagnostics and time certificates](PHASE2.md)
+- [Implicit derivatives and numerical limits](PHASE3.md)
+- [Interval proofs, adaptive solves and torque replay](PHASE4.md)
+- [GPU implementation and synchronized timings](PHASE5.md)
+- [Python API, devices and transform coverage](PHASE6.md)
+- [Simulation, jerk study and release checks](PHASE7.md)
+
+# Phase 0 research reference
 
 ## CP-1. Reachability audit
 

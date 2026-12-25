@@ -96,3 +96,21 @@ def test_metal():
     a=np.tile(p,n//2)
     assert hard.solve(a).status == ('Stalled',)
     assert hard.jvp(a,a).status == ('Stalled',)
+
+
+@pytest.mark.skipif(not cp.has_metal(), reason="Metal wheel required")
+def test_invalid_status_matches_cpu():
+    spec = cp.Problem((0., .5, 1.), ("stop", "free", "stop"),
+                      ((0, False), (1, False)), .02)
+    p = np.tile([1., 0., -1., 1.] * 2, (3, 1))
+    p[1, 2] = np.nan
+    for method, arg in [('solve', None), ('jvp', p), ('vjp', np.ones((3, 6)))]:
+        def invoke(s):
+            return getattr(s, method)(p.astype(s.dtype),
+                                      *([] if arg is None else [arg.astype(s.dtype)]))
+        cpu = invoke(spec)
+        metal = invoke(replace(spec, backend='metal'))
+        assert cpu.status[1] == 'InvalidInput'
+        assert metal.status == cpu.status
+        assert np.isnan(metal.values[1]).all()
+        np.testing.assert_array_equal(metal.values[0], metal.values[2])
