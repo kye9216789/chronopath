@@ -62,3 +62,13 @@ fn greedy_stop_is_not_a_proof_of_infeasibility() {
     g.add(1, Left, row(2., 2., 0., 1.)).unwrap(); // x1+x2 <= 1, e.g. (0.5,0.5)
     assert_eq!(g.solve(0.).unwrap_err(), Error::GreedyStop);
 }
+
+#[test]
+fn positive_stage_time_must_be_representable() {
+    for step in [f64::from_bits(1), f64::MIN_POSITIVE / 2.] {
+        let g = Grid::new(&[0., step], &[Some(16.), Some(16.)]).unwrap();
+        assert_eq!(g.solve(16.).unwrap_err(), Error::Numerical);
+    }
+    let g = Grid::new(&[0., f64::MIN_POSITIVE], &[Some(1.), Some(1.)]).unwrap();
+    assert_eq!(g.solve(1.).unwrap().seconds, f64::MIN_POSITIVE);
+}

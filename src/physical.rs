@@ -79,6 +79,9 @@ pub fn rows(joints: &[Joint], torques: &[Torque]) -> Result<Vec<Row>, Error> {
             if (l == 0. && j.velocity.lower != 0.) || (r == 0. && j.velocity.upper != 0.) {
                 return Err(Error::Numerical);
             }
+            if j.velocity.lower < j.velocity.upper && l == r {
+                return Err(Error::Numerical);
+            }
             let lo = l.min(r).max(0.);
             let hi = l.max(r);
             if hi < 0. {
@@ -86,7 +89,7 @@ pub fn rows(joints: &[Joint], torques: &[Torque]) -> Result<Vec<Row>, Error> {
             }
             let square = |v: f64| {
                 let x = finite(v * v)?;
-                if v != 0. && x == 0. {
+                if v != 0. && !x.is_normal() {
                     return Err(Error::Numerical);
                 }
                 Ok(x)
@@ -104,6 +107,9 @@ pub fn rows(joints: &[Joint], torques: &[Torque]) -> Result<Vec<Row>, Error> {
             finite(t.limits.lower - t.bias)?,
             finite(t.limits.upper - t.bias)?,
         )?;
+        if t.limits.lower < t.limits.upper && bounds.lower == bounds.upper {
+            return Err(Error::Numerical);
+        }
         result.push(Row::new(t.inertia, t.quadratic, bounds)?);
     }
     Ok(result)

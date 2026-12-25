@@ -70,3 +70,37 @@ fn speed_range_loss() {
     j.velocity = limits(1e-200, 1.);
     assert_eq!(rows(&[j], &[]).unwrap_err(), Error::Numerical);
 }
+
+#[test]
+fn lost_torque_width() {
+    let mut t = Torque {
+        inertia: 1.,
+        quadratic: 0.,
+        bias: 1e16,
+        limits: limits(-1., 1.),
+    };
+    assert_eq!(rows(&[joint()], &[t]).unwrap_err(), Error::Numerical);
+    t.limits = limits(-2., 2.);
+    let r = rows(&[joint()], &[t]).unwrap();
+    assert_eq!(r[2].bounds.upper - r[2].bounds.lower, 4.);
+    t.limits = limits(0., 0.);
+    assert!(rows(&[joint()], &[t]).is_ok());
+}
+
+#[test]
+fn subnormal_velocity_square() {
+    let mut j = joint();
+    j.tangent = 1.;
+    j.velocity = limits(0., 1e-160);
+    assert_eq!(rows(&[j], &[]).unwrap_err(), Error::Numerical);
+}
+
+#[test]
+fn narrow_velocity_window_after_division() {
+    let mut j = joint();
+    j.tangent = 3.;
+    let v = 1.5f64.next_up();
+    j.velocity = limits(v, v.next_up());
+    assert_eq!(j.velocity.lower / 3., j.velocity.upper / 3.);
+    assert_eq!(rows(&[j], &[]).unwrap_err(), Error::Numerical);
+}

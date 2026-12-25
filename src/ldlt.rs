@@ -16,6 +16,16 @@ pub struct Ldlt {
     lower: Vec<f64>,
 }
 
+// A zero addend cannot cancel a nonzero exact product. Detect that
+// underflow as well as nonzero subnormal substitution results.
+fn substitute(l: f64, known: f64, rhs: f64, index: usize) -> Result<f64, FactorError> {
+    let v = (-l).mul_add(known, rhs);
+    if !v.is_finite() || v.is_subnormal() || (v == 0. && rhs == 0. && l != 0. && known != 0.) {
+        return Err(FactorError::Range(index));
+    }
+    Ok(v)
+}
+
 impl Ldlt {
     /// off[i] is A[i,i+1] = A[i+1,i]. No damping or pivot replacement.
     pub fn factor(diag: &[f64], off: &[f64]) -> Result<Self, FactorError> {
@@ -27,6 +37,9 @@ impl Ldlt {
         }
         let mut diagonal = diag.to_vec();
         let mut lower = Vec::with_capacity(off.len());
+        // Inductively bound the exact Schur pivot from below. Divide
+        // before multiplying to avoid forming e² outside float64 range.
+        let mut pivot_floor = diag[0];
         for i in 0..diag.len() {
             if i > 0 {
                 let e = off[i - 1];
@@ -34,13 +47,23 @@ impl Ldlt {
                 if !l.is_finite() || (e != 0. && !l.is_normal()) {
                     return Err(FactorError::Range(i - 1));
                 }
+                pivot_floor = if e == 0. {
+                    diag[i] // independent block
+                } else {
+                    let ratio_ceiling = (e.abs() / pivot_floor).next_up();
+                    (-ratio_ceiling).mul_add(e.abs(), diag[i]).next_down()
+                };
                 lower.push(l);
                 diagonal[i] = (-l).mul_add(e, diag[i]);
             }
             let d = diagonal[i];
             // Local cancellation guard relative to the input diagonal.
             // Do not conflate a small global scale with a bad pivot.
-            if !d.is_finite() || d <= 8. * f64::EPSILON * diag[i].abs() || !d.is_normal() {
+            if !pivot_floor.is_finite()
+                || pivot_floor <= 8. * f64::EPSILON * diag[i].abs()
+                || !d.is_normal()
+                || d <= 0.
+            {
                 return Err(FactorError::Pivot(i));
             }
         }
@@ -61,23 +84,17 @@ impl Ldlt {
         }
         let mut x = rhs.to_vec();
         for (i, &l) in self.lower.iter().enumerate() {
-            x[i + 1] = (-l).mul_add(x[i], x[i + 1]);
-            if !x[i + 1].is_finite() {
-                return Err(FactorError::Range(i + 1));
-            }
+            x[i + 1] = substitute(l, x[i], x[i + 1], i + 1)?;
         }
         for (i, (v, d)) in x.iter_mut().zip(&self.diagonal).enumerate() {
             let nonzero = *v != 0.;
             *v /= d;
-            if !v.is_finite() || (nonzero && *v == 0.) {
+            if !v.is_finite() || (nonzero && !v.is_normal()) {
                 return Err(FactorError::Range(i));
             }
         }
         for (i, &l) in self.lower.iter().enumerate().rev() {
-            x[i] = (-l).mul_add(x[i + 1], x[i]);
-            if !x[i].is_finite() {
-                return Err(FactorError::Range(i));
-            }
+            x[i] = substitute(l, x[i + 1], x[i], i)?;
         }
         Ok(x)
     }

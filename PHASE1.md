@@ -99,8 +99,9 @@ positive definite matrix. For e=A[i,i+1] it stores l=e/d[i] and
 d[i+1]=A[i+1,i+1]−l e using fused multiply-add. Each immutable solve
 performs forward substitution, diagonal division and backward substitution
 on a copy of its RHS. Time and storage are linear. The API reports a
-zero-based pivot index for nonpositive, nonnormal or locally unresolved
-pivots at or below 8 eps times the input diagonal magnitude. This
+zero-based pivot index for a nonpositive or nonnormal computed pivot,
+or if the propagated lower bound is nonfinite or at most 8 eps times
+the input diagonal magnitude. This
 conservative cancellation guard can reject positive definite inputs.
 It is not a condition estimate. Unsupported multiplier range, nonfinite
 input and solve overflow are errors. Intermediate underflow is not
@@ -128,3 +129,71 @@ Max scaled residual 1.21e-16 and max dense difference 3.56e-15. At
 condition number 7.04e13, both solvers agreed but the manufactured
 solution differed by 0.001240 after RHS formation and solving. A zero
 computed residual in float64 does not establish forward accuracy.
+
+## Helium R1 follow-up on 25cfc8f
+
+### CP-5 and CP-7 range checks
+
+A torque bias of 1e16 N m made both shifted ends of [-1,1] equal
+-1e16. A distinct velocity interval one ulp wide starting at the next
+float above 1.5 also collapsed when divided by tangent 3. Both now
+return Numerical. Exact equalities and the representable torque interval
+[-2,2] in this example still work. Nonzero velocity magnitudes must
+produce normal squared bounds. The code does not promise to detect
+partial width loss or every underflow in upstream path coefficients.
+
+With equal squared speeds 16 and the smallest positive f64 path step,
+the computed stage time used to be zero. Each stage now requires a
+normal positive duration. A subnormal duration is rejected too, while
+the smallest normal duration passes. A tiny positive contribution can
+still disappear when summed into a much larger total. Helium reported
+30 exact-rational CP-7 probes with maximum interval error 8.882e-16
+m²/s². This is reviewer evidence, separate from our upstream replay.
+
+### CP-8 propagated pivot sign
+
+For the exact real matrix represented by the input floats, write the
+Schur pivot as p[i]=a[i]−e²/p[i−1]. Start the lower bound L at a[0].
+For e≠0 and L>0, next_up(|e|/L) bounds |e|/p[i−1] from above.
+Subtract that upper quotient times |e| from a[i] in one FMA and take
+next_down. This gives a lower bound on p[i] by induction under IEEE
+round-to-nearest with gradual underflow and correctly rounded division
+and FMA. A zero edge restarts the bound at the exact next diagonal.
+Division before multiplication avoids forming a potentially overflowing
+square. Nonfinite or unresolved bounds fail closed. The former local
+8 eps margin now applies to L, with no larger threshold. The extra
+state is one scalar and the cost remains O(n). Pivot errors include
+uncertain signs and do not imply proven indefiniteness.
+
+Pivots and nonzero stored multipliers must be normal. Substitution
+rejects nonzero subnormal outputs, detected product underflow with a
+zero addend, and division of a nonzero RHS to zero or subnormal.
+FMA cancellation to zero with a nonzero addend is not fully diagnosed.
+No claim is made for flush-to-zero hardware or arbitrary extreme scales.
+
+```sh
+cargo test --test ldlt
+cargo build --example ldlt
+python3 -B validation/pivot_sign.py
+```
+
+The script uses Python 3.13 Fraction on binary64 inputs. It eliminates
+the outer variables independently for the all-ones RHS and uses the
+adjugate for the infinity-norm condition number. In validation/pivot_sign.txt
+offsets are ulps of the middle diagonal from 0.3333333333333343, with
+outer diagonal (3,1) and edges (1,3.1610136383170495e-8). Columns give
+exact-arithmetic final pivot rounded for display, reference middle
+solution, Rust middle solution or rejection, relative infinity-norm
+solution error and condition number. On 25cfc8f the computed last pivot
+was +1.87824e-15 versus −0.0188679245283 and the middle solution was
++3.55227e29 versus −3.60288e16. The revised factor rejects offsets
+−1, 0 and +1. The +1 case is SPD but fails the conservative margin.
+Offset +2 passes with condition 5.765e16 and relative error 0.167.
+A positive pivot certificate alone cannot establish solve accuracy.
+
+In a deliberately boundary-focused sweep, vary the middle entry by ±1
+ulp including zero offset, the second edge within two ulps of the
+rounded SPD threshold, both signs and scales 2^-500, 1 and 2^500.
+All 54 indefinite and all 36 SPD samples were rejected. This is not a
+population rejection rate. The 11 previous dense comparisons and 44
+RHS still reproduce validation/ldlt.txt byte for byte.

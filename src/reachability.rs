@@ -128,7 +128,11 @@ impl Grid {
                     return Err(Error::Numerical);
                 }
             }
-            seconds = finite(seconds + self.spans[i] / (x[i].sqrt() + next.sqrt()))?;
+            let time = self.spans[i] / (x[i].sqrt() + next.sqrt());
+            if !time.is_normal() {
+                return Err(Error::Numerical);
+            }
+            seconds = finite(seconds + time)?;
             x.push(next);
             u.push(acceleration);
         }
