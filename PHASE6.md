@@ -63,3 +63,31 @@ input storage, shape and dtype errors, mixed invalid lanes, loose
 convergence and IterationLimit with Met. The real Metal two-stage
 comparison passed 1e-5 absolute tolerance, while the 16-stage μ=1e-6
 stall propagated through JVP. No other platform ABI was tested.
+
+## CP-23 PyTorch
+
+Install torch==2.16.0 in the test environment (optional extra torch).
+Run `python -I -m pytest -qs "$root/bindings/tests/test_torch.py"`.
+chronopath.torch.solve(spec,p) is an eager custom autograd Function.
+CPU float64 uses the Rust CPU solver. CPU or MPS float32 requires the
+explicit metal backend. It copies tensors through CPU NumPy and returns
+to the input device. MPS does not share a command queue with the native
+solver. There is no CUDA or implicit CPU fallback. Input version tracking
+guards mutation. Backward re-solves with the original inputs and requests
+the Rust VJP. create_graph=True is rejected. No torch.func, compilation,
+forward AD or higher-order support is claimed.
+
+The strict call raises on a failed forward. solve_with_status returns
+(values, converged) with NaNs for failed lanes. Select valid lanes before
+forming the loss. Failed lanes require zero cotangent and receive zero
+gradient. A failed VJP on a converged lane raises, even for a loose
+forward tolerance. Status alone never promises derivative eligibility.
+
+All four PyTorch tests passed. FP64 gradcheck used eps=1e-5, atol=1e-8,
+rtol=1e-6 on the coupled Phase 3 fixture. Seed 2301, four independent
+normalized directions per h, fresh forward loss differences at
+1e-3, 1e-4, 1e-5, 1e-6 gave maximum absolute errors 7.89e-7,
+3.08e-8, 4.28e-11, 5.49e-10. Both CPU-staged Metal and actual MPS
+tensor time gradients differed from CPU FP64 by at most 6.38e-8 on
+the two-stage fixture. Strided batch isolation, mutation, invalid
+device/dtype, loose tolerance and higher-order rejection were tested.
