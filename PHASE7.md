@@ -50,3 +50,65 @@ excesses 3.008 rad/s and 62.781 rad/s². Peak requested excess reached
 indicate controller failure under saturation. No hardware was actuated.
 These samples give no continuous guarantee or evidence about real
 tracking, friction, contact, actuator bandwidth or unmodeled delays.
+
+## CP-26 Jerk research, no production promotion
+
+From a CP-22 CPU wheel environment with NumPy 2.5.5 run
+
+```sh
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 python -I research/jerk.py
+```
+
+One metre straight line, 12 uniform stages, rest endpoints, acceleration
+bound a=1 m/s², speed ceiling 2 m/s (checked, redundant), μ=.01 s.
+D maps interior x to u, B maps x to consecutive differences of u.
+Minimize the same log-barrier objective plus λ‖Bx‖²/2. λ has units
+s⁵/m². The penalty preserves strict convexity, adds λBᵀB and expands
+the tridiagonal Hessian to pentadiagonal. A fixed-band factorization
+would still be linear in grid size. The independent NumPy prototype
+uses dense solves and measures no production throughput. It compares
+unpenalized x,T and their derivatives with respect to a against the
+Rust wheel (maximum discrepancies 3.17e-14 and 8.07e-14). For λ≥0
+differentiate stationarity at fixed μ and compare to independent
+re-solves at h=1e-3,1e-4,1e-5. The largest absolute discrepancy
+across x and T at h=1e-5 was 9.94e-11. Hessian 2-norm conditions
+were 323–575. Timings are medians of 21 warmed single-thread requests
+including the implicit solve and condition estimate, M1 Pro, CPython
+3.12.9. See research/jerk.txt for the sampled run.
+
+| λ | T s | peak acceleration m/s² | internal jump m/s² | midpoint proxy m/s³ | steps | μs |
+|---|---:|---:|---:|---:|---:|---:|
+|0|2.07775|.97367|.60836|6.1942|9|1009|
+|.1|2.08832|.97344|.35982|3.5561|9|999|
+|1|2.13381|.96771|.23908|2.2136|7|798|
+
+The proxy divides each jump by the mean adjacent stage duration.
+Between switches path jerk is zero. At a switch acceleration jumps,
+so classical jerk is undefined and the distributional derivative
+contains an impulse. At λ=1 sampling across the largest internal
+jump over 1 ms versus .1 ms gives 239 versus 2391 m/s³. Entering
+from a hold adds an unpenalized jump of .968 m/s². Hard jump bounds
+are affine strips but do not bound jerk. For a smooth path even
+constant u gives joint jerk q''' v³+3q''vu, with an additional
+q' du/dt when u varies. A bound on |√x du/ds| is generally nonconvex
+in these coordinates. For bound 1 the pairs (x,du/ds)=(1,1),(4,.5)
+pass but their midpoint fails.
+
+The second alternative is an analytic single segment
+10r³−15r⁴+6r⁵ with r=t/T. Its peak speed, acceleration and jerk are
+1.875/T, 10/(√3 T²), 60/T³. Zero endpoint accelerations allow
+joining holds with bounded one-sided jerk, though jerk itself jumps.
+Taking the maximum of the three minimum durations solves a scalar
+feasibility problem for this restricted family. With jerk limit 3
+or 6 m/s³ the respective durations are 2.71442 and 2.40281 s,
+peak jerks 3 and 4.32506 m/s³, dT/da 0 and −1.20141. Maximum
+derivative discrepancy at h=1e-5 was 7.35e-11. Active ties can
+lack a derivative. Both analytic calculations took about .96 μs.
+At exact limits floating evaluation overshot by up to 9e-16 in the
+respective units. These formulas supply no physical margin.
+
+Keep both alternatives experimental. Jump regularization changes
+factor bandwidth and leaves impulses. Quintic timing costs more
+travel time here and does not address general coupled torque limits.
+Neither the CP-11 time certificate nor CP-13 factors can be reused
+unchanged for the penalized objective. No production APIs were changed.
