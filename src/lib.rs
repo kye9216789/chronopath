@@ -15,6 +15,7 @@ pub(crate) fn finite(x: f64) -> Result<f64, Error> {
 }
 pub mod barrier;
 pub mod budget;
+pub mod dynamics;
 pub mod grid;
 pub mod interior;
 pub mod ldlt;

@@ -74,3 +74,58 @@ interior prescribed stop, budget exits, infeasible next solve and a
 one-ulp interval where the rounded tangent passes but exact replay
 detects an excess and refinement reports Precision. Bisection need
 not resolve a touching bound or produce a feasible mesh.
+
+## CP-18 Independent rigid-body replay
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --release --locked
+cargo build --locked --examples
+python3 -B -W error validation/compare_dynamics.py
+```
+
+The vertical 2R fixture uses shoulder angle from horizontal and relative
+elbow angle, counterclockwise positive. Link (length m, centre m, mass
+kg, centroidal inertia kg m²) tuples are (.8,.4,2,.11) and
+(.6,.3,1.2,.036), gravity 9.81 m/s² downward. On [0,1] m the angles
+are .2+.7s−.2s² and −.6+.3s+.35s² rad. The example solves uniform
+4- and 16-stage grids with initial x=0 or .25 m²/s², final x=0,
+μ=1e-4 s, absolute limits 2 rad/s, 3 rad/s² and (22,4) N m at
+both ends of each stage. The trigonometric projected coefficients
+are evaluated directly at nodes and replay points. They are outside
+the polynomial proof domain of CP-16. Each stage contributes 33
+samples including both one-sided knot limits, 1320 total.
+
+Arm::project uses M(q)q' and M(q)q'' plus the quadratic velocity
+terms and gravity. Arm::replay separately takes joint velocities
+and accelerations, computes centre accelerations and sums rigid-body
+moments about each joint. A third check uses 72-digit Decimal Cartesian
+kinetic and potential energy, independently differentiating the
+Lagrangian by symmetric differences of step 1e-17 in time, angle and
+velocity. The script reconstructs q, q̇, q̈ from sampled s,x,u.
+Analytic tests isolate static gravity, speed-only and off-diagonal
+acceleration effects. See validation/dynamics.txt for per-joint maxima.
+
+| Source | Observed maximum absolute torque difference (N m) | Interpretation |
+|---|---:|---|
+| Numerical | 8.45e-15 projected, 7.38e-15 moment replay | Against Decimal, includes binary input representation |
+| Discretization | .062108 at 4 stages, .004184 at 16 | Endpoint torque interpolation versus interior replay, trajectories re-solved |
+| Model scenario | .141107 | Increase link 2 mass by 1% only, holding COM and inertia fixed |
+| Tracking scenario | .013538 | Add .001 rad shoulder position error only at unchanged velocity and acceleration |
+
+All nodes passed. At four stages the elbow reached 4.002399 N m
+between nodes, exceeding its limit by .00239929 N m despite a node
+peak of 3.999193 N m. This failure is a required regression. The
+16-stage sampled peak was 3.997281 N m. Neither observation bounds
+unsampled times. Scenario offsets are synthetic probes. No measured
+model uncertainty or tracking envelope was provided, so no hardware
+margin can be assigned. These maxima cannot be summed into a safety
+certificate. Friction (including viscous, Coulomb and stiction), motor
+dynamics, external forces, impulses and compliance are unsupported.
+
+All 60 Rust tests passed in debug and release. Phase 0's 17 tests
+passed. Phase 1 official TOPPRA v0.6.2, LP, LDLT and pivot comparisons,
+Phase 2 interior, barrier and budget checks and Phase 3 sensitivity
+checks reproduced the earlier results on the same local toolchain.
