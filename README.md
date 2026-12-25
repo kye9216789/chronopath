@@ -161,7 +161,7 @@ of x between nodes can fall below it at missed switches, increasing time.
   invalid grids, nonfinite limits, unreachable speed and adjacent stops
   are checked separately.
 * barrier rows give p (m²/s²), μ (s), time gap (s), minimum slack in
-  squared-speed units, absolute stationarity residual, scalar H, dz/dp,
+  squared-speed units, absolute retained stationarity residual, scalar H, dz/dp,
   absolute hard derivative bias (None at switch), and absolute errors
   against re-solved central differences at 1e-6, 1e-7, 1e-8 in p.
   Across 12 cases max gap was 0.028799 s, minimum slack 7.15e-6
@@ -178,7 +178,7 @@ constraint certification and production performance remain untested.
 
 ### Helium R1 replication and numerical limits
 
-To replay the pre-fix cases, copy test_scales.py into a temporary directory
+To replay the pre-fix cases, copy test_scales.py from commit 5a3f868 into a temporary directory
 with `git show 2c9e143:reference.py` saved there as reference.py and run
 `python3 -B -m unittest -v test_scales` there. At L=100 m, 10 equal
 steps, a=V numerically 1000, 5000, 10000 and 100000, the original
@@ -218,7 +218,7 @@ They are rejected. For (1.2,1e-14) the old relative derivative error
 was 0.02366. Stress rows give p, μ, cap multiplicity k, relative z and
 dz/dp errors and scaled residual. Independent 240-step Decimal bisection
 and central differences at 1e-25 min(p,1) give maxima 2.23e-16,
-3.11e-15 and 7.89e-16 respectively across three accepted cases,
+3.11e-15 and 7.90e-16 respectively across three accepted cases,
 including μ=1e155. With k=2, m=7 (four acceleration rows, positivity
 and two caps). The test uses diameter min(p,1) and checks the gap
 with the corresponding residual allowance. These samples provide no
@@ -227,7 +227,7 @@ uniform error bound for arbitrary scales or cap multiplicities.
 ### Neon R1 replication on 5a3f868
 
 Run the full suite above or `python3 -B -m unittest -v test_neon`.
-For the earlier version create a temporary directory, place test_neon.py
+For the earlier version create a temporary directory, place test_neon.py from 4b7aad4
 there with reference.py and test_scales.py from `git show 5a3f868:<file>`,
 and run the latter command there. The original review targeted 2c9e143.
 On 5a3f868 all five D1 cases and the first two D2 cases already passed.
@@ -246,8 +246,8 @@ the first solve still missed that node. If validation fails, solve again
 from the seed maximizing the sum of scaled free nodes with the same
 constraints. The attainable greatest vector proved above uniquely
 maximizes this sum since every weight is positive. This fallback applies
-only to this scalar model. Both solves must independently pass the same
-checks before their output can be used. Neither receives the envelope
+only to this scalar model. A passing primary solve returns immediately. If retried,
+only a fallback passing the same checks can supply the output. Neither receives the envelope
 as input.
 
 * neon rows report L, minimum step, a, V, start speed, time, absolute
@@ -263,9 +263,75 @@ as input.
   six cases were 1.12e-16, 6.78e-20 and 2.23e-16 respectively.
 * near rows report p, μ, relative z and dz/dp errors, retained and
   reconstructed absolute residuals divided by the sum of absolute
-  stationarity terms at rounded z, and relative H error. Maxima versus
+  stationarity terms for each respective representation, and relative H error. Maxima versus
   Decimal were 2.23e-16, 2.23e-16 and 3.34e-15 for z, dz/dp and H.
-  Retained residual ratios reached 7.23e-16. Reconstructing the slack
+  Retained residual ratios reached 8.50e-16. Reconstructing the slack
   gave up to 0.14933 at p=1, μ=1e-16. The returned diagnostics cannot
   certify that rounded iterate. Extreme inputs with unresolved roots,
   curvature overflow or sensitivity underflow are rejected in the tests.
+
+### Neon R2 and Helium rounding checks
+
+Run `python3 -B -W error -m unittest -v > /tmp/chronopath-r3.txt` and
+`diff -u results.txt /tmp/chronopath-r3.txt`. To replay D1, copy only
+test_r2.py alongside the original reference.py and test_scales.py from
+4b7aad4 and run `python3 -B -m unittest test_r2.RoundTwo.test_asymmetric`
+there. The original solver rejected 24 of the 30 moving cases. The
+geometric grid passed with little margin. These are sampled comparisons
+on the Python and SciPy versions above.
+
+**D1. Moving boundaries.** For each free node we scale x by the minimum
+of V², left+4a times distance from the left, and right+4a times distance
+from the right (left and right are squared boundary speeds). Each distance
+term uses its own boundary. The factor four makes this scale between the
+greatest feasible x and twice that value, so the optimum in scaled units
+lies in [1/2,1]. The epsilon floor cannot exclude it. Row scaling and
+the analytic objective use these units. The separate factor-two envelope
+remains a validation check only.
+
+On the grid refined at both ends, a few ulps near the moving end produced
+6.06e-8 relative acceleration excess after scaling alone. When a row
+exceeds the existing 1e-8 budget, forward and reverse passes lower only
+violating free nodes by at most 32 local ulps per adjustment, rounding
+toward feasibility. This small correction covers the observed SLSQP
+roundoff without projecting arbitrary profiles. Endpoints remain fixed.
+The original relative physical and optimality checks still apply to the
+returned vector. If neither candidate passes, solve raises. Extremely
+short steps near moving endpoints can still be unrepresentable.
+
+The test oracle propagates squared speeds forward and clips backward.
+For [0,1e-8,2e-8,.5,1] with a=1, V=2 and speeds 0 to 1 it gives
+[0,2e-8,4e-8,1,1]. Acceleration to 1 m/s takes 1 s over the first
+half metre, then cruising takes .5 s. The discrete time is **1.5 s**.
+Moving rows give case index (test_r2.py order), reversal flag, common
+multiplier on length, acceleration and speed, time and absolute time
+error (s), relative interior node error and relative acceleration excess.
+Negating the reversed grid preserves tiny distances. Across five grids,
+two directions and three scales, maxima were 4.45e-16 s, 1.12e-14
+and 5.03e-9 respectively.
+
+**D2. Same-point certificates.** The four-value barrier API is unchanged.
+barrier_details additionally exposes the retained upper slack and the
+sum of absolute residual terms from that representation. All exported
+time bounds use barrier_checks.py to recompute the time gap, residual
+and its own normalization at the exported float in 90-digit Decimal.
+The scaled retained residual is a separate solver diagnostic.
+
+Rounding rows list p, μ, k, exported time gap, invalid mixed allowance
+(for comparison only), exported allowance, retained and exported residual
+ratios, and relative retained slack error against Decimal bisection.
+At p=.5, μ=7.9671135249850677e-18, k=20 the gap 3.1402e-16 s
+exceeds the mixed 2.0183e-16 s. The consistent allowance is 0.6966 s.
+At p=1, μ=3.9309e-17, k=1 the mixed inequality happens to hold, yet
+the exported residual ratio is 0.3063. At this literal μ the naive
+float64 gap is 4.4409e-16 s versus 2.2204e-16 s in Decimal. The mixed
+allowance here is 2.4794e-15 s, so the smaller Helium allowance was
+not reproduced at the supplied precision. Across both cases retained slack
+relative error was at most 1.78e-15. A valid bound may be very loose.
+
+**D3. Primary coverage.** Three ordinary 21-node grids must converge
+with `allow_fallback=False`. This isolates the time objective even if the
+scalar fallback could recover. Overflow of the total grid span raises
+ValueError without a NumPy warning. Integral NumPy copy counts are
+accepted, while booleans remain invalid. No general KKT certificate,
+multivariate barrier or continuous robot safety claim is implied.

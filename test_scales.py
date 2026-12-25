@@ -6,7 +6,9 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from reference import barrier, continuous, duration, solve
+from barrier_checks import exported_bound
+
+from reference import barrier_details, barrier, continuous, duration, solve
 
 
 def decimal_root(p, mu, copies):
@@ -73,14 +75,14 @@ class ScaleTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         barrier(p, mu, k)
                     continue
-                z, dz, r, h = barrier(p, mu, k)
-                scale = z**-1.5 + mu*(1/z+k/(p-z)+2/(1-z)+2/(1+z))
+                z, dz, r, h, _, scale = barrier_details(p, mu, k)
                 print('stress', p, mu, k, abs(z/expected-1), abs(dz/derivative-1), abs(r)/scale)
                 self.assertTrue(0 < z < upper and np.isfinite(h))
                 self.assertLess(abs(z/expected-1), 1e-13)
                 self.assertLess(abs(dz/derivative-1), 1e-9)
                 self.assertLess(abs(r)/scale, 1e-10)
-                self.assertLessEqual(2/np.sqrt(z)-2/np.sqrt(upper), (5+k)*mu+upper*abs(r))
+                gap, bound, _ = exported_bound(z, p, mu, k)
+                self.assertTrue(0 <= gap <= bound)
 
     def test_invalid(self):
         for func, args in [(solve, ([0, 1], 1, 1, 1e-165, 1)),

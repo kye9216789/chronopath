@@ -4,7 +4,9 @@ import unittest
 
 import numpy as np
 
-from reference import barrier, continuous, duration, solve
+from barrier_checks import exported_bound
+
+from reference import barrier_details, barrier, continuous, duration, solve
 from test_scales import decimal_reference, decimal_root
 
 
@@ -78,12 +80,12 @@ class Neon(unittest.TestCase):
                     errors = abs(z-float(ref[1])), abs(dz-dz_ref), abs(dt-dt_ref)
                     print('objective', p, mu, k, *errors)
                     self.assertLess(max(errors), 1e-11)
-                    bound = (5+k)*mu+min(p, 1.)*abs(r)
-                    self.assertTrue(0 <= 2/np.sqrt(z)-2/np.sqrt(min(p, 1.)) <= bound)
+                    gap, bound, _ = exported_bound(z, p, mu, k)
+                    self.assertTrue(0 <= gap <= bound)
 
     def test_near_cap(self):
         for p, mu in [(1e-8, 1e-10), (1e-4, 1e-8), (1., 1e-16)]:
-            z, dz, r, h = barrier(p, mu)
+            z, dz, r, h, _, norm = barrier_details(p, mu)
             expected, derivative = decimal_reference(p, mu, 1)
             with localcontext() as ctx:
                 ctx.prec = 85
@@ -93,9 +95,9 @@ class Neon(unittest.TestCase):
                 h_ref = Decimal('1.5')/(q*q*q.sqrt()) + Decimal(mu)*bound
                 h_error = abs(h/float(h_ref)-1)
             # Evaluate at the exported float, separately from retained slack.
-            terms = [-z**-1.5, -mu/z, mu/(p-z), 2*mu/(1-z), -2*mu/(1+z)]
-            norm = sum(map(abs, terms))
-            rounded = abs(sum(terms))/norm
+            gap, bound, ratio = exported_bound(z, p, mu)
+            self.assertTrue(0 <= gap <= bound)
+            rounded = float(ratio)
             print('near', p, mu, abs(z/expected-1), abs(dz/derivative-1),
                   abs(r)/norm, rounded, h_error)
             self.assertLess(abs(z/expected-1), 1e-14)

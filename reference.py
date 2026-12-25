@@ -1,6 +1,7 @@
 """Float64 research oracle for a straight path with symmetric limits, SI units."""
 from math import fsum, sqrt
-from numbers import Real
+from numbers import Integral, Real
+from typing import NamedTuple
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, brentq, minimize
@@ -61,21 +62,43 @@ def duration(x, h):
     return total
 
 
-def solve(grid, acceleration, speed, start=0., end=0.):
-    """Minimize convex time with SLSQP. Return squared speeds and seconds."""
+def _trim_roundoff(x, limits):
+    """Reduce only roundoff-sized violations, preserving fixed endpoints."""
+    for indices in (range(1, len(x)-1), range(len(x)-2, 0, -1)):
+        step = indices.step
+        for i in indices:
+            neighbor = x[i-step]
+            limit = limits[min(i, i-step)]
+            if x[i]-neighbor <= limit:
+                continue
+            candidate = neighbor+limit
+            if candidate-neighbor > limit:
+                candidate = np.nextafter(candidate, -np.inf)
+            # Only adjust a few last bits of an existing optimizer result.
+            if x[i]-candidate <= 32*np.spacing(x[i]):
+                x[i] = candidate
+
+
+def solve(grid, acceleration, speed, start=0., end=0., *, allow_fallback=True):
+    """Minimize convex time with SLSQP. Return squared speeds and seconds.
+
+    Set allow_fallback=False to test the time objective alone. Otherwise
+    a failed validation triggers the scalar monotone objective.
+    """
     acceleration, speed = positive(acceleration, speed)
     start, end = scalar(start), scalar(end)
     grid = vector(grid)
     if grid.size < 2 or not all(0 <= v <= speed for v in (start, end)):
         raise ValueError("invalid grid or boundary speeds")
     with np.errstate(over='ignore', under='ignore'):
+        length = grid[-1]-grid[0]
         h = np.diff(grid)
         limits = acceleration*h*2
         budget = limits.sum()
     cap = speed*speed
     left, right = start*start, end*end
     tiny = np.finfo(float).tiny
-    if (not np.isfinite(budget) or min(limits) < tiny or
+    if (not np.isfinite(length) or not np.isfinite(budget) or min(limits) < tiny or
             any(v and not tiny <= v*v < np.inf for v in (start, end, speed))):
         raise ValueError("invalid grid or unsupported squared-speed scale")
     if abs(right-left) > budget:
@@ -89,8 +112,16 @@ def solve(grid, acceleration, speed, start=0., end=0.):
 
     # Diagonal preconditioner from local travel distances. The factor four
     # keeps it distinct from the exact attainable profile.
-    distance = np.minimum(grid[1:-1]-grid[0], grid[-1]-grid[1:-1])
-    scale = np.minimum(cap, max(left, right)+4*acceleration*distance)
+    from_left = grid[1:-1]-grid[0]
+    from_right = grid[-1]-grid[1:-1]
+    distance = np.minimum(from_left, from_right)
+    with np.errstate(over='raise'):
+        try:
+            scale = np.minimum(cap, np.minimum(left+4*(acceleration*from_left),
+                                               right+4*(acceleration*from_right)))
+            upper = cap/scale
+        except FloatingPointError as exc:
+            raise ValueError("unsupported node scale") from exc
     if not np.isfinite(scale).all() or min(scale) < tiny:
         raise ValueError("unsupported node scale")
     delta = np.diff(np.eye(grid.size), axis=0)[:, 1:-1]*scale
@@ -102,7 +133,7 @@ def solve(grid, acceleration, speed, start=0., end=0.):
     # budget. Clipping to a constant cap preserves its Lipschitz bound.
     base = np.interp(grid[1:-1], grid[[0, -1]], fixed[[0, -1]])
     reserve = budget - abs(right-left)
-    lift = .5*reserve*(distance/(grid[-1]-grid[0]))
+    lift = .5*reserve*(distance/length)
     initial = np.minimum(base+lift, cap)/scale
     unit = duration(np.r_[left, scale, right], h)
 
@@ -118,18 +149,22 @@ def solve(grid, acceleration, speed, start=0., end=0.):
     # derivative at zero and independently reject any floor-induced bias.
     # Independent upper bounds from integrating each acceleration limit.
     # Their pointwise minimum is attainable for this scalar model.
-    envelope = np.minimum(cap, np.minimum(left+2*acceleration*(grid-grid[0]),
-                                         right+2*acceleration*(grid[-1]-grid)))
+    envelope = np.minimum(cap, np.minimum(left+2*(acceleration*(grid-grid[0])),
+                                         right+2*(acceleration*(grid[-1]-grid))))
+
     def monotone_objective(z):
         # A greatest feasible vector exists here, so maximizing any strictly
         # positive weighted sum selects that same vector even on tiny stages.
         return -z.sum(), -np.ones_like(z)
 
-    for cost in (objective, monotone_objective):
+    costs = (objective, monotone_objective) if allow_fallback else (objective,)
+    for cost in costs:
         result = minimize(cost, initial, method="SLSQP", jac=True,
-                          bounds=Bounds(np.finfo(float).eps, cap/scale), constraints=[rows],
+                          bounds=Bounds(np.finfo(float).eps, upper), constraints=[rows],
                           options={"ftol": 1e-14, "maxiter": 500})
         x = np.r_[left, result.x*scale, right]
+        if np.any(abs(np.diff(x)) > limits*(1+1e-8)):
+            _trim_roundoff(x, limits)
         error = np.max(abs(x[1:-1]/envelope[1:-1]-1))
         violation = max(np.max(abs(np.diff(x))/limits)-1, max(x)/cap-1, 0.)
         if (result.success and np.isfinite([error, violation, result.fun]).all()
@@ -138,11 +173,26 @@ def solve(grid, acceleration, speed, start=0., end=0.):
     raise RuntimeError(f"{result.message}, relative error {error}, violation {violation}")
 
 
-def barrier(p, mu, copies=1):
-    """Return z, dz/dp, F, H using a separately resolved upper slack."""
+class BarrierDetails(NamedTuple):
+    z: float
+    derivative: float
+    residual: float
+    curvature: float
+    upper_slack: float
+    residual_norm: float
+
+
+def barrier_details(p, mu, copies=1):
+    """Resolve the upper slack separately from rounded z.
+
+    F, H and dz/dp use that retained slack. residual_norm sums the
+    absolute terms of this same F. Recompute F from z for a bound on
+    the exported float, whose reconstructed slack can differ materially.
+    """
     p, mu = positive(p, mu)
-    if type(copies) is not int or copies < 1:
+    if isinstance(copies, bool) or not isinstance(copies, Integral) or copies < 1:
         raise ValueError("need at least one cap")
+    copies = int(copies)
     upper = min(1., p)
 
     def evaluate(t):
@@ -170,4 +220,13 @@ def barrier(p, mu, copies=1):
     if (not 0 < z < upper or not np.isfinite([r, norm, curvature, derivative]).all()
             or abs(r)/norm > 1e-10 or derivative <= 0):
         raise ValueError("unresolved barrier optimum or sensitivity")
-    return z, derivative, r, curvature
+    return BarrierDetails(z, derivative, r, curvature, min(cap, acc), norm)
+
+
+def barrier(p, mu, copies=1):
+    """Return rounded z and retained-slack dz/dp, F and H.
+
+    F is not a residual certificate at rounded z. See barrier_details
+    for the retained slack and its matching residual normalization.
+    """
+    return barrier_details(p, mu, copies)[:4]

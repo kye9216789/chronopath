@@ -1,5 +1,7 @@
 import unittest
 import numpy as np
+
+from barrier_checks import exported_bound
 from reference import solve, continuous, barrier
 
 
@@ -40,7 +42,8 @@ class Reference(unittest.TestCase):
                 print("barrier", p, mu, gap, slack, abs(r), h, dz, bias, *errors)
                 self.assertGreater(slack, 0)
                 self.assertLess(abs(r), 1e-9)
-                self.assertTrue(0 <= gap <= 6*mu+min(p, 1.)*abs(r))
+                exact_gap, bound, _ = exported_bound(z, p, mu)
+                self.assertTrue(0 <= exact_gap <= bound)
                 self.assertLess(max(errors[-2:]), 2e-6)
         self.assertAlmostEqual(barrier(1., 1e-5)[1], 1/3, delta=2e-5)
         self.assertAlmostEqual(barrier(1., 1e-5, 2)[1], .5, delta=4e-5)
