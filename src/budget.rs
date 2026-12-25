@@ -1,0 +1,175 @@
+//! A posteriori time gap for the actual exported profile.
+use crate::{
+    barrier::{Failure, Options, Solution, audit_gradient},
+    grid::{Grid, q},
+    interior::Problem,
+};
+use num_rational::BigRational as Q;
+use num_traits::{Signed, ToPrimitive, Zero};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Gap {
+    pub barrier: f64,
+    pub finite_iteration: f64,
+    pub roundoff: f64,
+    pub total: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Budget {
+    Met(Gap),
+    /// Upper bound is too large. The actual error may be smaller.
+    BoundExceeded(Gap),
+    Unverified,
+}
+
+fn directed(v: Q, up: bool) -> Option<f64> {
+    let f = v.to_f64()?;
+    if !f.is_finite() {
+        return None;
+    }
+    let out = if up && q(f) < v {
+        f.next_up()
+    } else if !up && q(f) > v {
+        f.next_down()
+    } else {
+        f
+    };
+    (out.is_finite() && if up { q(out) >= v } else { q(out) <= v }).then_some(out)
+}
+
+// Tighten and independently verify the sqrt enclosure using exact squares.
+fn speed(x: f64) -> Option<[Q; 2]> {
+    if x == 0. {
+        return Some([Q::zero(), Q::zero()]);
+    }
+    let s = x.sqrt();
+    let l = q(s.next_down());
+    let h = q(s.next_up());
+    (&l * &l <= q(x) && &h * &h >= q(x)).then_some([l, h])
+}
+
+impl Problem<'_> {
+    fn gap(&self, p: &Solution) -> Option<Gap> {
+        let x = &p.x;
+        if x.len() != self.grid.fixed.len()
+            || self.m != p.inequalities
+            || !p.mu.is_normal()
+            || p.mu <= 0.
+            || !p.seconds.is_finite()
+            || p.seconds <= 0.
+            || x.iter()
+                .zip(&self.grid.fixed)
+                .any(|(&v, f)| !v.is_finite() || f.map_or(v <= 0., |t| v != t))
+        {
+            return None;
+        }
+        let g = audit_gradient(self, p)?;
+        let (left, _, _) = self.ranges(0).ok()?;
+        let (right, _, _) = self.ranges(1).ok()?;
+        let mut grad = vec![[Q::zero(), Q::zero()]; x.len()];
+        let mu = q(p.mu);
+        let mut time = [0., 0.];
+        for (i, rows) in self.stages.iter().enumerate() {
+            let v = [speed(x[i])?, speed(x[i + 1])?];
+            let span = q(self.grid.spans[i]);
+            for side in 0..2 {
+                let sum = &v[0][side] + &v[1][side];
+                if sum.is_zero() {
+                    return None;
+                }
+                // Smaller speeds give a larger time and a more negative derivative.
+                time[1 - side] = directed(q(time[1 - side]) + &span / &sum, side == 0)?;
+                for j in 0..2 {
+                    if self.grid.fixed[i + j].is_none() {
+                        grad[i + j][side] -= &span / (q(2.) * &v[j][side] * &sum * &sum);
+                    }
+                }
+            }
+            for row in rows {
+                let value = row.value(&x[i..]);
+                let l = &value - &row.lo;
+                let h = &row.hi - value;
+                if l <= Q::zero() || h <= Q::zero() {
+                    return None;
+                }
+                let slope = &mu / h - &mu / l;
+                for j in 0..2 {
+                    let a = &slope * &row.c[j];
+                    for endpoint in &mut grad[i + j] {
+                        *endpoint += &a;
+                    }
+                }
+            }
+        }
+        let mut roundoff = directed(
+            (q(p.seconds) - q(time[0]))
+                .abs()
+                .max((q(time[1]) - q(p.seconds)).abs()),
+            true,
+        )?;
+        let mut finite_iteration = 0.;
+        for i in 0..x.len() {
+            if self.grid.fixed[i].is_some() {
+                continue;
+            }
+            let lo = left[i].lo.clone().max(right[i].lo.clone());
+            let hi = left[i].hi.iter().chain(&right[i].hi).min()?;
+            let radius = (q(x[i]) - lo).max(hi - q(x[i]));
+            if radius < Q::zero() {
+                return None;
+            }
+            let mut delta = Q::zero();
+            for endpoint in &grad[i] {
+                delta = delta.max((endpoint - &mu / q(x[i]) - q(g[i])).abs());
+            }
+            roundoff = directed(q(roundoff) + delta * &radius, true)?;
+            finite_iteration = directed(q(finite_iteration) + q(g[i]).abs() * radius, true)?;
+        }
+        let barrier = directed(mu * Q::from_integer(self.m.into()), true)?;
+        let total = directed(q(barrier) + q(finite_iteration) + q(roundoff), true)?;
+        Some(Gap {
+            barrier,
+            finite_iteration,
+            roundoff,
+            total,
+        })
+    }
+}
+
+impl Grid {
+    /// Audit does not trust a stored residual, convergence flag or slack.
+    pub fn assess(&self, p: &Solution, seconds: f64) -> Budget {
+        if !seconds.is_finite() || seconds < 0. {
+            return Budget::Unverified;
+        }
+        match Problem::new(self).ok().and_then(|model| model.gap(p)) {
+            Some(g) if g.total <= seconds => Budget::Met(g),
+            Some(g) => Budget::BoundExceeded(g),
+            None => Budget::Unverified,
+        }
+    }
+    /// Reserve half the target for finite iteration and floating-point error.
+    pub fn barrier_budget(
+        &self,
+        seconds: f64,
+        iterations: usize,
+    ) -> Result<(Solution, Budget), Failure> {
+        if !seconds.is_normal() || seconds <= 0. {
+            return Err(Failure::InvalidOptions);
+        }
+        let m = Problem::new(self)?.m;
+        let mu = if m == 0 {
+            1.
+        } else {
+            seconds / (2. * m as f64)
+        };
+        let p = self.barrier(Options {
+            mu,
+            max_iterations: iterations,
+            ..Options::default()
+        })?;
+        let budget = self.assess(&p, seconds);
+        Ok((p, budget))
+    }
+}

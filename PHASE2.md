@@ -91,3 +91,49 @@ minimum slack 1.77e-5, max condition 1.183 and linear residual
 8.13e-17. Hessian vs gradient differences at step 1e-5 on a coupled
 right-end row had maximum absolute error 1.51e-8. This comparison
 does not qualify ill-conditioned or large robotic systems.
+
+## CP-11 Exported time budget
+
+Grid::barrier_budget reserves half the requested seconds for mμ and
+uses the other half as headroom. Grid::assess can also audit a supplied
+Solution. Met requires an upper bound no larger than the target.
+BoundExceeded means the certificate is too loose or the iterate is too
+far from optimal. Unverified supplies no numeric bound. Newton status
+and certificate status are separate.
+
+For each free node intersect forward and reverse outer projections to
+bound every feasible coordinate. Let R_i be the maximum distance from
+the exported coordinate to either endpoint. At the exported x use
+λ_j=μ/slack_j. Convexity and feasibility of x* give
+
+```text
+T(x)−T* <= mμ + Σ R_i |g_i| + Σ R_i |r_i−g_i|
+```
+
+Here r is the exact barrier gradient and g is its recomputed FP64
+counterpart. The first sum is the finite iteration term. The second is
+charged to roundoff along with the difference between reported seconds
+and enclosed T(x). Audit uses exact rational row slacks and barrier
+derivatives at exported floats. It brackets square roots by adjacent
+floats, verifies the squares, and encloses the monotone time and time
+gradient terms. Rational-to-float sums are rounded outward and checked.
+This one-time audit is separate from the Newton loop. It bounds the
+represented discrete model only, with no continuous discretization or
+upstream coefficient uncertainty allowance.
+
+```sh
+cargo test --test budget -- --nocapture
+cargo build --example barrier
+python3 -B validation/compare_budget.py
+```
+
+validation/budget.txt records node count, budget in seconds, iteration
+cap, Met flag, true discrete time gap, total allowance and roundoff.
+A 90-digit Decimal check against the hard acceleration envelopes at
+the CP-10 grids verified all 30 cases (targets .1 to 1e-5 s, caps
+0, 3, 100). Ten Met and twenty BoundExceeded. Maximum roundoff
+allowance 1.89e-12 s. At a .001 s target the initial scalar gap was
+.828427 s despite mμ=.0005 s. After 10 steps the gap was .00019994 s
+or less with total allowance .000500001 s or less. Tests replace a
+stored residual with zero and move x to a different interior point,
+then to the boundary and NaN. Invalid exports cannot inherit a certificate.

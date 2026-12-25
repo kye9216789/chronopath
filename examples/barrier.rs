@@ -26,6 +26,28 @@ fn main() {
                     ..Options::default()
                 })
                 .unwrap();
+            if std::env::args().nth(1).as_deref() == Some("--budget") {
+                use chronopath::budget::Budget;
+                for iterations in [0, 3, 100] {
+                    let (s, b) = grid.barrier_budget(mu, iterations).unwrap();
+                    let (met, gap) = match b {
+                        Budget::Met(v) => (true, v),
+                        Budget::BoundExceeded(v) => (false, v),
+                        Budget::Unverified => panic!(),
+                    };
+                    println!(
+                        "{n} {mu} {iterations} {met} {} {} {} {} {} {} {:?}",
+                        s.mu,
+                        s.seconds,
+                        gap.barrier,
+                        gap.finite_iteration,
+                        gap.roundoff,
+                        gap.total,
+                        s.x
+                    );
+                }
+                continue;
+            }
             println!(
                 "{} {mu} {:?} {} {} {} {} {} {} {} {} {:?}",
                 n,

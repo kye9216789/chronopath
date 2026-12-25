@@ -392,6 +392,13 @@ impl Grid {
     }
 }
 
+/// Re-evaluate the FP64 gradient at the supplied export for a separate audit.
+pub(crate) fn audit_gradient(problem: &Problem<'_>, p: &Solution) -> Option<Vec<f64>> {
+    let solver = Newton::new(problem, p.mu).ok()?;
+    let s = solver.slacks(&p.x)?;
+    Some(solver.system(&p.x, &s).ok()?.g)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
