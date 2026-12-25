@@ -237,3 +237,97 @@ existing μ=1e-6 stress case still stalled on 44/44 runs in both builds.
 No general extended-exponent arithmetic, guarantee for arbitrary
 within-row dynamic range, extreme seeds, cancellation, subnormal
 tails, or measurements on other GPU families.
+
+### CP-28 follow-up after Helium R1
+
+On 6101aa954fba332980f43344e22f7798bf493af1 the reverse mixed terms
+could flush before either the slack division or the row unit change.
+Ten of the eleven new tests in `bindings/tests/test_metal_product_range.py`
+failed against the verified R1 wheel above. The remaining test caught
+a false rejection in an intermediate revision when a tiny contribution
+was unrepresentable on its own but the sum was normal.
+
+The packing loop tags losses below 2^-64 in magnitude. The Metal device
+lifts these terms by 2^64 before assembly, bringing minimum normal inputs
+to 2^-62. Mixed losses use separate solves with the same factors and
+residual criterion. Restore units at the end, rounding subnormal tails
+of lifted contributions in units of 2^-149 directly into the output
+buffer. This preserves e.g. the normal first row and subnormal second-row
+tail together. The existing normal-input rule and rejection of out-of-range
+ordinary row conversions remain. No change to the forward solver.
+
+For JVPs the previous global 2^-32 rescaling could erase earlier RHS
+terms, fixed directions or subsequent seeds. Directions at or above
+2^96 in normalized row units now have their own RHS with 32 bits of
+headroom, using the otherwise empty output slots. A second solve runs
+only when needed. The device combines both solutions before evaluating
+the output derivatives. The ordinary path uses directional row values
+and slopes directly, avoiding the old pair of four-column products.
+
+#### Accuracy and range checks
+
+Same hardware, versions and commands as above. Both Rust test commands,
+formatting, clippy and Ruff on the new file passed. The isolated release
+Metal wheel passed 39 Python tests including JAX and actual MPS backward.
+Wheel SHA-256 `192edf62e7381b993a2a368fe2570896eb014ed931d7214f8eae987eed953e9c`,
+loaded extension `d1de3f76bb8215e94bec4eeb60f51771017d60f637f15564cae03c5e3d558059`
+matched archive bytes under python -I.
+
+For the first row [a,b,lo,hi], d=a+b on Right and d=a on Left.
+Independently bisect on (0,min(1,hi/d)) for 255 steps in Decimal(80)
+using the sign of
+`-1/(x sqrt(x)) - μ/x + μ(1/(1-x)-1/(1+x)+d/(hi-dx)-d/(dx-lo))`.
+Central differences of 2/sqrt(x) at h=2^-50 for each unit-row column,
+multiplied by w/K, gave the raw references in the regression.
+CPU FP64 at tolerance 1e-12 differed by at most 1.07e-14 relative
+on nonzero normal columns. Metal and MPS max relative errors were
+1.60e-6 Left and 3.06e-6 Right, with rtol 1e-5 and one subnormal
+quantum absolute allowance. Raw and chained derivatives are separate tests.
+
+| log2 K | log2 w | raw column | FP64 | Metal |
+|---|---|---|---:|---:|
+| -126 | -121 | upper | -16.02420424 | -16.0242023 |
+| -126 | -115 | lower | -0.352773574 | -0.352773011 |
+| -80 | -120 | Right b=1/16 before scaling, hi=2, b column | 6.42494136e-16 | 6.42496090e-16 |
+| 0 | -121 | upper | -1.88363616e-37 | -1.88363593e-37 |
+
+Additional sweep used log2 w from -126 through 1 and log2 K in
+{-126,-120,-80,-64,-16,0,16,64,80,113,114,126}, excluding Right -126
+where b is a subnormal input. Of 2944 lanes, 1844 returned Ok.
+All 1631 lanes with only normal or zero reference components succeeded.
+Worst relative error on normal components of accepted lanes was 3.14e-6.
+The rest include tails outside the supported conversion range.
+A weight of 16 at K=2^-126 remains Numerical and subnormal input is
+Unsupported. Signed and zero losses, mixed fixed and row seeds and two
+independent blocks with both large and tiny nonzero outputs passed.
+The original θ witness still had max absolute chained error 5.91e-8.
+
+#### Paired timing checks
+
+R1 and follow-up release builds, ABBA order on M1 Pro, μ=.02.
+The original metal_bench command gave these process medians in µs.
+Clock drift is visible even in the unchanged forward path.
+
+| stages × batch | total R1 → follow-up | device forward | device JVP | device VJP |
+|---|---|---|---|---|
+| 8 × 32 | 6741/6801 → 6480/5946 | 2058/1953 → 2063/1253 | 227/215 → 167/133 | 198/164 → 143/113 |
+| 16 × 32 | 10359/11607 → 12032/10992 | 1409/2084 → 2546/1952 | 173/255 → 225/289 | 160/215 → 188/242 |
+| 32 × 8 | 7416/9371 → 11037/9441 | 1636/3112 → 4279/3194 | 221/419 → 458/350 | 185/344 → 371/285 |
+
+To isolate ordinary product costs, reuse one successful batch per shape
+with the same metal_bench inputs, directions and time loss. Alternate
+JVP then VJP for 20 warmups and 101 measured pairs, checking every
+lane and taking the median of each device_seconds series. ABBA device
+medians (µs) were as follows.
+
+| stages × batch | JVP R1 → follow-up | VJP R1 → follow-up |
+|---|---|---|
+| 8 × 32 | 148/84 → 74/77 | 127/73 → 64/65 |
+| 16 × 32 | 243/147 → 127/129 | 188/118 → 101/104 |
+| 32 × 8 | 242/241 → 197/200 | 184/182 → 152/153 |
+
+All ordinary lanes succeeded. The existing μ=1e-6 stress case still
+stalled 44/44 in both builds. No general speedup claim, bound on
+cancellation, coverage of every dynamic range within a row, guarantee
+for subnormal arithmetic after downstream MPS operations, or other
+device qualification. Mixed passes can cost a second solve.

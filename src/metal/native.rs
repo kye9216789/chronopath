@@ -296,8 +296,7 @@ impl Batch<'_> {
     fn products<T>(
         &self,
         count: usize,
-        mode: f32,
-        pack: impl Fn(usize, usize, &mut [f32]) -> Result<(), Error>,
+        pack: impl Fn(usize, usize, &mut [f32]) -> Result<f32, Error>,
         read: impl Fn(usize, &[f32]) -> T,
     ) -> Result<Products<T>, Error> {
         if count != self.results.len() {
@@ -315,10 +314,7 @@ impl Batch<'_> {
                 .as_ref()
                 .map_err(|e| *e)
                 .and_then(|_| pack(i, self.counts[i], lane));
-            if result.is_ok() {
-                lane[0] = mode
-            }
-            errors.push(result);
+            errors.push(result.map(|mode| lane[0] = mode));
         }
         let device_seconds = self.engine.dispatch(
             &self.state,
@@ -356,7 +352,6 @@ impl Batch<'_> {
         let n = self.n;
         self.products(
             d.len(),
-            1.,
             |i, m, lane| {
                 let v = &d[i];
                 if v.fixed.len() != n || v.rows.len() != m {
@@ -368,7 +363,7 @@ impl Batch<'_> {
                 {
                     *out = fp(x)?;
                 }
-                Ok(())
+                Ok(1.)
             },
             |_, lane| {
                 let a = &lane[lane.len() - 2 * n..];
@@ -384,20 +379,35 @@ impl Batch<'_> {
         let n = self.n;
         self.products(
             w.len(),
-            2.,
             |i, _, lane| {
                 let v = &w[i];
                 if v.x.len() != n || v.u.len() != n - 1 {
                     return Err(Error::Shape);
                 }
+                // Classify already-packed cotangents here to avoid a second
+                // device scan. Mode 2 is ordinary, 3 tiny, 4 mixed. A 64-bit
+                // exponent shift brings minimum normal inputs to 2^-62.
+                let mut tiny = false;
+                let mut ordinary = false;
                 let start = lane.len() - 2 * n;
                 for (out, &x) in lane[start..]
                     .iter_mut()
                     .zip(v.x.iter().chain(&v.u).chain([&v.seconds]))
                 {
                     *out = fp(x)?;
+                    if *out != 0. {
+                        if out.abs() < 2.0_f32.powi(-64) {
+                            tiny = true;
+                        } else {
+                            ordinary = true;
+                        }
+                    }
                 }
-                Ok(())
+                Ok(match (tiny, ordinary) {
+                    (false, _) => 2.,
+                    (true, false) => 3.,
+                    (true, true) => 4.,
+                })
             },
             |i, lane| Parameters {
                 fixed: lane[1..=n].iter().map(|&v| v as f64).collect(),

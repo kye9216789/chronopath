@@ -155,118 +155,173 @@ bool conditioned(device Node *v,uint n){
     }
     return norm*inv<=2896;
 }
+// Check each independent solve in its own units.
+bool checked_solve(device Node *v,uint n){
+    for(uint i=0;i<n;i++)v[i].trial=v[i].step;
+    solve(v,n);
+    float err=0,size=0;
+    for(uint i=0;i<n;i++){
+        float t=v[i].diag*v[i].step,b=v[i].trial;
+        float z=t-b,d=abs(t)+abs(b);
+        if(i){float a=v[i-1].off*v[i-1].step;z+=a;d+=abs(a);}
+        if(i+1<n){float a=v[i].off*v[i+1].step;z+=a;d+=abs(a);}
+        if(!isfinite(z)||!isfinite(d))return false;
+        err=max(err,abs(z));size=max(size,d);
+    }
+    return err<=1.526e-5f*size;
+}
+
+// Restore a contribution computed with 2^64 larger loss units. Combine
+// with the ordinary part before rounding near the normal/subnormal limit.
+// The output buffer can carry IEEE subnormals even though Metal ALU flushes
+// them. Round those tails in units of 2^-149 and write their bits directly.
+float add_loss(float previous,float raw,float scale){
+    if(scale>1 && abs(raw)>=0x1p-62f)return previous+(raw*0x1p-64f)*scale;
+    float value=raw*scale;
+    if(abs(value)>=0x1p-62f || abs(previous)>=0x1p63f)
+        return previous+value*0x1p-64f;
+    if(previous==0 && raw!=0 && value==0)return NAN;
+    value+=previous*0x1p64f;
+    if(value==0 || abs(value)>=0x1p-62f)return value*0x1p-64f;
+    float units=rint(abs(value)*0x1p85f);
+    if(units==0)return NAN;
+    return as_type<float>((as_type<uint>(value)&0x80000000u)|uint(units));
+}
+
+float2 row_rhs(float4 seed,float a,float b,float span,uint right,
+               float2 low,float2 high,float l,float h,float mu){
+    float dy=seed.x*a+seed.y*b;
+    float2 dd=float2(-seed.x,seed.x)/span;
+    dd[right]+=seed.y;
+    return mu*(low*((dy-seed.z)/l)+high*((dy-seed.w)/h)+dd*(1/h-1/l));
+}
+
+// Split only when both extremes are present. The two solves use the
+// same factors. A large cotangent (even on another block) must not
+// prevent a tiny one from being lifted before assembly and division.
+float loss_component(float value,bool split,bool tiny){
+    if(split && (abs(value)<0x1p-64f)!=tiny)return 0;
+    return tiny ? value*0x1p64f : value;
+}
+
+bool pullback(device Node *v,device Row *rows,uint n,uint m,float mu,
+              device float *f,device float *dr,device float *x,device float *u,float mode){
+    bool split=mode==4;
+    for(uint pass=0;pass<=uint(split);pass++){
+        bool tiny=mode==3 || pass==1;
+        float time=loss_component(u[n-1],split,tiny);
+        for(uint i=0;i<n;i++){
+            float b=loss_component(x[i],split,tiny)+time*v[i].time;
+            if(i)b+=loss_component(u[i-1],split,tiny)/v[i-1].span;
+            if(i+1<n)b-=loss_component(u[i],split,tiny)/v[i].span;
+            // Forward gradient storage is scratch after factorization.
+            if(v[i].fixed && v[i].x>0)v[i].g=b;
+            v[i].step=v[i].fixed?0:b;
+        }
+        if(!checked_solve(v,n))return false;
+        for(uint j=0;j<m;j++){
+            device Row &r=rows[j];
+            uint i=uint(r.endpoint)>>1,right=uint(r.endpoint)&1;
+            float y=value(r,v,false),l=y-r.lo,h=r.hi-y;
+            float span=v[i].span,a=(v[i+1].x-v[i].x)/span,b=v[i+right].x;
+            float2 d=float2(r.left_d,r.right_d),low=d/l,high=d/h;
+            float2 step=float2(v[i].step,v[i+1].step);
+            float dl=mu*dot(step,low)/l,dh=mu*dot(step,high)/h;
+            float2 dd=float2((step.y-step.x)/span,step[right]);
+            float4 raw=float4(-(dl+dh)*float2(a,b)-mu*(1/h-1/l)*dd,dl,dh);
+            if(!tiny){
+                float4 grad=raw*r.scale;
+                if(any((raw!=0) & (grad==0)))return false;
+                for(uint t=0;t<4;t++)dr[4*j+t]=grad[t];
+            }else{
+                for(uint t=0;t<4;t++){
+                    uint index=4*j+t;
+                    dr[index]=add_loss(dr[index],raw[t],r.scale);
+                }
+            }
+            float cross=(mu*low.x)*low.y+(mu*high.x)*high.y;
+            if(v[i].fixed && v[i].x>0)v[i].g-=step.y*cross;
+            if(v[i+1].fixed && v[i+1].x>0)v[i+1].g-=step.x*cross;
+        }
+        for(uint i=0;i<n;i++){
+            if(!v[i].fixed || v[i].x==0)continue;
+            float g=v[i].g;
+            if(i)g-=cross_time(v,i-1)*v[i-1].step;
+            if(i+1<n)g-=cross_time(v,i)*v[i+1].step;
+            f[i]=tiny ? add_loss(f[i],g,1) : g;
+        }
+    }
+    return true;
+}
+
 kernel void products(device float *state [[buffer(0)]],device float *output [[buffer(1)]],
                      constant Params& p [[buffer(2)]],uint lane [[thread_position_in_grid]]){
     device float *s=state+lane*p.stride,*io=output+lane*p.width;
     if(io[0]==0)return;
-    bool reverse=io[0]==2;
+    float mode=io[0];
     io[0]=-1;
     uint n=p.n,m=uint(s[1]);float mu=s[0];
     device Node *v=(device Node *)(s+2);
     device Row *rows=(device Row *)(v+n);
     device float *f=io+1,*dr=f+n,*x=io+p.width-2*n,*u=x+n;
     if(!conditioned(v,n)){io[0]=-2;return;}
+    if(mode>=2){
+        if(pullback(v,rows,n,m,mu,f,dr,x,u,mode))io[0]=1;
+        return;
+    }
+    bool large=false;
     for(uint i=0;i<n;i++){
         float b=0;
-        if(reverse){
-            b=x[i]+u[n-1]*v[i].time;
-            if(i)b+=u[i-1]/v[i-1].span;
-            if(i+1<n)b-=u[i]/v[i].span;
-            if(v[i].fixed && v[i].x>0)f[i]=b;
-        }else{
-            if(f[i]!=0 && (!v[i].fixed || v[i].x==0))return;
-            if(i)b-=cross_time(v,i-1)*f[i-1];
-            if(i+1<n)b-=cross_time(v,i)*f[i+1];
-        }
+        if(f[i]!=0 && (!v[i].fixed || v[i].x==0))return;
+        if(i)b-=cross_time(v,i-1)*f[i-1];
+        if(i+1<n)b-=cross_time(v,i)*f[i+1];
         v[i].step=v[i].fixed?0:b;
     }
-    // A unit tangent on a minimum-normal row is ~2^126 in row units.
-    // Reserve 32 exponent bits for curvature and the residual sum when
-    // needed. Scale the whole linear RHS, undoing it after the solve.
-    float rhsScale=1;
-    for(uint pass=0;pass<2;pass++){
-        if(uint(reverse)==pass){
-            for(uint j=0;j<m;j++){
-                device Row &r=rows[j];uint i=(uint(r.endpoint)>>1);
-                float y=value(r,v,false),l=y-r.lo,h=r.hi-y;
-                float a=(v[i+1].x-v[i].x)/v[i].span,b=v[i+(uint(r.endpoint)&1)].x;
-                float2 d=float2(r.left_d,r.right_d);
-                float2 low=d/l,high=d/h;
-                float cross=(mu*low.x)*low.y+(mu*high.x)*high.y;
-                // Each mixed block has one inverse slack left. Contract
-                // with the seed before division, including both endpoints.
-                float4 dl=0,dh=0,seed=0;
-                if(!reverse){
-                    float4 input=float4(dr[4*j],dr[4*j+1],dr[4*j+2],dr[4*j+3]);
-                    if(rhsScale==1 && any(abs(input)*r.scale>=0x1p96f)){
-                        rhsScale=0x1p-32f;
-                        for(uint q=0;q<n;q++){
-                            float prev=v[q].step;
-                            v[q].step*=rhsScale;
-                            if(prev!=0 && v[q].step==0)return;
-                        }
-                    }
-                    seed=input*r.scale;
-                    if(rhsScale!=1){
-                        // Scale the larger factor first to avoid a transient
-                        // overflow or flushing a small multiplier to zero.
-                        seed=r.scale>1 ? input*(r.scale*rhsScale) : (input*rhsScale)*r.scale;
-                    }
-                    if(any((input!=0) & (seed==0)))return;
-                }
-                for(uint k=0;k<2;k++){
-                    if(v[i+k].fixed)continue;
-                    float4 dd=float4((k?1.f:-1.f)/v[i].span,float(k==(uint(r.endpoint)&1)),0,0);
-                    float4 ml=mu*(low[k]*float4(a,b,-1,0)-dd);
-                    float4 mh=mu*(high[k]*float4(a,b,0,-1)+dd);
-                    uint z=i+1-k;
-                    if(reverse){
-                        dl-=v[i+k].step*ml;
-                        dh-=v[i+k].step*mh;
-                        if(v[z].fixed && v[z].x>0)f[z]-=v[i+k].step*cross;
-                    }else{
-                        v[i+k].step-=dot(seed,ml)/l+dot(seed,mh)/h;
-                        if(v[z].fixed && v[z].x>0)v[i+k].step-=cross*(f[z]*rhsScale);
-                    }
-                }
-                if(reverse){
-                    float4 raw=dl/l+dh/h,grad=raw*r.scale;
-                    // Each bound has just one contributing slack.
-                    if((dl.z!=0 && raw.z==0) || (dh.w!=0 && raw.w==0))return;
-                    for(uint t=0;t<4;t++){
-                        if(raw[t]!=0 && grad[t]==0)return;
-                        dr[4*j+t]=grad[t];
-                    }
-                }
-            }
+    for(uint j=0;j<m;j++){
+        device Row &r=rows[j];
+        uint i=uint(r.endpoint)>>1,right=uint(r.endpoint)&1;
+        float y=value(r,v,false),l=y-r.lo,h=r.hi-y;
+        float span=v[i].span,a=(v[i+1].x-v[i].x)/span,b=v[i+right].x;
+        float2 d=float2(r.left_d,r.right_d),low=d/l,high=d/h;
+        float cross=(mu*low.x)*low.y+(mu*high.x)*high.y;
+        float4 input=float4(dr[4*j],dr[4*j+1],dr[4*j+2],dr[4*j+3]);
+        // Isolate extreme directions from small row and fixed-node
+        // tangents. The unused JVP output slots start at zero and
+        // hold the second RHS until the ordinary solve is complete.
+        bool4 big=abs(input)>=0x1p96f/r.scale;
+        if(any(big)){
+            large=true;
+            float4 heavy=select(float4(0),input,big);
+            heavy=r.scale>1 ? heavy*(r.scale*0x1p-32f) : (heavy*0x1p-32f)*r.scale;
+            float2 rhs=row_rhs(heavy,a,b,span,right,low,high,l,h,mu);
+            for(uint k=0;k<2;k++)if(!v[i+k].fixed)x[i+k]-=rhs[k];
+            input=select(input,float4(0),big);
         }
-        if(!pass){
-            for(uint i=0;i<n;i++)v[i].trial=v[i].step;
-            solve(v,n);
-            float err=0,size=0;
-            for(uint i=0;i<n;i++){
-                float t=v[i].diag*v[i].step,b=v[i].trial;
-                float z=t-b,d=abs(t)+abs(b);
-                if(i){float a=v[i-1].off*v[i-1].step;z+=a;d+=abs(a);}
-                if(i+1<n){float a=v[i].off*v[i+1].step;z+=a;d+=abs(a);}
-                if(!isfinite(z)||!isfinite(d))return;
-                err=max(err,abs(z));size=max(size,d);
-            }
-            if(err>1.526e-5f*size)return;
+        float4 seed=input*r.scale;
+        if(any((input!=0) & (seed==0)))return;
+        float2 rhs=row_rhs(seed,a,b,span,right,low,high,l,h,mu);
+        for(uint k=0;k<2;k++){
+            if(v[i+k].fixed)continue;
+            v[i+k].step-=rhs[k];
+            uint z=i+1-k;
+            if(v[z].fixed && v[z].x>0)v[i+k].step-=cross*f[z];
         }
+    }
+    if(!checked_solve(v,n))return;
+    if(large){
+        for(uint i=0;i<n;i++){
+            float ordinary=v[i].step;
+            v[i].step=x[i];
+            x[i]=ordinary;
+        }
+        if(!checked_solve(v,n))return;
+        for(uint i=0;i<n;i++)v[i].step=x[i]+v[i].step*0x1p32f;
     }
     float dt=0;
     for(uint i=0;i<n;i++){
-        if(reverse){
-            if(v[i].fixed && v[i].x>0){
-                if(i)f[i]-=cross_time(v,i-1)*v[i-1].step;
-                if(i+1<n)f[i]-=cross_time(v,i)*v[i+1].step;
-            }
-        }else{
-            x[i]=v[i].step/rhsScale+f[i];dt+=v[i].time*x[i];
-            if(i)u[i-1]=(x[i]-x[i-1])/v[i-1].span;
-        }
+        x[i]=v[i].step+f[i];dt+=v[i].time*x[i];
+        if(i)u[i-1]=(x[i]-x[i-1])/v[i-1].span;
     }
-    if(!reverse)u[n-1]=dt;
+    u[n-1]=dt;
     io[0]=1;
 }
