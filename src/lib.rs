@@ -19,6 +19,8 @@ pub mod dynamics;
 pub mod grid;
 pub mod interior;
 pub mod ldlt;
+#[cfg(feature = "metal")]
+pub mod metal;
 pub mod reachability;
 pub mod refine;
 pub mod validation;

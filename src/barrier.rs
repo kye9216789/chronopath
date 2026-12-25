@@ -467,6 +467,20 @@ pub(crate) fn audit_gradient(problem: &Problem<'_>, p: &Solution) -> Option<Vec<
     Some(solver.system(&p.x, &s).ok()?.g)
 }
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn replay_gpu(grid: &Grid, x: &[f64], mu: f64) -> Option<(f64, f64)> {
+    if x.iter()
+        .zip(&grid.fixed)
+        .any(|(&v, f)| !v.is_finite() || f.is_some_and(|a| a != v))
+    {
+        return None;
+    }
+    let problem = Problem::new(grid).ok()?;
+    let solver = Newton::new(&problem, mu).ok()?;
+    let h = solver.system(x, &solver.slacks(x)?).ok()?;
+    Some((h.seconds, h.residual().1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
