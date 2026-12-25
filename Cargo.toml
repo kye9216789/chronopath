@@ -10,3 +10,7 @@ num-traits = "0.2"
 
 [features]
 metal = []
+
+[[example]]
+name = "metal_bench"
+required-features = ["metal"]

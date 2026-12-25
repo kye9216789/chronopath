@@ -73,3 +73,72 @@ maximum profile/control/time and scalar loss errors, respectively.
 These are mixed-unit absolute maxima on the specified inputs. The
 nonuniform product took 100 bytes each way and 396 shared buffer bytes
 including resident state. Results are observed on this device only.
+
+## CP-21 Synchronized benchmark
+
+```sh
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 cargo run --release --locked --features metal --example metal_bench
+cargo fmt --check
+cargo clippy --locked --all-targets --features metal -- -D warnings
+cargo test --locked
+cargo test --locked --features metal
+cargo test --release --locked --features metal
+```
+
+Measured on one Apple M1 Pro (16 GPU cores, 10 CPU cores, 16 GiB
+unified memory, Metal recommended working set 12,713,115,648 bytes),
+macOS 27.3 build 26C62, arm64 Rust 1.90.0, release defaults.
+One sequential host thread, no BLAS or Rayon, no core pinning. Runtime
+pipeline compilation, fixture generation and result comparisons are
+outside timing. Three warmups then eleven paired repetitions, CPU
+forward only, CPU linearization and products, then GPU solve and
+products in that order. No thermal or background load controls.
+Each device command contains one dispatch and waits for completion.
+Device time is Metal GPUEndTime minus GPUStartTime, including command
+overhead, without host preparation or explicit host copies. Wall time
+uses Instant and includes allocations, host packing, Phase I, transfers,
+synchronization, FP64 replay and output conversion. All use identical
+CP-19 inputs, direction [.1,.2,−.3,.4] on every row, fixed tangents
+zero and loss T. CPU uses its original FP64 tolerances and exact local
+mixed block preparation. GPU performs mixed products on demand at
+FP32 precision. Host FP64 validation does not constitute a mixed
+precision Newton mode. Device FP64, FP16, iterative mixed precision
+and CPU FP32 modes are unavailable in this implementation.
+
+Measured batch medians in microseconds for μ=.02 s. Totals include
+one solve and one JVP and VJP. CPU forward-only is a separate run.
+
+| stages | lanes | CPU forward | GPU forward wall | device forward | CPU total | GPU total |
+|---:|---:|---:|---:|---:|---:|---:|
+|2|1|19|654|405|156|1234|
+|8|1|116|1885|1520|1010|2671|
+|8|32|3425|5789|1981|28510|6581|
+|16|32|7383|11047|3183|59742|12122|
+|32|8|4152|8802|4002|30759|10197|
+
+CPU forward-only won all five comparisons. Larger batches favored
+Metal for the combined workflow. The CPU setup includes expensive
+exact preparation, so total ratios cannot be attributed solely to GPU
+arithmetic. The samples establish no general crossover threshold.
+Across 814 repeated lanes CPU and GPU reported zero failures. Maximum
+absolute x, T, JVP and VJP differences were 2.483e-6, 7.755e-7 s,
+5.957e-6 and 5.652e-7. At μ=1e-6 s, 16 stages and 4 lanes, CPU
+converged but Metal stalled on 44/44 runs. Both products propagated
+those failures. The timings there are failure costs and NaN indicates
+no comparable output. No retry, precision switch or tolerance change.
+
+validation/metal.txt gives p10/median/p90 (sorted indices 1,5,9) per
+operation. Failure counts are CPU workflow, GPU forward, JVP and VJP.
+Maxima are x, seconds, JVP, VJP, FP64 stationarity. Bytes are forward
+upload and readback, per-product upload and readback, peak requested
+simultaneous MTLBuffer bytes. They count memcpy payloads in unified
+memory, excluding 16 inline dimension bytes per dispatch, driver
+allocations and CPU containers. No discrete bus traffic or process
+peak memory is inferred. At 16 stages ×32, 42,752+2,688 forward
+bytes and twice 14,848+14,848 product bytes give 104,832 copied bytes
+per workflow, with 57,600 simultaneous buffer bytes.
+
+Default 60 Rust tests and feature-enabled 65 tests in both debug and
+release passed. Phase 0's 17 tests and Phase 1–4 reference checks,
+including official TOPPRA, LP, LDLT, sensitivity and dynamics, reproduced
+the earlier outputs. Timings vary by run. No deployment claim.
