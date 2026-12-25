@@ -59,3 +59,54 @@ mixed loss had maximum absolute scalar central difference error
 all-prescribed case x=(1,4), length 1, loss weights (3,4,2,9) gave
 exact fixed derivatives (1,4.5). Wrong control length and infinite
 time cotangents failed. These tests exercise first derivatives only.
+
+## CP-15 Independent checks and limits
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo test --release --locked
+cargo build --locked --examples
+python3 -B -W error validation/compare_sensitivity.py
+cargo test --test implicit -- --nocapture
+```
+
+The Python script uses 82-digit Decimal arithmetic. The coupled oracle
+starts at (.75,1.3), evaluates the full objective, differences that
+objective at spacing 1e-19 for a dense two-variable Newton solve and
+requires gradient below 1e-32. It re-solves at ±1e-12 for 14 parameter
+axes and six mixed directions (Python random seed 1503). Loss weights
+are (.3,−.1,.9,−.6,−.5,1.2,.3,1.4) on x,u,T. Maximum absolute
+component, scalar loss and transpose errors were 7.26e-16, 5.15e-16
+and 5.04e-16 respectively. The independent FP64 re-solves above
+show the truncation and roundoff tradeoff at larger step sizes.
+
+The scalar oracle bisects stationarity 210 times per solve and
+differences independently optimized x, T and x+1.3T at ±1e-20.
+With two bands [−1,1] and [−1,p], the hard optimum min(1,p) has
+left slope 1 and right slope 0 at p=1. The finite barrier is smooth.
+At μ=.001 s the upper-limit x sensitivities at .95, 1 and 1.05
+were .998152, .498510 and .0003961. The two identical rows at the
+tie have identical individual sensitivities. Including both neighboring
+floats at 1 and μ=.01,.001,.0001 s, 15 cases had maximum errors
+1.77e-15 in x, 1.37e-14 in dx, 1.21e-14 in dT and 2.12e-15 in
+loss derivative. See validation/sensitivity.txt. The Rust normalized
+scalar check also covers squared-speed scales 1e−40 and 1e40 with
+length scaled by the square root (error below 1e−11).
+
+At a two-ulp band the continuous stationary upper sensitivity is
+approximately 1/2 even though the exported interior float cannot move
+smoothly. A middle acceleration band ±1e−7 between two free nodes
+triggers IllConditioned. On duplicate unit rows with tolerance 1e−30
+both cap 0 (IterationLimit) and cap 100 (Stalled) met a 100 s budget
+but differentiation failed as required. No bounds were relaxed.
+
+On the Phase 2 toolchain, 46 debug and 46 release Rust tests and 17
+Phase 0 tests passed. Repeating PHASE1.md and PHASE2.md commands
+reproduced the saved official TOPPRA, LP, LDLT, pivot, barrier and
+budget results. Phase I matched all 43 LP labels. Exact local
+preparation has additional cost. Large-grid performance, extreme
+dynamic range, higher orders and sensitivity error bounds for general
+inputs remain unverified. The condition diagnostic describes the
+equilibrated Hessian, not parameter scaling or cancellation in a loss.

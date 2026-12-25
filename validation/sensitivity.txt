@@ -1,0 +1,2 @@
+15 switches x dx dT loss 1.76352E-15 1.36450E-14 1.20360E-14 2.11287E-15
+20 coupled directions JVP loss transpose 7.25024E-16 5.14892E-16 5.03160E-16

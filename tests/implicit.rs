@@ -168,3 +168,99 @@ fn direct_fixed_only() {
     let v = l.vjp(&w).unwrap();
     assert_eq!(v.fixed, [1., 4.5]);
 }
+
+fn band(p: f64, scale: f64) -> Grid {
+    let s = scale.sqrt();
+    let mut g = Grid::new(&[0., 0.5 * s, s], &[Some(0.), None, Some(0.)]).unwrap();
+    for hi in [1., p] {
+        g.add(
+            0,
+            Right,
+            Row::new(0., 1., Bounds::new(-scale, hi * scale).unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+    g
+}
+#[test]
+fn switch_and_scale() {
+    for scale in [1., 1e-40, 1e40] {
+        for p in [0.95, 1f64.next_down(), 1., 1f64.next_up(), 1.05] {
+            let g = band(p, scale);
+            let l = g.linearize(Options::default()).unwrap();
+            let mut d = l.zeros();
+            d.rows[1][3] = scale;
+            let y = l.jvp(&d).unwrap();
+            let z = l.solution().x[1] / scale;
+            let h = 1.5 * z.powf(-2.5)
+                + 0.001
+                    * (z.powi(-2) + 2. * (1. + z).powi(-2) + (1. - z).powi(-2) + (p - z).powi(-2));
+            let exact = 0.001 / (p - z).powi(2) / h;
+            let err = (y.x[1] / scale - exact).abs();
+            println!("switch {p} {scale:e} dx {} err {err:e}", y.x[1] / scale);
+            assert!(err < 1e-11);
+            if p < 0.99 {
+                assert!(exact > 0.99)
+            } else if p > 1.01 {
+                assert!(exact < 0.01)
+            } else {
+                assert!((exact - 0.5).abs() < 0.005)
+            }
+            if p == 1. {
+                d.rows.swap(0, 1);
+                assert_eq!(y.x, l.jvp(&d).unwrap().x);
+            }
+        }
+    }
+}
+#[test]
+fn budget_is_not_stationarity() {
+    use chronopath::budget::Budget;
+    let g = band(1., 1.);
+    for (iterations, expected) in [(0, Status::IterationLimit), (100, Status::Stalled)] {
+        let op = Options {
+            max_iterations: iterations,
+            tolerance: 1e-30,
+            ..Options::default()
+        };
+        let p = g.barrier(op).unwrap();
+        assert_eq!(p.status, expected);
+        assert!(matches!(g.assess(&p, 100.), Budget::Met(_)));
+        assert!(matches!(g.linearize(op),Err(Error::NotConverged(s)) if s==expected));
+    }
+    let mut g = band(1., 1.);
+    g.add(
+        0,
+        Left,
+        Row::new(0., 1., Bounds::new(0., 1.).unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(g.linearize(options()), Err(Error::Domain)));
+}
+#[test]
+fn thin_and_ill_conditioned() {
+    let mut g = Grid::new(&[0., 0.5, 1.], &[Some(0.), None, Some(0.)]).unwrap();
+    g.add(
+        0,
+        Right,
+        Row::new(0., 1., Bounds::new(1., 1f64.next_up().next_up()).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let l = g.linearize(Options::default()).unwrap();
+    let mut d = l.zeros();
+    d.rows[0][3] = 1.;
+    assert!((l.jvp(&d).unwrap().x[1] - 0.5).abs() < 1e-12);
+    let mut g = Grid::new(&[0., 0.5, 1., 1.5], &[Some(0.), None, None, Some(0.)]).unwrap();
+    for (i, w) in [1., 1e-7, 1.].into_iter().enumerate() {
+        g.add(
+            i,
+            Left,
+            Row::new(1., 0., Bounds::new(-w, w).unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        g.linearize(options()),
+        Err(Error::Forward(Failure::IllConditioned))
+    ));
+}
