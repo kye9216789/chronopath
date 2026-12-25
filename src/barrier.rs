@@ -264,57 +264,104 @@ struct Step {
     condition: f64,
     residual: f64,
 }
+pub mod implicit;
+
+fn absmax(x: &[f64]) -> f64 {
+    x.iter().fold(0f64, |m, v| m.max(v.abs()))
+}
+
+struct Equilibrated {
+    scale: Vec<f64>,
+    off: Vec<f64>,
+    factor: Ldlt,
+    norm: f64,
+    condition: f64,
+}
+
+impl Equilibrated {
+    fn new(h: &System) -> Result<Self, Failure> {
+        let n = h.g.len();
+        let scale: Vec<_> = h.diag.iter().map(|d| d.sqrt()).collect();
+        let off: Vec<_> = h
+            .off
+            .iter()
+            .enumerate()
+            .map(|(i, e)| e / scale[i] / scale[i + 1])
+            .collect();
+        let factor = Ldlt::factor(&vec![1.; n], &off).map_err(|_| Failure::IllConditioned)?;
+        // Signature transform gives a nonnegative inverse, so one signed
+        // solve recovers its absolute row sums.
+        let mut signs = vec![1.; n];
+        let mut norm = 1f64;
+        for (i, e) in off.iter().enumerate() {
+            signs[i + 1] = if *e > 0. { -signs[i] } else { signs[i] };
+            let prev = if i == 0 { 0. } else { off[i - 1].abs() };
+            norm = norm.max(1. + prev + e.abs());
+        }
+        let condition = norm * absmax(&factor.solve(&signs).map_err(|_| Failure::IllConditioned)?);
+        if !condition.is_finite() || condition * f64::EPSILON > f64::EPSILON.sqrt() {
+            return Err(Failure::IllConditioned);
+        }
+        Ok(Self {
+            scale,
+            off,
+            factor,
+            norm,
+            condition,
+        })
+    }
+
+    fn solve(&self, b: &[f64]) -> Result<Step, Failure> {
+        let n = b.len();
+        let scale = &self.scale;
+        let off = &self.off;
+        let rhs: Vec<_> = b.iter().zip(scale).map(|(g, s)| g / s).collect();
+        if b.iter().zip(&rhs).any(|(&v, &r)| v != 0. && !r.is_normal()) {
+            return Err(Failure::Numerical);
+        }
+        let z = self
+            .factor
+            .solve(&rhs)
+            .map_err(|_| Failure::IllConditioned)?;
+        let mut residual = 0f64;
+        for i in 0..n {
+            let mut sum = z[i] - rhs[i];
+            if i > 0 {
+                sum += off[i - 1] * z[i - 1];
+            }
+            if i + 1 < n {
+                sum += off[i] * z[i + 1];
+            }
+            if !sum.is_finite() {
+                return Err(Failure::Numerical);
+            }
+            residual = residual.max(sum.abs());
+        }
+        let denominator = self.norm * absmax(&z) + absmax(&rhs);
+        if denominator.is_normal() {
+            residual /= denominator;
+        } else if absmax(b) != 0. {
+            return Err(Failure::Numerical);
+        }
+        if residual > 128. * f64::EPSILON {
+            return Err(Failure::IllConditioned);
+        }
+        let direction: Vec<_> = z.iter().zip(scale).map(|(v, s)| v / s).collect();
+        if z.iter()
+            .zip(&direction)
+            .any(|(&v, &d)| v != 0. && !d.is_normal())
+        {
+            return Err(Failure::Numerical);
+        }
+        Ok(Step {
+            direction,
+            condition: self.condition,
+            residual,
+        })
+    }
+}
 fn direction(h: &System) -> Result<Step, Failure> {
-    let n = h.g.len();
-    let scale: Vec<_> = h.diag.iter().map(|d| d.sqrt()).collect();
-    let off: Vec<_> = h
-        .off
-        .iter()
-        .enumerate()
-        .map(|(i, e)| e / scale[i] / scale[i + 1])
-        .collect();
-    let rhs: Vec<_> = h.g.iter().zip(&scale).map(|(g, s)| -g / s).collect();
-    let factor = Ldlt::factor(&vec![1.; n], &off).map_err(|_| Failure::IllConditioned)?;
-    let solve = |v: &[f64]| factor.solve(v).map_err(|_| Failure::IllConditioned);
-    // A signature transform makes each off-diagonal nonpositive. Its
-    // inverse is nonnegative, so one signed solve gives absolute row sums.
-    let mut signs = vec![1.; n];
-    for (i, e) in off.iter().enumerate() {
-        signs[i + 1] = if *e > 0. { -signs[i] } else { signs[i] };
-    }
-    let absmax = |x: &[f64]| x.iter().fold(0f64, |m, v| m.max(v.abs()));
-    let mut norm = 1f64;
-    let z = solve(&rhs)?;
-    let mut residual = 0f64;
-    for i in 0..n {
-        let mut sum = z[i] - rhs[i];
-        let mut row = 1.;
-        if i > 0 {
-            sum += off[i - 1] * z[i - 1];
-            row += off[i - 1].abs();
-        }
-        if i + 1 < n {
-            sum += off[i] * z[i + 1];
-            row += off[i].abs();
-        }
-        norm = norm.max(row);
-        residual = residual.max(sum.abs());
-    }
-    let condition = norm * absmax(&solve(&signs)?);
-    let denominator = norm * absmax(&z) + absmax(&rhs);
-    if !denominator.is_normal() {
-        return Err(Failure::Numerical);
-    }
-    residual /= denominator;
-    if !(condition * f64::EPSILON <= f64::EPSILON.sqrt() && residual <= 128. * f64::EPSILON) {
-        return Err(Failure::IllConditioned);
-    }
-    let direction = z.iter().zip(&scale).map(|(v, s)| v / s).collect();
-    Ok(Step {
-        direction,
-        condition,
-        residual,
-    })
+    Equilibrated::new(h)?.solve(&h.g.iter().map(|g| -g).collect::<Vec<_>>())
 }
 
 impl Grid {
