@@ -422,3 +422,98 @@ The ratios suggest ~3–5% extra JVP work relative to the unchanged VJP.
 Clock drift prevents a precise attribution of wall time. No speedup
 claim. The μ=1e-6 stress benchmark still stalled 44/44 per run. Extreme
 cancellation, arbitrary within-row ranges and other GPUs remain unqualified.
+
+### CP-28 after R2 · weak rows and independent blocks
+
+Self-check against fbf29b9 on Apple M1 Pro, macOS 27.3 arm64, Rust 1.90,
+CPython 3.12.9, NumPy 2.5.5, Torch 2.16.0 MPS and JAX 0.12.2.
+The 12 cases in `bindings/tests/test_metal_product_blocks.py` failed on
+the installed R2 wheel and passed here. The isolated Metal release wheel
+SHA-256 was `eb507bc076137946b53c140e2335e1ee11adec2205a0eb9076615e0b3a40619f`.
+The loaded extension matched its archive member byte for byte
+(`a5c621f93625be8391bf46b2d517626ced800001f439a414ee8c45986ba154f1`).
+All 66 Python tests, 60 CPU debug and 65 release Metal Rust tests passed.
+Root and bindings fmt and Metal clippy, examples and regression Ruff passed.
+
+* For opposite-sign bounds and slacks within a factor two use
+  (2y−(lo+hi))/max(l,h)/min(l,h) for 1/h−1/l. This retains the first
+  derivative term lost by subtracting rounded reciprocals. Fuse the
+  subtraction on acceleration-only rows. Drop structurally absent endpoint
+  terms, keeping the derivative of the coefficients themselves.
+* After convergence, use one Newton correction to prepare the saved
+  derivative factors. Keep the forward result and apply the displacement
+  directly to the slacks before rounding. Store those slacks, the slope
+  and reciprocal difference in the former row slots. The fixed-middle
+  example had x≈7.44e−9 and relative x error 1.42e−8. At that rounded
+  x the weak adjoint was off by 2.44e−5. Solving only the range problem
+  left this discrepancy. The correction is limited to 2^-12 relative
+  per node. It costs one solve, assembly and factorization per converged
+  lane, with no additional state buffers.
+* Compare residuals per connected tridiagonal block. A residual alone
+  cannot detect a zero assembled RHS. Lift small normalized directions
+  and weak row coefficients (magnitude below 2^-64) before assembly.
+  Carry small JVP contributions in separate 2^96 units through the solve,
+  velocity differences and time contraction. Route large moving-boundary
+  terms through the existing large RHS. The small-loss split now starts
+  below 2^-32 with a 96-bit exponent shift, retaining the same 2^64
+  upper bound on lifted loss inputs. Restore row units before rounding
+  subnormal tails, including stored tails from an earlier pass.
+
+#### Numerical checks
+
+The scalar regression differentiates the stationarity of 2/√x minus μ
+times the log of x and both rows' slack products, using Decimal(125) on
+the actual FP32 inputs. For 17 additional checks with one or two free
+nodes, refine the physical stationarity equations in Decimal(175).
+Use central re-solves with steps equal to the largest absolute stored
+entry in each row (or prescribed x) times 2^-95, also 2^-82 on the
+selected direction. Compare every raw loss column and every selected
+JVP output. Maximum relative errors on normal components were 6.724e−7
+JVP, 5.397e−7 VJP and MPS backward, 1.582e−7 MPS chain. Largest fraction
+of the 1e−5 relative plus one 2^-149 quantum budget was 0.381 or less.
+The existing weak lower test at μ=.001 keeps 1e−4 relative.
+
+| Observation | R2 | Revised | Reference |
+|---|---:|---:|---:|
+| a=2^-25, symmetric unit bounds, dT/da | 2.084939e−11 | 4.169874e−11 | 4.169875e−11 |
+| 1.25×2^-25, scaled MPS chain, c=1 / 1.5 | .00230059 / .00087449 | .001748972 both | .001748972 |
+| a=2^-126, W=1024 / 2048 | 0 / 0 | 1.684199e−38 / 3.368398e−38 | 1.684199e−38 / 3.368398e−38 |
+| lower chain, a=2^-125, W=2048, K=.5 / .75 | −.730163 / 0 | −.7301623 both | −.7301624 |
+| short second block, W3=2^-64, stop / fixed | 0 / 0 | .000973989 / 1.618838e−7 | .000973989 / 1.618838e−7 |
+| K=2^118, du[2] | 0 | 1.094211e−36 | 1.094211e−36 |
+| single block, ±64, K=2^116, dx | 0 | 4.6189915e−36 | 4.6189914e−36 |
+| speed bound 1, K=1, seed 2^124, dT | Numerical | −6.659307e36 | −6.659308e36 |
+| moving fixed x=.0002, seed 2^110, dT | Numerical | −2.191290e37 | −2.191290e37 |
+
+The 3321-case tight sweep again had 222 forward stalls and 58 genuine
+output overflows. All 3041 representable JVPs passed, worst component
+relative error 1.901e−7 or less. Of 2944 tiny-loss cases 2744 returned Ok,
+including all 1631 with only normal or zero reference outputs. Worst
+normal error 1.596e−7 or less. At μ=.001, W=2^-117 the weak lower error
+was 2.28e−7. Stop/fixed segmented, mixed, adjacent 2^108 and sign controls
+passed. Invalid lanes left valid Metal, MPS and JAX neighbors bit-identical.
+
+#### Ordinary timing and limits
+
+ABBA then BAAB, four processes per build, single-threaded BLAS and OMP.
+Device saved-factor medians in µs over 20 warm and 101 measured pairs
+per process, then median across processes. Brackets give the range of
+process medians in the dedicated saved-factor run.
+
+| shape | JVP R2 → revised | VJP R2 → revised |
+|---|---|---|
+| 8×32 | 169.8 [132.8,206.9] → 159.5 [123.0,194.7] | 137.6 [107.0,168.1] → 142.0 [109.8,173.1] |
+| 16×32 | 364.0 [363.6,364.1] → 341.5 [206.4,342.3] | 289.5 [289.4,290.0] → 294.9 [183.6,295.1] |
+| 64×128 | 1101.8 [1059.6,1103.4] → 1053.8 [1053.2,1054.6] | 860.8 [859.4,862.0] → 864.5 [863.8,866.1] |
+
+Interleaving saved-factor and full runs showed pronounced clock drift.
+For example 64×128 saved JVP then ranged 436–808 → 426–1059 µs.
+Full metal_bench (3 warm, 11 measured) median GPU total for 16×32
+was 12394 [11895,12717] → 12728 [12154,12944] µs and 32×8 was
+9397 [9188,9596] → 10025 [9774,10609] µs. Device forward medians
+rose 14% and 22% respectively. These samples include clock variation.
+No throughput guarantee. All ordinary lanes passed, μ=1e−6 still stalled
+44/44 times. Extreme within-row ranges, cancellation of nearly equal
+large terms and downstream MPS arithmetic on subnormals remain limited.
+Ordinary output conversion can still return Numerical for a subnormal
+row component. No other GPU or release-wide matrix was tested.

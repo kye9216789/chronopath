@@ -385,8 +385,8 @@ impl Batch<'_> {
                     return Err(Error::Shape);
                 }
                 // Classify already-packed cotangents here to avoid a second
-                // device scan. Mode 2 is ordinary, 3 tiny, 4 mixed. A 64-bit
-                // exponent shift brings minimum normal inputs to 2^-62.
+                // device scan. Mode 2 is ordinary, 3 tiny, 4 mixed. A 96-bit
+                // exponent shift brings minimum normal inputs to 2^-30.
                 let mut tiny = false;
                 let mut ordinary = false;
                 let start = lane.len() - 2 * n;
@@ -396,7 +396,7 @@ impl Batch<'_> {
                 {
                     *out = fp(x)?;
                     if *out != 0. {
-                        if out.abs() < 2.0_f32.powi(-64) {
+                        if out.abs() < 2.0_f32.powi(-32) {
                             tiny = true;
                         } else {
                             ordinary = true;
