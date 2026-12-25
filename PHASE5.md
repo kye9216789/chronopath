@@ -331,3 +331,94 @@ stalled 44/44 in both builds. No general speedup claim, bound on
 cancellation, coverage of every dynamic range within a row, guarantee
 for subnormal arithmetic after downstream MPS operations, or other
 device qualification. Mixed passes can cost a second solve.
+
+### CP-28 follow-up after Neon R1
+
+Base `8434efeed8e32b529c9d5fdd278ade129016268e`, same M1 Pro and
+commands as the preceding checks. Nine tests in test_metal_product_range.py
+failed on its verified wheel. Tight rows amplified the direction by up
+to two inverse slacks. Selecting a scale from the direction alone missed
+this gain. With both bounds ±.001, slope 1, μ=.02 and a unit first
+stored upper direction, e=-95 through -89 failed between successful
+neighbors -96 and -88.
+
+The Metal JVP now routes by each endpoint's actual mixed RHS contribution.
+Below 2^108 there are 20 exponent bits left for summing up to 8192 rows
+and forming the residual. Larger terms use a second RHS in units of
+2^96, leaving at least 2^12 for a finite contribution at the transition.
+Nonfinite terms are recomputed after changing direction units, with the
+row factor applied in an order that avoids overflow. Both solves reuse
+the same factors and residual check. A stopped endpoint's b column is
+exactly null, so its tangent is omitted before conversion. Assembly and
+line search reject nonfinite slacks. The final successful assembly checks
+the same immutable row and x data used by both products. The extreme
+Right fixture with b=1.9×2^127 now reports Numerical before host replay
+(previously Audit). Ordinary neighbors still succeed.
+
+#### Range and independent checks
+
+- Isolated Metal wheel SHA-256 `cc838e55cf1ff1f259f501074fbe01a8eb34656aaec2c6f50c60d65e804cc178`.
+  Installed extension `fa228295dd77c0da31b7f7a6e4ca7c97923d7c4528a05568603414d31bece989`
+  matched archive bytes with python -I. All 54 Python tests passed,
+  including actual MPS and JAX. Rust CPU debug and release Metal suites,
+  both manifests' formatting and Metal clippy, and Ruff on the new
+  regression file passed.
+- For B=FP32(.001), first upper H in unscaled units, bisect the scalar
+  stationarity equation from the earlier check with the barrier term
+  μ(1/(B-x)+1/(H-x)-2/(B+x)). Use Decimal(80), 254 steps and central
+  re-solves of T=2/sqrt(x) at H=B±B×2^-55. Divide by K to differentiate
+  the stored upper. At e=-95, reference -6.263546971291233e32, FP64
+  -6.2635469712912344e32 and Metal -6.263547962045422e32 (1.582e-7
+  relative). Actual FP32 re-solves with relative perturbations
+  2^(-6,-8,-10,-12) gave relative errors 1.184e-2, 2.799e-3, 1.454e-4,
+  1.411e-4 against the derivative, and 5.48e-6, 2.38e-6, 3.03e-4,
+  1.06e-4 against the same quantized-input Decimal secants.
+- Sweep slopes {.25,.5,1,2,4,8}, bounds ±{.0001,.0005,.001,.002,.01,.1,1},
+  e=-126 through -40, normal FP32 row entries or zero. CPU FP64 on
+  identical quantized inputs at tolerance 1e-11 succeeded on 3321 cases.
+  Both Metal builds stalled on 222 forward cases. Of 3099 converged,
+  58 exceeded FP32 output range. The earlier build rejected another
+  216. All 3041 representable cases passed here with worst relative
+  time error 1.244e-6 (slope 8, bound 1, e=-126). At bound .001 and
+  slope 1, -114 succeeded and -115 failed as expected. Regression
+  tests also bracket the RHS transition with adjacent FP32 directions.
+- At μ=.001 and w=2^-117, Metal/MPS retained both normal upper
+  gradients (K=1 and 2^-126), including -256.00116 at the latter.
+  The weaker lower gradient differed by 3.84e-5 relative, consistent
+  with FP32 rounding of an active slack near .002. New checks use
+  rtol 1e-4 there, 1e-5 on the upper, one subnormal quantum for tails.
+  Stop and fixed split chains, row 2 scales 2^86 through 2^94, fixed
+  directions 2^-91 through 2^-86 and mixed losses 2^-126 through 2^-116
+  passed componentwise against FP64. Prior Helium tests remain in force.
+
+#### Time cost versus 8434efe
+
+Ordinary metal_bench ABBA process medians in µs (3 warm, 11 measured).
+Columns show both baseline runs then both revised runs.
+
+| stages × batch | total | device forward | device JVP | device VJP |
+|---|---|---|---|---|
+| 2 × 1 | 1035/1249 → 1224/1233 | 210/403 → 410/404 | 43/69 → 75/72 | 42/67 → 71/69 |
+| 8 × 1 | 2325/2711 → 2683/2735 | 995/1512 → 1513/1508 | 106/154 → 162/157 | 88/129 → 133/128 |
+| 8 × 32 | 7309/6370 → 7201/6999 | 2065/1245 → 2059/2048 | 203/129 → 210/205 | 172/111 → 169/167 |
+| 16 × 32 | 12744/12101 → 11768/12481 | 2701/2509 → 2110/3123 | 196/282 → 292/323 | 157/234 → 159/237 |
+| 32 × 8 | 10452/11063 → 9858/10507 | 3716/4277 → 3313/3889 | 439/459 → 349/339 | 281/367 → 243/239 |
+
+Saved-factor ABBA then BAAB, same directions as above, 20 warm and
+101 measured JVP/VJP pairs per process, median of four process medians
+per build. Device timings in µs. The last column is the median of each
+process's JVP median divided by its VJP median.
+
+| stages × batch | JVP | VJP | JVP/VJP |
+|---|---|---|---|
+| 8 × 32 | 160 → 203 | 137 → 166 | 1.165 → 1.228 |
+| 16 × 32 | 264 → 354 | 221 → 285 | 1.198 → 1.249 |
+| 32 × 8 | 446 → 435 | 361 → 335 | 1.239 → 1.304 |
+| 16 × 256 | 355 → 332 | 297 → 269 | 1.195 → 1.237 |
+| 32 × 256 | 696 → 647 | 564 → 510 | 1.233 → 1.271 |
+| 64 × 128 | 811 → 1130 | 654 → 859 | 1.241 → 1.290 |
+
+The ratios suggest ~3–5% extra JVP work relative to the unchanged VJP.
+Clock drift prevents a precise attribution of wall time. No speedup
+claim. The μ=1e-6 stress benchmark still stalled 44/44 per run. Extreme
+cancellation, arbitrary within-row ranges and other GPUs remain unqualified.

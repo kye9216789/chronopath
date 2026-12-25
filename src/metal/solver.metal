@@ -10,6 +10,9 @@ float value(device Row& r,device Node *v,bool trial){
     float x=trial?v[i].trial:v[i].x, y=trial?v[i+1].trial:v[i+1].x;
     return fma(r.a,(y-x)/v[i].span,r.b*((uint(r.endpoint)&1)?y:x));
 }
+bool valid_slacks(float l,float h){
+    return l>0 && h>0 && isfinite(l) && isfinite(h);
+}
 void add_term(device Node& v,float g,float h){
     if (!v.fixed){ v.g+=g; v.scale+=abs(g); v.diag+=h; }
 }
@@ -36,7 +39,7 @@ bool assemble(device Node *v,device Row *rows,uint n,uint m,float mu,thread floa
     for(uint j=0;j<m;j++){
         device Row &r=rows[j]; uint i=(uint(r.endpoint)>>1);
         float y=value(r,v,false),l=y-r.lo,h=r.hi-y;
-        if(!(l>0 && h>0))return false;
+        if(!valid_slacks(l,h))return false;
         // Form dimensionless ratios before multiplication. mu/slack² can
         // vanish or overflow even when every curvature entry is ordinary.
         float2 d=float2(r.left_d,r.right_d);
@@ -94,7 +97,7 @@ bool search(device Node *v,device Row *rows,uint n,uint m,float mu,float alpha){
     for(uint j=0;j<m;j++){
         device Row &r=rows[j];
         float y=value(r,v,true),x=value(r,v,false);
-        if(!(y>r.lo && y<r.hi))return false;
+        if(!valid_slacks(y-r.lo,r.hi-y))return false;
         uint i=(uint(r.endpoint)>>1);
         float d=r.left_d*(v[i].trial-v[i].x)+r.right_d*(v[i+1].trial-v[i+1].x);
         change-=mu*(log_delta(d/(x-r.lo))+log_delta(-d/(r.hi-x)));
@@ -264,6 +267,9 @@ kernel void products(device float *state [[buffer(0)]],device float *output [[bu
     device Node *v=(device Node *)(s+2);
     device Row *rows=(device Row *)(v+n);
     device float *f=io+1,*dr=f+n,*x=io+p.width-2*n,*u=x+n;
+    // Only a successful final assemble can supply a product lane. It
+    // checked both slacks at these exact x values. Products never change
+    // x or the rows, so both directions reuse that finite-slack invariant.
     if(!conditioned(v,n)){io[0]=-2;return;}
     if(mode>=2){
         if(pullback(v,rows,n,m,mu,f,dr,x,u,mode))io[0]=1;
@@ -285,21 +291,35 @@ kernel void products(device float *state [[buffer(0)]],device float *output [[bu
         float2 d=float2(r.left_d,r.right_d),low=d/l,high=d/h;
         float cross=(mu*low.x)*low.y+(mu*high.x)*high.y;
         float4 input=float4(dr[4*j],dr[4*j+1],dr[4*j+2],dr[4*j+3]);
-        // Isolate extreme directions from small row and fixed-node
-        // tangents. The unused JVP output slots start at zero and
-        // hold the second RHS until the ordinary solve is complete.
-        bool4 big=abs(input)>=0x1p96f/r.scale;
-        if(any(big)){
-            large=true;
-            float4 heavy=select(float4(0),input,big);
-            heavy=r.scale>1 ? heavy*(r.scale*0x1p-32f) : (heavy*0x1p-32f)*r.scale;
-            float2 rhs=row_rhs(heavy,a,b,span,right,low,high,l,h,mu);
-            for(uint k=0;k<2;k++)if(!v[i+k].fixed)x[i+k]-=rhs[k];
-            input=select(input,float4(0),big);
-        }
+        // b multiplies a prescribed zero at a stop. Discard this exact
+        // null column before unit conversion can turn it into Inf * 0.
+        if(b==0)input.y=0;
         float4 seed=input*r.scale;
         if(any((input!=0) & (seed==0)))return;
         float2 rhs=row_rhs(seed,a,b,span,right,low,high,l,h,mu);
+        // The mixed derivative can amplify even a modest seed by two
+        // inverse slacks. Route by the actual RHS, leaving 20 bits for
+        // summation (<=8192 rows) and the residual. On overflow recompute
+        // in smaller units, before multiplying by the row scale.
+        bool2 big=!(abs(rhs)<0x1p108f);
+        if(any(big)){
+            large=true;
+            // A shift of 96 leaves the smallest routed magnitude at
+            // 2^12, with headroom for both curvature and accumulation.
+            float2 scaled=rhs*0x1p-96f;
+            if(!all(isfinite(rhs))){
+                float4 heavy=r.scale>1 ? input*(r.scale*0x1p-96f) : seed*0x1p-96f;
+                scaled=row_rhs(heavy,a,b,span,right,low,high,l,h,mu);
+            }
+            // The zeroed output slots hold a separate RHS. Never shrink
+            // the other endpoint, other rows or prescribed directions.
+            for(uint k=0;k<2;k++){
+                if(!big[k] || v[i+k].fixed)continue;
+                if(!isfinite(scaled[k]) || scaled[k]==0)return;
+                x[i+k]-=scaled[k];
+                rhs[k]=0;
+            }
+        }
         for(uint k=0;k<2;k++){
             if(v[i+k].fixed)continue;
             v[i+k].step-=rhs[k];
@@ -315,7 +335,7 @@ kernel void products(device float *state [[buffer(0)]],device float *output [[bu
             x[i]=ordinary;
         }
         if(!checked_solve(v,n))return;
-        for(uint i=0;i<n;i++)v[i].step=x[i]+v[i].step*0x1p32f;
+        for(uint i=0;i<n;i++)v[i].step=x[i]+v[i].step*0x1p96f;
     }
     float dt=0;
     for(uint i=0;i<n;i++){
