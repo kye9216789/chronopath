@@ -91,3 +91,40 @@ All three rejected 0 to 1.5 m/s at a=1 over 1 m. For q=(s,(s-.5)²)
 at s=0,.5,1, the zero tangent imposes 2x1<=1. Rust matched analytic
 K and x exactly, official max discrepancy 1e-8. These are discrete
 checks, without continuous or general robot certification.
+
+## CP-8 Reusable tridiagonal LDLᵀ
+
+`Ldlt::factor` takes the diagonal and one off-diagonal of a symmetric
+positive definite matrix. For e=A[i,i+1] it stores l=e/d[i] and
+d[i+1]=A[i+1,i+1]−l e using fused multiply-add. Each immutable solve
+performs forward substitution, diagonal division and backward substitution
+on a copy of its RHS. Time and storage are linear. The API reports a
+zero-based pivot index for nonpositive, nonnormal or locally unresolved
+pivots at or below 8 eps times the input diagonal magnitude. This
+conservative cancellation guard can reject positive definite inputs.
+It is not a condition estimate. Unsupported multiplier range, nonfinite
+input and solve overflow are errors. Intermediate underflow is not
+exhaustively detected. There is no pivoting or regularization.
+
+```sh
+cargo test --test ldlt
+cargo build --example ldlt
+python3 -B validation/compare_ldlt.py
+```
+
+See validation/ldlt.txt, Python 3.13.7 and NumPy 2.2.1. Each row lists
+matrix family, size, infinity-norm condition number, maximum scaled
+residual ||Ax-b||∞/(||A||∞ ||x||∞+||b||∞), maximum absolute difference
+from a dense LAPACK solve, and maximum absolute difference from a
+manufactured solution before rounding b. Four RHS share each factor.
+The 11 matrices cover Poisson systems up to n=128, a diagonally dominant
+seed-712 system scaled by 1e-200, 1 and 1e200, and nearly singular
+2-by-2 systems with final pivot 2^-12 through 2^-44. Tests budget
+10 eps for backward error and 10 eps times condition number for forward
+error on order-one solutions. Failure cases include zero, negative,
+singular and one-epsilon pivots, shape errors and nonfinite data.
+
+Max scaled residual 1.21e-16 and max dense difference 3.56e-15. At
+condition number 7.04e13, both solvers agreed but the manufactured
+solution differed by 0.001240 after RHS formation and solving. A zero
+computed residual in float64 does not establish forward accuracy.
