@@ -1,0 +1,438 @@
+//! Structured Newton steps for the finite-grid log barrier.
+use crate::{
+    grid::{Adjacent, Endpoint, Grid},
+    interior::{PhaseFailure, Problem, number},
+    ldlt::Ldlt,
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub mu: f64,
+    pub tolerance: f64,
+    pub max_iterations: usize,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            mu: 1e-3,
+            tolerance: 1e-9,
+            max_iterations: 100,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Phase(PhaseFailure),
+    InvalidOptions,
+    Numerical,
+    IllConditioned,
+    Unbounded,
+}
+impl From<PhaseFailure> for Failure {
+    fn from(e: PhaseFailure) -> Self {
+        Self::Phase(e)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Converged,
+    IterationLimit,
+    Stalled,
+}
+
+#[derive(Debug, Clone)]
+pub struct Solution {
+    pub x: Vec<f64>,
+    pub seconds: f64,
+    pub mu: f64,
+    pub inequalities: usize,
+    pub status: Status,
+    pub iterations: usize,
+    pub backtracks: usize,
+    pub min_slack: Option<f64>,
+    pub residual_inf: f64,
+    pub scaled_residual: f64,
+    pub max_condition: f64,
+    pub max_linear_residual: f64,
+}
+
+struct Constraint {
+    i: usize,
+    row: Adjacent,
+    derivative: [f64; 2],
+}
+struct System {
+    g: Vec<f64>,
+    diag: Vec<f64>,
+    off: Vec<f64>,
+    scale: Vec<f64>,
+    seconds: f64,
+}
+impl System {
+    fn accumulate(&mut self, i: usize, grad: f64, curvature: f64) {
+        self.g[i] += grad;
+        self.scale[i] += grad.abs();
+        self.diag[i] += curvature;
+    }
+    fn residual(&self) -> (f64, f64) {
+        let mut absolute = 0f64;
+        let mut relative = 0f64;
+        for (&g, &s) in self.g.iter().zip(&self.scale) {
+            absolute = absolute.max(g.abs());
+            if s > 0. {
+                relative = relative.max(g.abs() / s);
+            }
+        }
+        (absolute, relative)
+    }
+}
+struct Newton<'a> {
+    grid: &'a Grid,
+    rows: Vec<Constraint>,
+    mu: f64,
+}
+
+impl<'a> Newton<'a> {
+    fn new(p: &Problem<'a>, mu: f64) -> Result<Self, Failure> {
+        let mut rows = Vec::new();
+        for (i, stage) in p.stages.iter().enumerate() {
+            for r in stage {
+                rows.push(Constraint {
+                    i,
+                    row: r.row,
+                    derivative: [number(&r.c[0])?, number(&r.c[1])?],
+                });
+            }
+        }
+        Ok(Self {
+            grid: p.grid,
+            rows,
+            mu,
+        })
+    }
+    // Enclose the original difference-form physical evaluation. A strict
+    // trial must be separated from both endpoints even after rounding.
+    fn slacks(&self, x: &[f64]) -> Option<Vec<f64>> {
+        let mut slacks = Vec::new();
+        for (&v, fixed) in x.iter().zip(&self.grid.fixed) {
+            if fixed.is_none() {
+                if !v.is_normal() || v <= 0. {
+                    return None;
+                }
+                slacks.push(v);
+            }
+        }
+        for c in &self.rows {
+            let i = c.i;
+            let (l, r) = (x[i], x[i + 1]);
+            let row = c.row.row;
+            let state = match c.row.at {
+                Endpoint::Left => l,
+                Endpoint::Right => r,
+            };
+            let value = c.row.value(l, r).ok()?;
+            let (mut lo, mut hi) = (0., 0.);
+            if row.a != 0. {
+                let d = r - l;
+                let span = self.grid.spans[i];
+                let u0 = (d.next_down() / span).next_down();
+                let u1 = (d.next_up() / span).next_up();
+                let (a, b) = (row.a * u0, row.a * u1);
+                lo = a.min(b).next_down();
+                hi = a.max(b).next_up();
+            }
+            if row.b != 0. {
+                let bx = row.b * state;
+                lo = (lo + bx.next_down()).next_down();
+                hi = (hi + bx.next_up()).next_up();
+            }
+            if !(lo > row.bounds.lower && hi < row.bounds.upper) {
+                return None;
+            }
+            for s in [value - row.bounds.lower, row.bounds.upper - value] {
+                if !s.is_normal() || s <= 0. {
+                    return None;
+                }
+                slacks.push(s);
+            }
+        }
+        Some(slacks)
+    }
+
+    fn system(&self, x: &[f64], slacks: &[f64]) -> Result<System, Failure> {
+        let n = x.len();
+        let mut h = System {
+            g: vec![0.; n],
+            diag: vec![0.; n],
+            off: vec![0.; n - 1],
+            scale: vec![0.; n],
+            seconds: 0.,
+        };
+        let mut offset = 0;
+        for (i, fixed) in self.grid.fixed.iter().enumerate() {
+            if fixed.is_some() {
+                h.diag[i] = 1.;
+            } else {
+                let g = self.mu / x[i];
+                h.accumulate(i, -g, g / x[i]);
+                offset += 1;
+            }
+        }
+        for (i, &span) in self.grid.spans.iter().enumerate() {
+            let v = [x[i].sqrt(), x[i + 1].sqrt()];
+            let sum = v[0] + v[1];
+            let t = span / sum;
+            if !t.is_normal() {
+                return Err(Failure::Numerical);
+            }
+            h.seconds += t;
+            for (k, &speed) in v.iter().enumerate() {
+                let j = i + k;
+                if self.grid.fixed[j].is_some() {
+                    continue;
+                }
+                let g = 0.5 * t / sum / speed;
+                h.accumulate(j, -g, g * (0.5 / x[j] + 1. / speed / sum));
+                if k == 0 && self.grid.fixed[j + 1].is_none() {
+                    h.off[i] += g / v[1] / sum;
+                }
+            }
+        }
+        for (c, s) in self.rows.iter().zip(slacks[offset..].chunks_exact(2)) {
+            for (sign, slack) in [(-1., s[0]), (1., s[1])] {
+                let d = c.derivative.map(|v| v / slack);
+                for (k, &a) in d.iter().enumerate() {
+                    h.accumulate(c.i + k, sign * self.mu * a, self.mu * a * a);
+                }
+                h.off[c.i] += self.mu * d[0] * d[1];
+            }
+        }
+        if !h.seconds.is_finite()
+            || h.g
+                .iter()
+                .chain(&h.scale)
+                .chain(&h.off)
+                .any(|v| !v.is_finite())
+            || h.diag.iter().any(|v| !v.is_normal() || *v <= 0.)
+        {
+            return Err(Failure::Numerical);
+        }
+        Ok(h)
+    }
+
+    // Stable differences avoid subtracting two nearly equal objectives.
+    fn change(&self, x: &[f64], y: &[f64], s: &[f64]) -> f64 {
+        let mut change = 0.;
+        for (i, &span) in self.grid.spans.iter().enumerate() {
+            let mut old = 0.;
+            let mut new = 0.;
+            let mut delta = 0.;
+            for j in i..=i + 1 {
+                let (a, b) = (x[j].sqrt(), y[j].sqrt());
+                old += a;
+                new += b;
+                if x[j] != y[j] {
+                    delta += (y[j] - x[j]) / (a + b);
+                }
+            }
+            change -= span / old * (delta / new);
+        }
+        for (i, fixed) in self.grid.fixed.iter().enumerate() {
+            if fixed.is_none() {
+                change -= self.mu * ((y[i] - x[i]) / x[i]).ln_1p();
+            }
+        }
+        let offset = s.len() - 2 * self.rows.len();
+        for (c, pair) in self.rows.iter().zip(s[offset..].chunks_exact(2)) {
+            let i = c.i;
+            let ds = c.derivative[0].mul_add(y[i] - x[i], c.derivative[1] * (y[i + 1] - x[i + 1]));
+            change -= self.mu * ((ds / pair[0]).ln_1p() + (-ds / pair[1]).ln_1p());
+        }
+        change
+    }
+}
+
+struct Step {
+    direction: Vec<f64>,
+    condition: f64,
+    residual: f64,
+}
+fn direction(h: &System) -> Result<Step, Failure> {
+    let n = h.g.len();
+    let scale: Vec<_> = h.diag.iter().map(|d| d.sqrt()).collect();
+    let off: Vec<_> = h
+        .off
+        .iter()
+        .enumerate()
+        .map(|(i, e)| e / scale[i] / scale[i + 1])
+        .collect();
+    let rhs: Vec<_> = h.g.iter().zip(&scale).map(|(g, s)| -g / s).collect();
+    let factor = Ldlt::factor(&vec![1.; n], &off).map_err(|_| Failure::IllConditioned)?;
+    let solve = |v: &[f64]| factor.solve(v).map_err(|_| Failure::IllConditioned);
+    // A signature transform makes each off-diagonal nonpositive. Its
+    // inverse is nonnegative, so one signed solve gives absolute row sums.
+    let mut signs = vec![1.; n];
+    for (i, e) in off.iter().enumerate() {
+        signs[i + 1] = if *e > 0. { -signs[i] } else { signs[i] };
+    }
+    let absmax = |x: &[f64]| x.iter().fold(0f64, |m, v| m.max(v.abs()));
+    let mut norm = 1f64;
+    let z = solve(&rhs)?;
+    let mut residual = 0f64;
+    for i in 0..n {
+        let mut sum = z[i] - rhs[i];
+        let mut row = 1.;
+        if i > 0 {
+            sum += off[i - 1] * z[i - 1];
+            row += off[i - 1].abs();
+        }
+        if i + 1 < n {
+            sum += off[i] * z[i + 1];
+            row += off[i].abs();
+        }
+        norm = norm.max(row);
+        residual = residual.max(sum.abs());
+    }
+    let condition = norm * absmax(&solve(&signs)?);
+    residual /= norm * absmax(&z) + absmax(&rhs);
+    if !(condition * f64::EPSILON <= f64::EPSILON.sqrt() && residual <= 128. * f64::EPSILON) {
+        return Err(Failure::IllConditioned);
+    }
+    let direction = z.iter().zip(&scale).map(|(v, s)| v / s).collect();
+    Ok(Step {
+        direction,
+        condition,
+        residual,
+    })
+}
+
+impl Grid {
+    pub fn barrier(&self, options: Options) -> Result<Solution, Failure> {
+        if !options.mu.is_normal()
+            || options.mu <= 0.
+            || !(0. < options.tolerance && options.tolerance < 1.)
+        {
+            return Err(Failure::InvalidOptions);
+        }
+        let problem = Problem::new(self)?;
+        let mut x = problem.seed()?.x;
+        let left = problem.ranges(0)?.0;
+        let right = problem.ranges(1)?.0;
+        if left
+            .iter()
+            .zip(right)
+            .any(|(l, r)| l.hi.is_none() && r.hi.is_none())
+        {
+            return Err(Failure::Unbounded);
+        }
+        let solver = Newton::new(&problem, options.mu)?;
+        let mut s = solver.slacks(&x).ok_or(Failure::Numerical)?;
+        let (mut max_condition, mut max_linear_residual) = (0f64, 0f64);
+        let mut backtracks = 0;
+        for iterations in 0..=options.max_iterations {
+            let h = solver.system(&x, &s)?;
+            let (residual_inf, scaled_residual) = h.residual();
+            let status = if scaled_residual <= options.tolerance {
+                Status::Converged
+            } else if iterations == options.max_iterations {
+                Status::IterationLimit
+            } else {
+                let step = direction(&h)?;
+                max_condition = max_condition.max(step.condition);
+                max_linear_residual = max_linear_residual.max(step.residual);
+                let mut accepted = false;
+                let mut alpha = 1.;
+                for _ in 0..64 {
+                    let y: Vec<_> = x
+                        .iter()
+                        .zip(&step.direction)
+                        .map(|(&v, &d)| d.mul_add(alpha, v))
+                        .collect();
+                    if y == x {
+                        break;
+                    }
+                    let slope: f64 = h.g.iter().enumerate().map(|(i, g)| g * (y[i] - x[i])).sum();
+                    if slope < 0.
+                        && slope.is_finite()
+                        && let Some(t) = solver.slacks(&y)
+                    {
+                        let change = solver.change(&x, &y, &s);
+                        if change.is_finite() && change <= 1e-4 * slope {
+                            x = y;
+                            s = t;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    alpha *= 0.5;
+                    backtracks += 1;
+                }
+                if accepted {
+                    continue;
+                }
+                Status::Stalled
+            };
+            return Ok(Solution {
+                x,
+                seconds: h.seconds,
+                mu: options.mu,
+                inequalities: problem.m,
+                status,
+                iterations,
+                backtracks,
+                min_slack: s.iter().copied().reduce(f64::min),
+                residual_inf,
+                scaled_residual,
+                max_condition,
+                max_linear_residual,
+            });
+        }
+        unreachable!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physical::{Bounds, Row};
+    #[test]
+    fn derivative_and_condition() {
+        let mut grid =
+            Grid::new(&[0., 0.25, 0.625, 1.], &[Some(0.), None, None, Some(0.)]).unwrap();
+        grid.add(
+            1,
+            Endpoint::Right,
+            Row::new(0.7, -0.3, Bounds::new(-1., 2.).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let model = Problem::new(&grid).unwrap();
+        let solver = Newton::new(&model, 0.1).unwrap();
+        let x = [0., 0.3, 0.4, 0.];
+        let sys = |v: &[f64]| solver.system(v, &solver.slacks(v).unwrap()).unwrap();
+        let h = sys(&x);
+        let mut worst = 0f64;
+        for j in 1..=2 {
+            let mut p = x;
+            let mut m = x;
+            let step = 1e-5;
+            p[j] += step;
+            m[j] -= step;
+            for i in 1..=2 {
+                let approx = (sys(&p).g[i] - sys(&m).g[i]) / (2. * step);
+                let expected = if i == j { h.diag[i] } else { h.off[1] };
+                worst = worst.max((approx - expected).abs());
+            }
+        }
+        println!("Hessian FD max {worst:e}");
+        assert!(worst < 1e-7);
+        let ill = System {
+            diag: vec![1., 1.],
+            off: vec![1. - 1e-12],
+            g: vec![1., 1.],
+            scale: vec![1., 1.],
+            seconds: 1.,
+        };
+        assert!(matches!(direction(&ill), Err(Failure::IllConditioned)));
+    }
+}

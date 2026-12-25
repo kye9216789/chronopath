@@ -38,3 +38,56 @@ half-metre stages, |u|<=1 on the outer stages) agreed on all 43 cases.
 violation zero, minimum strict slack 0.00182904 in the sampled row units.
 This comparison excludes gaps comparable to LP tolerances. The one-ulp
 case is checked separately by its representability.
+
+## CP-10 Structured Newton
+
+Grid::barrier accepts Options with μ in seconds, dimensionless stationarity
+tolerance and iteration cap. The Phase I seed and two one-sided projections
+check boundedness. A coordinate unbounded in both projections is unbounded
+in the chain since compatible prefixes and suffixes meet there.
+The Newton loop uses only f64. Prescribed coordinates have zero steps and
+unit diagonal placeholders. Each free node contributes −μ log x. Each
+nonconstant two-sided strip contributes two logs, including duplicates.
+For span d=2h and s=√x+√y, time is d/s. Its x gradient is −g where
+g=d/(2s²√x). Diagonal curvature is g(1/(2x)+1/(s√x)) and mixed
+curvature g/(s√y). Each log adds μ times an outer product of its
+slack derivative divided by slack. Only adjacent entries are stored.
+
+The line search halves a full step up to 64 times, requiring positive
+free nodes, outward-rounded physical row enclosures inside both bounds,
+and Armijo decrease with coefficient 1e-4 on the rounded displacement.
+Time differences use rationalized square roots. Log changes use log1p
+of the affine slack change divided by the old slack. Subtracting rounded
+slacks stalled the two-variable μ=.01 case before this correction.
+Stationarity is the maximum componentwise gradient magnitude divided
+by the sum of absolute contributions per component. Default tolerance
+1e-9 is a stopping rule. IterationLimit and Stalled retain a feasible
+iterate. They do not imply convergence.
+
+LDLᵀ solves the diagonally equilibrated tridiagonal system. A diagonal
+sign transformation makes off-diagonals nonpositive. For SPD the
+transformed inverse is entrywise nonnegative, so a signed ones solve
+estimates the infinity condition number. Reject a step if the estimated
+condition times epsilon exceeds √epsilon or the normwise scaled solve
+residual exceeds 128 eps. These are diagnostic policies, not certified
+forward errors. Tests reject a near-rank-one system even when factorable.
+
+```sh
+cargo test --lib --test barrier -- --nocapture
+cargo build --example barrier
+python3 -B validation/compare_barrier.py
+```
+
+validation/barrier.txt columns are nodes, μ, iterations, backtracks,
+absolute max x and time errors, minimum strict slack, independent
+stationarity infinity norm, solver scaled residual, max equilibrated
+condition and max scaled linear residual. Compare 1 and 2 free nodes
+on [0,.5,1] and [0,.25,.625,1] m with zero endpoints, |u|<=1 m/s²,
+μ=.1 through 1e-5. A 78-digit Decimal reference uses 110-step
+bisection, nested for the second coordinate, and differences the direct
+objective at step 1e-26. Ten cases converged. Max x error 5.32e-13
+m²/s², time error 5.25e-13 s, independent stationarity 1.11e-10,
+minimum slack 1.77e-5, max condition 1.183 and linear residual
+8.13e-17. Hessian vs gradient differences at step 1e-5 on a coupled
+right-end row had maximum absolute error 1.51e-8. This comparison
+does not qualify ill-conditioned or large robotic systems.
