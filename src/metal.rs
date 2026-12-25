@@ -7,6 +7,7 @@ pub enum Error {
     Dispatch,
     Unsupported,
     Numerical,
+    IllConditioned,
     Stalled,
     IterationLimit,
     Audit,

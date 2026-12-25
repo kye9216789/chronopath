@@ -114,3 +114,185 @@ fn mixed_rows_and_status() {
     assert!((cpu.seconds - p.seconds).abs() < 1e-4);
     assert!(gpu.solve(&[g, grid(2, 1.)], &[0.03; 2]).is_err());
 }
+
+use chronopath::barrier::implicit::{Parameters, Profile};
+fn flat(y: &Profile) -> impl Iterator<Item = f64> + '_ {
+    y.x.iter().chain(&y.u).copied().chain([y.seconds])
+}
+fn params(d: &Parameters) -> impl Iterator<Item = f64> + '_ {
+    d.fixed.iter().chain(d.rows.iter().flatten()).copied()
+}
+#[test]
+fn products() {
+    let gpu = Metal::new().unwrap();
+    for n in [2, 8, 16, 32] {
+        let g = grid(n, 1.);
+        let cpu = g
+            .linearize(Options {
+                mu: 0.02,
+                ..Options::default()
+            })
+            .unwrap();
+        let batch = gpu
+            .solve(&vec![g.clone(); 4], &[0.02, 0.02, f64::NAN, 0.02])
+            .unwrap();
+        let mut d = vec![cpu.zeros(); 4];
+        d[0].rows[0][3] = 1.;
+        d[1].rows.fill([0.1, 0.2, -0.3, 0.4]);
+        d[3].rows[0][0] = f64::NAN;
+        let mut w = vec![
+            Profile {
+                x: vec![0.; n + 1],
+                u: vec![0.; n],
+                seconds: 0.
+            };
+            4
+        ];
+        w[0].x[1] = 1.;
+        w[0].u[0] = 0.25;
+        w[1].seconds = 1.;
+        w[1].u.fill(0.2);
+        w[3].seconds = f64::NAN;
+        let j = batch.jvp(&d).unwrap();
+        let v = batch.vjp(&w).unwrap();
+        for i in [2, 3] {
+            assert!(j.results[i].is_err() && v.results[i].is_err())
+        }
+        for i in 0..2 {
+            let a = j.results[i].as_ref().unwrap();
+            let b = v.results[i].as_ref().unwrap();
+            let dj = flat(a)
+                .zip(flat(&cpu.jvp(&d[i]).unwrap()))
+                .map(|(x, y)| (x - y).abs())
+                .fold(0., f64::max);
+            let dv = params(b)
+                .zip(params(&cpu.vjp(&w[i]).unwrap()))
+                .map(|(x, y)| (x - y).abs())
+                .fold(0., f64::max);
+            let adj = (flat(a).zip(flat(&w[i])).map(|(x, y)| x * y).sum::<f64>()
+                - params(b)
+                    .zip(params(&d[i]))
+                    .map(|(x, y)| x * y)
+                    .sum::<f64>())
+            .abs();
+            println!("n={n} i={i} dj={dj:e} dv={dv:e} adj={adj:e}");
+            assert!(dj < 5e-4 && dv < 5e-4 && adj < 1e-4);
+        }
+        assert_eq!(
+            batch.jvp(&d).unwrap().results[0].as_ref().unwrap().x,
+            j.results[0].as_ref().unwrap().x
+        );
+    }
+}
+
+fn perturbed(t: f64) -> Grid {
+    let mut g = Grid::new(
+        &[0., 0.25, 0.625, 1.],
+        &[Some(0.25 + 0.25 * t), None, None, Some(0.5 - 0.125 * t)],
+    )
+    .unwrap();
+    for i in 0..3 {
+        let a = if i == 1 { t } else { 0. };
+        g.add(
+            i,
+            Right,
+            Row::new(
+                1. + 0.25 * a,
+                0.5 - 0.5 * a,
+                Bounds::new(-1. + 0.25 * a, 1.25 + 0.5 * a).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    g
+}
+#[test]
+fn directional() {
+    let gpu = Metal::new().unwrap();
+    let mu = 0.05;
+    let op = Options {
+        mu,
+        tolerance: 1e-12,
+        ..Options::default()
+    };
+    let cpu = perturbed(0.);
+    let lin = cpu.linearize(op).unwrap();
+    let mut d = lin.zeros();
+    d.fixed = vec![0.25, 0., 0., -0.125];
+    d.rows[1] = [0.25, -0.5, 0.25, 0.5];
+    let w = Profile {
+        x: vec![0.3, -0.1, 0.9, -0.6],
+        u: vec![-0.5, 1.2, 0.3],
+        seconds: 1.4,
+    };
+    let batch = gpu.solve(&[perturbed(0.)], &[mu]).unwrap();
+    let j = batch.jvp(std::slice::from_ref(&d)).unwrap();
+    let v = batch.vjp(std::slice::from_ref(&w)).unwrap();
+    let y = j.results[0].as_ref().unwrap();
+    let grad = v.results[0].as_ref().unwrap();
+    let adj = params(grad)
+        .zip(params(&d))
+        .map(|(a, b)| a * b)
+        .sum::<f64>();
+    let dv = params(grad)
+        .zip(params(&lin.vjp(&w).unwrap()))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f64::max);
+    println!("coupled dv {dv:e} {:?}", v.timing);
+    assert!(dv < 1e-4);
+    for h in [1. / 64., 1. / 256., 1. / 1024.] {
+        let inputs = [perturbed(h), perturbed(-h)];
+        let side = gpu.solve(&inputs, &[mu; 2]).unwrap();
+        for device in [false, true] {
+            let eval = |i: usize| {
+                let (x, seconds) = if device {
+                    let a = side.results()[i].as_ref().unwrap();
+                    (a.x.clone(), a.seconds)
+                } else {
+                    let a = inputs[i].barrier(op).unwrap();
+                    assert_eq!(a.status, chronopath::barrier::Status::Converged);
+                    (a.x, a.seconds)
+                };
+                let u = x
+                    .windows(2)
+                    .zip([0.5, 0.75, 0.75])
+                    .map(|(w, h)| (w[1] - w[0]) / h)
+                    .collect();
+                Profile { x, u, seconds }
+            };
+            let a = eval(0);
+            let b = eval(1);
+            let err = flat(&a)
+                .zip(flat(&b))
+                .zip(flat(y))
+                .map(|((a, b), j)| ((a - b) / (2. * h) - j).abs())
+                .fold(0., f64::max);
+            let loss = |a: &Profile| flat(a).zip(flat(&w)).map(|(x, y)| x * y).sum::<f64>();
+            let dl = ((loss(&a) - loss(&b)) / (2. * h) - adj).abs();
+            println!("device={device} h={h} err={err:e} loss={dl:e}");
+            let tolerance = if device { 0.002 } else { 0.0002 };
+            assert!(err < tolerance && dl < tolerance);
+        }
+    }
+}
+
+#[test]
+fn invalid_products() {
+    let gpu = Metal::new().unwrap();
+    let b = gpu.solve(&[grid(2, 1.)], &[0.02]).unwrap();
+    assert!(b.jvp(&[]).is_err());
+    let mut d = Parameters {
+        fixed: vec![1., 0., 0.],
+        rows: vec![[0.; 4]; 2],
+    };
+    assert!(b.jvp(&[d.clone()]).unwrap().results[0].is_err());
+    d.fixed.pop();
+    assert!(matches!(b.jvp(&[d]).unwrap().results[0], Err(Error::Shape)));
+    let w = Profile {
+        x: vec![0.; 3],
+        u: vec![0.; 2],
+        seconds: f64::INFINITY,
+    };
+    assert!(b.vjp(&[w]).unwrap().results[0].is_err());
+}

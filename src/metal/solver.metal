@@ -127,3 +127,105 @@ kernel void forward(device float *state [[buffer(0)]],device float *output [[buf
     }
     out[0]=4;
 }
+
+// Mixed free/fixed time curvature. Stops have no tangent.
+float cross_time(device Node *v,uint i){
+    float a=sqrt(v[i].x),b=sqrt(v[i+1].x),s=a+b;
+    return a*b>0 ? 0.5f*v[i].span/s/s/s/a/b : 0;
+}
+bool conditioned(device Node *v,uint n){
+    float sign=1,norm=0,inv=0;
+    for(uint i=0;i<n;i++){
+        float sum=1;
+        if(i){sum+=abs(v[i-1].off)/sqrt(v[i-1].diag)/sqrt(v[i].diag);if(v[i-1].off>0)sign=-sign;}
+        if(i+1<n)sum+=abs(v[i].off)/sqrt(v[i+1].diag)/sqrt(v[i].diag);
+        if(!v[i].fixed)norm=max(norm,sum);
+        v[i].step=v[i].fixed?0:sign*sqrt(v[i].diag);
+    }
+    solve(v,n);
+    for(uint i=0;i<n;i++){
+        if(!isfinite(v[i].step))return false;
+        inv=max(inv,abs(v[i].step)*sqrt(v[i].diag));
+    }
+    return norm*inv<=2896;
+}
+kernel void products(device float *state [[buffer(0)]],device float *output [[buffer(1)]],
+                     constant Params& p [[buffer(2)]],uint lane [[thread_position_in_grid]]){
+    device float *s=state+lane*p.stride,*io=output+lane*p.width;
+    if(io[0]==0)return;
+    bool reverse=io[0]==2;
+    io[0]=-1;
+    uint n=p.n,m=uint(s[1]);float mu=s[0];
+    device Node *v=(device Node *)(s+2);
+    device Row *rows=(device Row *)(v+n);
+    device float *f=io+1,*dr=f+n,*x=io+p.width-2*n,*u=x+n;
+    if(!conditioned(v,n)){io[0]=-2;return;}
+    for(uint i=0;i<n;i++){
+        float b=0;
+        if(reverse){
+            b=x[i]+u[n-1]*v[i].time;
+            if(i)b+=u[i-1]/v[i-1].span;
+            if(i+1<n)b-=u[i]/v[i].span;
+            if(v[i].fixed && v[i].x>0)f[i]=b;
+        }else{
+            if(f[i]!=0 && (!v[i].fixed || v[i].x==0))return;
+            if(i)b-=cross_time(v,i-1)*f[i-1];
+            if(i+1<n)b-=cross_time(v,i)*f[i+1];
+        }
+        v[i].step=v[i].fixed?0:b;
+    }
+    for(uint pass=0;pass<2;pass++){
+        if(uint(reverse)==pass){
+            for(uint j=0;j<m;j++){
+                device Row &r=rows[j];uint i=uint(r.i);
+                float y=value(r,v,false),l=y-r.lo,h=r.hi-y;
+                float w=mu/h-mu/l,L=mu/l/l,H=mu/h/h;
+                float a=(v[i+1].x-v[i].x)/v[i].span,b=v[i+uint(r.right)].x;
+                for(uint k=0;k<2;k++){
+                    if(v[i+k].fixed)continue;
+                    float d=k?r.right_d:r.left_d,other=k?r.left_d:r.right_d;
+                    float c=(L+H)*d;
+                    float4 mixed=float4(c*a+w*(k?1.f:-1.f)/v[i].span,
+                        c*b+w*float(k==uint(r.right)),-L*d,-H*d);
+                    uint z=i+1-k;
+                    float cross=c*other;
+                    if(reverse){
+                        for(uint t=0;t<4;t++)dr[4*j+t]-=v[i+k].step*mixed[t];
+                        if(v[z].fixed && v[z].x>0)f[z]-=v[i+k].step*cross;
+                    }else{
+                        for(uint t=0;t<4;t++)v[i+k].step-=dr[4*j+t]*mixed[t];
+                        v[i+k].step-=cross*f[z];
+                    }
+                }
+            }
+        }
+        if(!pass){
+            for(uint i=0;i<n;i++)v[i].trial=v[i].step;
+            solve(v,n);
+            float err=0,size=0;
+            for(uint i=0;i<n;i++){
+                float t=v[i].diag*v[i].step,b=v[i].trial;
+                float z=t-b,d=abs(t)+abs(b);
+                if(i){float a=v[i-1].off*v[i-1].step;z+=a;d+=abs(a);}
+                if(i+1<n){float a=v[i].off*v[i+1].step;z+=a;d+=abs(a);}
+                if(!isfinite(z)||!isfinite(d))return;
+                err=max(err,abs(z));size=max(size,d);
+            }
+            if(err>1.526e-5f*size)return;
+        }
+    }
+    float dt=0;
+    for(uint i=0;i<n;i++){
+        if(reverse){
+            if(v[i].fixed && v[i].x>0){
+                if(i)f[i]-=cross_time(v,i-1)*v[i-1].step;
+                if(i+1<n)f[i]-=cross_time(v,i)*v[i+1].step;
+            }
+        }else{
+            x[i]=v[i].step+f[i];dt+=v[i].time*x[i];
+            if(i)u[i-1]=(x[i]-x[i-1])/v[i-1].span;
+        }
+    }
+    if(!reverse)u[n-1]=dt;
+    io[0]=1;
+}

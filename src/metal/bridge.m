@@ -22,7 +22,7 @@ void *cp_open(const char *source, char *name, size_t capacity, uint64_t *limit) 
         id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
         if (!lib) { NSLog(@"%@",error); return NULL; }
         NSMutableArray *pipes = [NSMutableArray new];
-        for (NSString *entry in @[@"forward"]) {
+        for (NSString *entry in @[@"forward",@"products"]) {
             id<MTLFunction> fn = [lib newFunctionWithName:entry];
             if (!fn) return NULL;
             id<MTLComputePipelineState> pipe = [device newComputePipelineStateWithFunction:fn error:&error];

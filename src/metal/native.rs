@@ -55,8 +55,11 @@ pub struct Timing {
     pub buffer_bytes: usize,
 }
 pub struct Batch<'a> {
-    _engine: &'a Metal,
-    _state: Handle,
+    engine: &'a Metal,
+    n: usize,
+    stride: usize,
+    counts: Vec<usize>,
+    state: Handle,
     results: Vec<Result<Forward, Error>>,
     pub timing: Timing,
 }
@@ -251,8 +254,11 @@ impl Metal {
             .collect();
         let readback = size_of_val(io.as_slice());
         Ok(Batch {
-            _engine: self,
-            _state: state,
+            engine: self,
+            n,
+            stride,
+            counts: input.chunks_exact(stride).map(|s| s[1] as usize).collect(),
+            state,
             results,
             timing: Timing {
                 device_seconds,
@@ -261,5 +267,128 @@ impl Metal {
                 buffer_bytes: upload + readback,
             },
         })
+    }
+}
+
+use crate::barrier::implicit::{Parameters, Profile};
+pub struct Products<T> {
+    pub results: Vec<Result<T, Error>>,
+    pub timing: Timing,
+}
+impl Batch<'_> {
+    fn products<T>(
+        &self,
+        count: usize,
+        mode: f32,
+        pack: impl Fn(usize, usize, &mut [f32]) -> Result<(), Error>,
+        read: impl Fn(usize, &[f32]) -> T,
+    ) -> Result<Products<T>, Error> {
+        if count != self.results.len() {
+            return Err(Error::Shape);
+        }
+        let n = self.n;
+        let width = 1 + 3 * n + 4 * self.counts.iter().max().unwrap();
+        if count * (width + self.stride) > 1 << 26 {
+            return Err(Error::Allocation);
+        }
+        let mut io = vec![0.; count * width];
+        let mut errors = Vec::new();
+        for (i, lane) in io.chunks_exact_mut(width).enumerate() {
+            let result = self.results[i]
+                .as_ref()
+                .map_err(|e| *e)
+                .and_then(|_| pack(i, self.counts[i], lane));
+            if result.is_ok() {
+                lane[0] = mode
+            }
+            errors.push(result);
+        }
+        let device_seconds = self.engine.dispatch(
+            &self.state,
+            1,
+            [count as u32, n as u32, self.stride as u32, width as u32],
+            &mut io,
+        )?;
+        let results = io
+            .chunks_exact(width)
+            .zip(errors)
+            .enumerate()
+            .map(|(i, (lane, status))| {
+                status?;
+                if lane[0] == -2. {
+                    return Err(Error::IllConditioned);
+                }
+                if lane[0] != 1. || lane.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::Numerical);
+                }
+                Ok(read(i, lane))
+            })
+            .collect();
+        let bytes = size_of_val(io.as_slice());
+        Ok(Products {
+            results,
+            timing: Timing {
+                device_seconds,
+                upload: bytes,
+                readback: bytes,
+                buffer_bytes: count * self.stride * 4 + bytes,
+            },
+        })
+    }
+    pub fn jvp(&self, d: &[Parameters]) -> Result<Products<Profile>, Error> {
+        let n = self.n;
+        self.products(
+            d.len(),
+            1.,
+            |i, m, lane| {
+                let v = &d[i];
+                if v.fixed.len() != n || v.rows.len() != m {
+                    return Err(Error::Shape);
+                }
+                for (out, &x) in lane[1..]
+                    .iter_mut()
+                    .zip(v.fixed.iter().chain(v.rows.iter().flatten()))
+                {
+                    *out = fp(x)?;
+                }
+                Ok(())
+            },
+            |_, lane| {
+                let a = &lane[lane.len() - 2 * n..];
+                Profile {
+                    x: a[..n].iter().map(|&v| v as f64).collect(),
+                    u: a[n..2 * n - 1].iter().map(|&v| v as f64).collect(),
+                    seconds: a[2 * n - 1] as f64,
+                }
+            },
+        )
+    }
+    pub fn vjp(&self, w: &[Profile]) -> Result<Products<Parameters>, Error> {
+        let n = self.n;
+        self.products(
+            w.len(),
+            2.,
+            |i, _, lane| {
+                let v = &w[i];
+                if v.x.len() != n || v.u.len() != n - 1 {
+                    return Err(Error::Shape);
+                }
+                let start = lane.len() - 2 * n;
+                for (out, &x) in lane[start..]
+                    .iter_mut()
+                    .zip(v.x.iter().chain(&v.u).chain([&v.seconds]))
+                {
+                    *out = fp(x)?;
+                }
+                Ok(())
+            },
+            |i, lane| Parameters {
+                fixed: lane[1..=n].iter().map(|&v| v as f64).collect(),
+                rows: lane[n + 1..n + 1 + 4 * self.counts[i]]
+                    .chunks_exact(4)
+                    .map(|r| [0, 1, 2, 3].map(|j| r[j] as f64))
+                    .collect(),
+            },
+        )
     }
 }
