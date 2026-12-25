@@ -63,6 +63,13 @@ fn main() {
             return;
         }
     }
+    if std::env::args().nth(1).as_deref() == Some("--phase-one") {
+        match g.phase_one() {
+            Ok(p) => println!("Strict {:?}", p.x),
+            Err(e) => println!("{e:?}"),
+        }
+        return;
+    }
     match g.controllable() {
         Ok(k) => {
             println!("K_OK");
