@@ -5,13 +5,16 @@ struct Node { float x, fixed, span, g, diag, off, scale, step, trial, pivot, low
 struct Row { float endpoint, scale, a, b, lo, hi, left_d, right_d; };
 struct Params { uint batch, n, stride, width; };
 
+// If the selected endpoint coefficient shrinks, forming the difference
+// first can erase the opposite state. Keep differences for short spans
+// with nearly equal states and a small velocity coefficient.
+bool endpoints(device Row& r){
+    return abs((uint(r.endpoint)&1)?r.right_d:r.left_d)<=abs(r.b);
+}
 float value(device Row& r,device Node *v,bool trial){
     uint i=(uint(r.endpoint)>>1);
     float x=trial?v[i].trial:v[i].x, y=trial?v[i+1].trial:v[i+1].x;
-    // A cancelled endpoint is structurally absent. Forming y-(y-x)
-    // loses the active slack when x is much smaller than y.
-    if(r.left_d==0)return r.right_d*y;
-    if(r.right_d==0)return r.left_d*x;
+    if(endpoints(r))return fma(r.left_d,x,r.right_d*y);
     return fma(r.a,(y-x)/v[i].span,r.b*((uint(r.endpoint)&1)?y:x));
 }
 bool valid_slacks(float l,float h){
@@ -56,7 +59,7 @@ float rounded(Wide a){
 // A product row has no spare word. The low 11 bits select the
 // endpoint, the remaining exact integer bits encode a signed shift.
 bool modest(float x){return x==0 || (abs(x)>=0x1p-12f && abs(x)<0x1p12f);}
-float reciprocal_gap(device Row &r,float y,float l,float h,float a,float b){
+float reciprocal_gap(device Row &r,float y,float l,float h,float a,float b,device Node *v,uint i){
     bool centered=r.lo<=0 && r.hi>=0 && min(l,h)>=0.5f*max(l,h);
     float center=r.lo+r.hi;
     if(modest(r.a)&&modest(r.b)&&modest(a)&&modest(b)&&modest(l)&&modest(h)){
@@ -64,7 +67,9 @@ float reciprocal_gap(device Row &r,float y,float l,float h,float a,float b){
     }
     Wide z;
     if(centered){
-        Wide value=wide(r.a)*wide(a)+wide(r.b)*wide(b);
+        Wide value=endpoints(r)
+            ? wide(r.left_d)*wide(v[i].x)+wide(r.right_d)*wide(v[i+1].x)
+            : wide(r.a)*wide(a)+wide(r.b)*wide(b);
         z=(value+value-wide(center))/wide(l)/wide(h);
     }else z=wide(1)/wide(h)-wide(1)/wide(l);
     r.endpoint+=float((z.e+1024)*2048);
@@ -120,7 +125,7 @@ bool assemble(device Node *v,device Row *rows,uint n,uint m,float mu,thread floa
             // polished numerator if the quotient exceeds the ALU range.
             bool deferred=r.a==0 && (!isfinite(a) || (a==0 && delta!=0));
             float b=v[i+(uint(r.endpoint)&1)].x;
-            float gap=reciprocal_gap(r,y+shift,l,h,deferred?0:a,b);
+            float gap=reciprocal_gap(r,y+shift,l,h,deferred?0:a,b,v,i);
             if(!isfinite(gap) || !isfinite(delta) || (!deferred && !isfinite(a)))return false;
             // Scale is a positive power of two. Its sign marks a saved
             // numerator and forces the extended product path.
@@ -372,6 +377,25 @@ template<> Wide gap<Wide>(device ProductRow &r){
     return wide(r.gap,code?code-1024:0);
 }
 
+bool use_endpoint(float selected,float b){return abs(selected)<=abs(b);}
+bool use_endpoint(Wide selected,Wide b){
+    return !selected.m || (b.m && (selected.e<b.e ||
+        (selected.e==b.e && abs(selected.m)<=abs(b.m))));
+}
+
+// Near cancellation, rounding da/span before adding db may give a
+// spurious zero. Fuse the numerator in common units before division.
+float selected_seed(float da,float db,float span,float sum){
+    return abs(sum)<abs(db) ? fma(db,span,da)/span : sum;
+}
+Wide selected_seed(Wide da,Wide db,Wide span,Wide sum){
+    int shift=da.e-db.e-span.e;
+    // Outside adjacent binades cancellation cannot remove leading bits.
+    if(!da.m || !db.m || shift < -1 || shift > 2)return sum;
+    float aligned=da.m*as_type<float>(uint(127+shift)<<23);
+    return wide(fma(db.m,span.m,aligned),db.e+span.e)/span;
+}
+
 // Both directions use the same mixed columns. In particular, varying a
 // zero primal coefficient still differentiates the row's spatial gradient.
 template<typename T,bool extended>
@@ -423,16 +447,20 @@ bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
                     }
                 }else{
                     da=number<T>(row[0]);db=number<T>(row[1]);
-                    T dy=da*a+db*b;
+                    // The seed may cancel independently of the primal row.
+                    T rate=da/span;
+                    T dd[2]={-rate,rate};
+                    dd[right]=selected_seed(right?da:-da,db,span,dd[right]+db);
+                    T dy=use_endpoint(dd[right],db)
+                        ? dd[0]*number<T>(v[i].x)+dd[1]*number<T>(v[i+1].x)
+                        : da*a+db*b;
                     lo=mu*(dy-number<T>(row[2]))/l/l;
                     hi=mu*(dy-number<T>(row[3]))/h/h;
                     for(uint k=0;k<2;k++){
                         device Node &p=v[i+k];
                         if(p.fixed)continue;
                         uint other=i+1-k;
-                        T dd=(k?da:-da)/span;
-                        if(k==right)dd=dd+db;
-                        T rhs=current<T>(p)-scale*((lo+hi)*d[k]+z*dd);
+                        T rhs=current<T>(p)-scale*((lo+hi)*d[k]+z*dd[k]);
                         if(f[other]){
                             T cross=mu*d[0]*d[1]/l/l+mu*d[0]*d[1]/h/h;
                             rhs=rhs-cross*number<T>(f[other]);

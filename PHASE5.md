@@ -675,3 +675,107 @@ these ordinary samples. The interleaved ABBA run varied substantially
 3621–3626 → 2479–2543 µs and setup including forward 11427–11787 →
 10705–10786 µs, total 12339–12792 → 11709–11826 µs. Clock variation
 precludes a speedup claim. No ordinary failures, 44/44 stalls at μ=1e-6.
+
+### CP-28 endpoint cancellation after 874c913
+
+Let S be twice the grid spacing. The same row can be written as
+a(y−x)/S + b·selected or Lx + Ry. When the magnitude of the selected
+endpoint coefficient is at most |b|, use the packed endpoint form
+through Newton and line search. This includes exact and near cancellation
+and pure velocity. Otherwise retain the difference for nearly equal
+states on short spans. During polish shift the original slacks once by
+L·step₁ + R·step₂. The extended centered reciprocal numerator uses the
+polished states in the same representation. This separates loss of a
+small state in the slope from rounding the two slacks equal.
+
+Choose the tangent form independently. With slacks l,h and spatial
+gradient d=(L,R), the mixed term for a coefficient direction is
+μ[(1/l²+1/h²)d δY + (1/h−1/l)δd]. A zero entry of d can still have a
+nonzero derivative. Fuse δb·S ± δa before division near cancellation,
+aligning mantissas for extended exponents. At S=3 and seed
+(1, FP32(−1/3)), rounding 1/S first lost the residual, giving −3.554
+instead of +291507.28 in the shifted-grid regression.
+
+Reproduce with the isolated wheel and full binding command above.
+All five tests in `bindings/tests/test_metal_endpoints.py` failed on
+874c913 and passed here. For the reference use Decimal(190) on identical
+FP32 inputs, solve stationarity of T minus μ times the sum of log free
+states and log slacks by Newton to relative correction below 1e−164.
+T is the sum of S/(√x+√y) over edges. Solve the resulting two-by-two
+Hessian system against the negative mixed term, then contract with ∇T.
+
+On unit doubled spans use outer bounds ±2^e, ±2^f, middle right
+(a,b)=(1,−1), bounds ±4·2^e, both signs, both adjacent b values and
+left reflections. Pairs (e,f) were (0,3), (0,10), (−6,10), (0,13),
+(−6,13), (−12,13), (−12,15), (−12,19). Exact axis misses fell from
+20/32 to 0/32 and adjacent misses from 28/40 to 0/40. All 24 previously
+rejected neighbors now converged and passed too. Across 96 cases,
+coordinate and joint JVP and time VJP maximum relative error vs stationary
+was 4.93e−6 (maximum absolute 48200 on large state products).
+Against the returned unpolished state the maximum relative discrepancy
+was 1.03e−4, after one reference polish 4.93e−6. Minimum returned slack
+1.52e−7, maximum diagonal ratio 1.23e24, diagonally equilibrated condition
+number ≤1.006. Recovering λ from the two outer inactive bound VJPs gave
+max componentwise |Hλ−∇T|/(|H||λ|+|∇T|) 2.79e−7 at stationarity.
+
+At (−12,15) dx₂/da changed from −0.4174 to +5.037916e10 and MPS time
+backward from −160.21 to −16968.732. At (−6,13) next toward −∞ it
+changed from −111.669 to −112.36635. Raw MPS backward matched native
+VJP bits. Scaling the exact middle row by 2^-20 gave direct (1,−1)
+JVP 3.712016 instead of zero. Contracting already rounded VJP entries
+still gives zero, since both round alike near −1.78e10. Forward FP32
+secants also lose that signal. At (0,13), step 2^-15, the actual Metal
+time secant −2.00195 agreed in scale with Decimal −2.00405.
+
+Further samples used grid origin 4, outer doubled spans .75 and 1.25,
+middle S in {.25,1,1.25,1.5,3}, outer coefficients equal to their spans,
+middle |a|=S, row multipliers 2^-20, 1, 2^65. All 360 exact and adjacent
+cases passed including zero directions and rounded reciprocal seeds
+(max stationary relative error 5.26e−7). All 108 short-span controls
+(S=2^-4, 2^-6, 2^-8, |a|=1, |b| near 2^-8) passed, max 6.76e−6.
+
+Additional stress diagnostics retained 1e−5 relative plus 2^-149.
+With unit outer bounds, middle bounds ±4, |b| near .5 at the switch,
+24/180 exceeded this on dx₁/db, identically on both builds. At S=.25,
+left (−.25,nextafter(−.5,−∞)), the gap and curvature terms cancel
+by a factor of 5178. Observed −8.7102954e−8 vs −8.7119340e−8,
+absolute error 1.64e−11, relative 1.89e−4. Time errors stayed below
+3.27e−7 relative. In 540 mixed coefficient/bound directions three
+dx₁ values missed identically on both builds (max relative 2.70e−5,
+right S=1.5, seed [1,0,.125,−.0625]). These are residual FP32
+limitations, not new tolerances or a guarantee across the switch.
+
+The 136 binding tests, Rust gates and prior 372 representable products
+per direction, 3041 tight and 1631 normal tiny-loss controls passed.
+True overflow still returned Numerical. Raw MPS matched all 372 VJPs,
+while 26 downstream Torch chains still flushed subnormals. As before,
+metal_bench reported 44 Stalled lanes at μ=1e−6 and zero failures on
+the ordinary shapes.
+
+M1 Pro paired medians in μs below. Order 874c913, d633101, candidate,
+then reverse. Each cell gives two runs. Device JVP and VJP reused
+factors (20 warmups, 101 samples). Device forward and wall total
+(solve + both products) used 5 warmups and 11 samples. Weak adds
+a loose first-stage row [2^-126,0,−1,1+lane%4/16] and seeds only
+its acceleration, with time weight 2048. Replacing the original row
+instead failed forward on 874c913 at 64×128.
+
+| Shape | Build | JVP | VJP | Forward | Total |
+|---|---|---:|---:|---:|---:|
+|16×32|874c913|208/333|188/301|2877/3173|12276/12284|
+|16×32|d633101|320/321|296/298|3680/3671|12888/14713|
+|16×32|candidate|220/353|189/301|3174/3541|12454/14013|
+|16×32 weak|874c913|371/456|334/411|3616/2550|14056/12319|
+|16×32 weak|d633101|280/450|256/412|3479/2972|13325/18993|
+|16×32 weak|candidate|474/310|415/257|2172/2478|12337/12830|
+|64×128|874c913|774/1025|695/911|10879/10069|165425/164663|
+|64×128|d633101|795/1201|751/1082|9549/9455|162686/176187|
+|64×128|candidate|1074/1159|918/1089|7842/9124|161934/173055|
+|64×128 weak|874c913|1495/1337|1370/1182|9609/9364|166401/205364|
+|64×128 weak|d633101|1409/1632|1326/1466|9238/10335|220059/189531|
+|64×128 weak|candidate|1046/1395|890/1195|8092/9277|168234/165446|
+
+Device times varied substantially without clock control. JVP/VJP at
+16×32 rose from 1.10–1.11 on 874c913 to 1.16–1.18. Similar increases
+at 8×32, 32×8 and 32×256 suggest modest extra tangent work. The total
+timings do not resolve a consistent change.
