@@ -1,0 +1,7 @@
+100 randomized LP trials: both_OK=50, both_INF=33, mismatches=0
+  max |K_rust - K_lp|   = 4.441e-16
+  max |x_rust - x_lp|   = 2.220e-15
+  max |u_rust - u_lp|   = 5.133e-13
+  max |t_rust - t_lp|   = 4.441e-15
+  max |dx - 2hu|        = 2.220e-16
+  max phys viol (a*u+bx)= 3.022e-13

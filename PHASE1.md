@@ -1,7 +1,7 @@
 # Phase 1 numerical reference
 
 Run `cargo test -- --nocapture` from the repository root. Tests use
-Rust 1.90.0 and f64. Numerical results below are sampled, not uniform bounds.
+Rust 1.90.0 and f64 inputs and outputs. CP-7 also uses exact rational arithmetic internally. Numerical results below are sampled, not uniform bounds.
 
 ## CP-5 Physical model
 
@@ -42,10 +42,10 @@ reduce accuracy. Grid inputs are interpreted as represented f64 values.
 ## CP-7 Reachability and pinned comparison
 
 Grid::controllable starts from a prescribed terminal x. At each stage,
-express admissible next x as affine lower and upper lines in current x.
+express admissible u as affine lower and upper lines in current x.
 Intersect every lower-versus-upper inequality plus state-only rows and
-fixed values. This Fourier–Motzkin projection costs O(m²) per stage for m
-rows. Grid::solve takes **squared** start speed, maximizes each successor,
+fixed values. This Fourier–Motzkin projection compares O(m²) pairs per stage for m
+rows. Rational arithmetic cost depends on operand size. Grid::solve takes **squared** start speed, maximizes each successor,
 then recovers u and exact interval times. Explicitly add endpoint rows
 where required. A missing terminal is invalid. Unbounded greedy maxima
 return Numerical. GreedyStop distinguishes an infinite-time greedy
@@ -53,14 +53,11 @@ trajectory from an empty projected set. On unit steps with x1<=1 and
 2x1+x2<=3, greedy takes 5 s while (.9,1.2) takes 4.9123390782 s.
 General finite-grid optimality requires additional hypotheses (README CP-1).
 
-A 25-stage regression exposed a false empty intersection when rebuilding
-both forward limits at a backward boundary. The forward pass now uses
-the implied upper limits, clips to the next interval and rechecks both
-physical sides in difference form within 128 machine epsilons times the
-larger magnitude of the evaluated value and its nearest bound. This
-roundoff allowance targets ordinary scales, with no absolute floor.
-Backward projection still uses float64 comparisons. Ill-conditioned or
-near-degenerate rows can be misclassified. No exact feasibility certificate.
+The 25-stage regression checks a backward boundary where rebuilding a
+floating-point forward interval previously gave a false empty set. The
+revised exact projection and bounded output checks are described below.
+The original expanded CP-6 coefficients remain available for inspection,
+but CP-7 no longer uses them in either pass.
 
 Reproduce from the repository root with git, uv, a C compiler and Cargo.
 
@@ -82,7 +79,7 @@ residual |Δx−2hu|. Times use the exact same formula on returned speeds.
 
 For 11 feasible 1 m straight paths (7/10/25 uniform intervals plus two
 nonuniform moving-boundary profiles), maxima in that order were
-4.45e-16, 8.89e-16, 2.23e-16, 5.73e-8, 1.21e-7, 9.29e-8, 1.01e-8
+2.23e-16, 8.89e-16, 2.23e-16, 5.73e-8, 1.21e-7, 9.29e-8, 1.01e-8
 in m²/s² or s for time. The official forward shrink described in README
 is consistent with the observed dynamics discrepancy. The comparison
 alarms at 1e-8 for the independent reference and 1e-4 for gross upstream
@@ -197,3 +194,97 @@ rounded SPD threshold, both signs and scales 2^-500, 1 and 2^500.
 All 54 indefinite and all 36 SPD samples were rejected. This is not a
 population rejection rate. The 11 previous dense comparisons and 44
 RHS still reproduce validation/ldlt.txt byte for byte.
+
+## Neon R1 follow-up on 960a1ce
+
+Neon reviewed 25cfc8f and passed CP-5, CP-6 and CP-8. CP-7 failed.
+The five HiGHS mismatches reproduced on 960a1ce (trials 13, 25, 29,
+31 and 51), as did cancellation at zero, a 0.0001 m step, 2000 and
+5000 stages, and an erroneous empty opposing-row intersection.
+
+### Projection and export
+
+The solver models the **represented** binary64 coefficients, prescribed
+states and computed spans. It converts them to num-rational BigRational
+for backward sets and greedy selection. Use the row (a,b) on the left
+and (a+2hb,b) on the right in (u,x). Include next-set membership as
+bounds on x+2hu. Compare every lower and upper line exactly, without
+a slope threshold. Prescribed pairs are checked in the same arithmetic.
+The same real feasible set need not survive conversion from intended
+decimal data to binary64. Exact arithmetic here protects projection
+decisions after that conversion. It cannot recover original geometry.
+
+The public intervals round their endpoints to nearest binary64. At a
+rounded endpoint just outside the rational set, solve uses the exact
+endpoint internally, preserves the caller's start in the output and
+checks its row residuals. A start outside the displayed interval or an
+empty exact projection yields Infeasible. A rounded output failing the
+physical audit yields Numerical. No search over alternative rounded
+profiles is attempted. Inputs exactly prescribed by Grid are hard
+constraints. GreedyStop retains its separate meaning.
+
+Reconstruct u from **exported** adjacent nodes. Re-evaluate each original
+row with its own endpoint. Let S=max(|au|,|bx|,|nearest bound|) for a
+violation and eps be f64 machine epsilon. The acceptance budget is
+
+```text
+16 eps S + min(|a| (eps x_left + eps x_right)/(2h), sqrt(eps) S).
+```
+
+The first term covers the state product, quotient and fused evaluation
+at ordinary scales, including cancellation at a zero limit. The second
+uses one relative epsilon per rounded node and caps that contribution
+at roughly half the significant bits of an uncancelled operand. The cap
+is a rejection policy, not a guaranteed error bound. It prevents a tiny
+h from authorizing arbitrarily large relative violations. The solver
+can still return small physical excesses. No continuous feasibility,
+subnormal accuracy or safety margin is implied.
+
+The cost of exact arithmetic is a tradeoff for this reference solver.
+Long chains of coupled rows can grow numerator and denominator bit
+lengths and storage substantially. The long-grid tests have simple
+straight-path rows. Real-time use and worst-case resource limits have
+not been qualified.
+
+### Reproduction and independent checks
+
+```sh
+cargo test --locked --test projection -- --nocapture
+cargo build --locked --examples
+target/debug/examples/profile 2 1.7 0 0 0 .4999 .5 1
+python3 -B validation/projection_edges.py
+python3 -B -W error validation/compare_lp.py
+# With the isolated environment from CP-7
+"$d/env/bin/python" -B validation/compare_toppra.py
+```
+
+* D1. The three-step case gives x=[0,1.69966,1.7,0] to roundoff and
+  maximum acceleration excess 2.23e-13 m/s². The h=.1 row u−.7x<=0
+  at x=1 now returns the expected successor 1.14 to roundoff.
+  The two fine rows in validation/toppra.txt give N, a, Rust envelope
+  error, acceleration excess, and differences from official x and time.
+  Rust matched the sampled triangular envelopes exactly for N=2000 and
+  5000. Max acceleration excess was 6.67e-14 m/s². Max upstream
+  differences were 2.51e-5 m²/s² and 1.30e-5 s. The dense SLSQP
+  reference was omitted on these two long grids.
+* D2. Python Fraction gives a 7.14419e-17 separation between equality
+  starts for (.7,.3) and the row multiplied in binary64 by .3 with
+  h=.3 and terminal x=1. The equalities conflict. The opposing inequalities
+  admit that narrow interval. Exact decimal inputs both give 5/26.
+  Scaling by .5 is exactly proportional. Tests also retain the one-ulp
+  crossing that imposes x>=2 and reject disjoint parallel rows.
+* D3. With terminal x=100, h=1e-15 and b=.04, the real interval has
+  width about 4e-15 and no binary64 member. The two nearest states
+  give row values 4 and −3.1054 outside [-1,1]. Both return Numerical.
+  At h=1e-12 and b=4 the rounded lower endpoint gives 1.00183, but
+  its next float 100.00000000079801 passes.
+* validation/lp.txt replays Neon's seed 202601 using Python 3.13.7,
+  NumPy 2.2.1 and SciPy 1.18.0 HiGHS. The independent LP uses explicit
+  (x,u,y) and y−x=2hu. Across 100 cases with 2–9 intervals, left/right
+  rows, fixed nodes and asymmetric limits, 50 profiles solved, 33
+  backward sets were empty and 17 starts or greedy stops failed, with
+  no status disagreement. Max K and x differences were 4.45e-16 and
+  2.23e-15 m²/s², max u difference 5.14e-13 m/s² and max time difference
+  4.45e-15 s. Recomputed dynamics and row excess reached 2.23e-16
+  m²/s² and 3.03e-13 row units. HiGHS is a floating-point comparator.
+  The 1e-8 sample alarm detects large discrepancies at these scales.

@@ -4,6 +4,11 @@ use crate::{
     physical::{Bounds, Row},
 };
 
+pub(crate) fn q(v: f64) -> num_rational::BigRational {
+    // Constructor boundaries reject nonfinite data before conversion.
+    num_rational::BigRational::from_float(v).expect("finite stage input")
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Endpoint {
     Left,
@@ -14,8 +19,8 @@ pub enum Endpoint {
 /// form for evaluation so a short step does not erase the state term.
 #[derive(Debug, Clone, Copy)]
 pub struct Adjacent {
-    row: Row,
-    at: Endpoint,
+    pub(crate) row: Row,
+    pub(crate) at: Endpoint,
     span: f64,
 }
 impl Adjacent {
@@ -91,10 +96,16 @@ impl Grid {
         let span = *self.spans.get(i).ok_or(Error::InvalidInput)?;
         let row = Row::new(row.a, row.b, row.bounds)?;
         let c = Adjacent { row, at, span };
-        if let (Some(l), Some(r)) = (self.fixed[i], self.fixed[i + 1])
-            && !row.bounds.contains(c.value(l, r)?)
-        {
-            return Err(Error::Infeasible);
+        if let (Some(l), Some(r)) = (self.fixed[i], self.fixed[i + 1]) {
+            // Use the same represented-data semantics as backward projection.
+            let state = match at {
+                Endpoint::Left => l,
+                Endpoint::Right => r,
+            };
+            let value = q(row.a) * ((q(r) - q(l)) / q(span)) + q(row.b) * q(state);
+            if value < q(row.bounds.lower) || value > q(row.bounds.upper) {
+                return Err(Error::Infeasible);
+            }
         }
         self.stages[i].push(c);
         Ok(())

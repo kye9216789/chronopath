@@ -73,3 +73,22 @@ if __name__ == "__main__":
     uneven = np.array([0., .07, .2, .5, .85, 1.])
     for start, end in [(.2, .4), (.6, .1), (0., 1.5)]:
         compare(uneven, 2., 1., start, end)
+
+    # Dense Phase 0 SLSQP would allocate quadratic storage here. Use the
+    # exact triangular envelope instead for the long rest-to-rest profiles.
+    for n, a in [(2000, 1.7), (5000, 1.)]:
+        nodes = np.linspace(0., 1., n+1)
+        raw = subprocess.check_output(["target/debug/examples/profile", "2", str(a),
+                                       "0", "0", *map(str, nodes)], text=True)
+        rust = np.loadtxt(StringIO(raw))[:, 2]
+        path = ta.SplineInterpolator([0., 1.], [[0.], [1.]])
+        constraints = [pc.JointVelocityConstraint([2.]), pc.JointAccelerationConstraint(
+            [a], discretization_scheme=pc.DiscretizationType.Collocation)]
+        alg = ta.algorithm.TOPPRA(constraints, path, gridpoints=nodes, solver_wrapper="seidel")
+        _, speeds, _ = alg.compute_parameterization(0., 0.)
+        assert speeds is not None and np.isfinite(speeds).all()
+        expected = 2*a*np.minimum(nodes, 1.-nodes)
+        excess = max(0., max(abs(np.diff(rust)/(2*np.diff(nodes))))-a)
+        print("fine", n, a, max(abs(rust-expected)), excess, max(abs(rust-speeds**2)),
+              abs(duration(rust, np.diff(nodes))-duration(speeds**2, np.diff(nodes))))
+        assert max(abs(rust-expected)) < 1e-12 and excess < 3e-12
