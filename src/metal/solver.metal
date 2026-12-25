@@ -97,7 +97,10 @@ bool assemble(device Node *v,device Row *rows,uint n,uint m,float mu,thread floa
             // unweighted values need not fit even when the product does.
             if(p.fixed)continue;
             float speed=k?b:a,g=0.5f*t/s/speed;
-            p.time-=g;
+            // The exact partial is strictly positive. If any edge
+            // flushed, mark the entire cached column for Wide replay.
+            // A positive tag cannot be a time derivative.
+            p.time=product && (g==0 || p.time>0) ? 1 : p.time-g;
             add_term(p,-g,g*(0.5f/p.x+1/speed/s));
             if(!k && !v[i+1].fixed)v[i].off=g/b/s;
         }
@@ -205,7 +208,7 @@ bool ordinary_factors(device Node *v,device ProductRow *rows,uint n,uint m,float
     // inputs before contracting any solution outside the output budget.
     bool fast=modest(mu);
     for(uint i=0;i<n;i++){
-        fast=fast && modest(v[i].span) && modest(v[i].x) && modest(v[i].time)
+        fast=fast && modest(v[i].span) && modest(v[i].x) && v[i].time<=0 && modest(v[i].time)
              && (v[i].pivot>=0x1p-20f && v[i].pivot<=0x1p32f) && modest(v[i].lower);
     }
     for(uint j=0;j<m && fast;j++){
@@ -347,9 +350,10 @@ bool extended_solve(device Node *v,uint n){
 
 // d(span/(sqrt(x)+sqrt(y)))/dx. A prescribed stop has no column.
 // Evaluate incident edges in product units before rounding, including
-// both sides of an interior fixed node. Free nodes reuse the saved sum.
-template<typename T> T time_column(device Node *v,uint i,uint n){
-    if(!v[i].fixed)return number<T>(v[i].time);
+// both sides of an interior fixed node. Reuse a free sum only when
+// every incident contribution survived assembly.
+template<typename T,bool extended> T time_column(device Node *v,uint i,uint n){
+    if(!v[i].fixed && (!extended || v[i].time<=0))return number<T>(v[i].time);
     if(!v[i].x)return number<T>(0);
     float speed=sqrt(v[i].x);
     T sum=number<T>(0);
@@ -396,16 +400,20 @@ Wide selected_seed(Wide da,Wide db,Wide span,Wide sum){
     return wide(fma(db.m,span.m,aligned),db.e+span.e)/span;
 }
 
+template<typename T> T correction(device float *pair);
+template<> float correction<float>(device float *pair){return pair[0];}
+template<> Wide correction<Wide>(device float *pair){return wide(pair[0],int(pair[1])-512);}
+
 // Both directions use the same mixed columns. In particular, varying a
 // zero primal coefficient still differentiates the row's spatial gradient.
 template<typename T,bool extended>
 bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
-             device float *f,device float *dr,device float *x,device float *u,bool reverse){
+             device float *f,device float *dr,device float *x,device float *u,bool reverse,uint corrected=0){
     T zero=number<T>(0),mu=number<T>(barrier);
     for(uint i=0;i<n;i++){
         T rhs=zero;
         if(reverse && !v[i].fixed){
-            rhs=number<T>(x[i])+number<T>(u[n-1])*number<T>(v[i].time);
+            rhs=number<T>(x[i])+number<T>(u[n-1])*time_column<T,extended>(v,i,n);
             if(i)rhs=rhs+number<T>(u[i-1])/number<T>(v[i-1].span);
             if(i+1<n)rhs=rhs-number<T>(u[i])/number<T>(v[i].span);
         }else if(!v[i].fixed){
@@ -450,7 +458,12 @@ bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
                     // The seed may cancel independently of the primal row.
                     T rate=da/span;
                     T dd[2]={-rate,rate};
-                    dd[right]=selected_seed(right?da:-da,db,span,dd[right]+db);
+                    // Host corrections use the original span. Only read
+                    // entries that fit before the end of the profile.
+                    device float *pairs=dr+4*m;
+                    if(extended && j<corrected && pairs[2*j+1]!=0)
+                        dd[right]=correction<T>(pairs+2*j);
+                    else dd[right]=selected_seed(right?da:-da,db,span,dd[right]+db);
                     T dy=use_endpoint(dd[right],db)
                         ? dd[0]*number<T>(v[i].x)+dd[1]*number<T>(v[i+1].x)
                         : da*a+db*b;
@@ -479,7 +492,7 @@ bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
         T y=current<T>(v[i]);
         if(reverse){
             if(!v[i].fixed || !v[i].x)continue;
-            y=y+number<T>(x[i])+number<T>(u[n-1])*time_column<T>(v,i,n);
+            y=y+number<T>(x[i])+number<T>(u[n-1])*time_column<T,extended>(v,i,n);
             if(i){
                 y=y+number<T>(u[i-1])/number<T>(v[i-1].span);
                 if(!v[i-1].fixed)y=y-mixed_time<T>(v,i-1)*current<T>(v[i-1]);
@@ -491,7 +504,7 @@ bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
             f[i]=rounded(y);
         }else{
             y=y+number<T>(f[i]);
-            x[i]=rounded(y);dt=dt+time_column<T>(v,i,n)*y;
+            x[i]=rounded(y);dt=dt+time_column<T,extended>(v,i,n)*y;
             if(i)u[i-1]=rounded((y-prev)/number<T>(v[i-1].span));
             prev=y;
         }
@@ -504,6 +517,7 @@ kernel void products(device float *state [[buffer(0)]],device float *output [[bu
                      constant Params& p [[buffer(2)]],uint lane [[thread_position_in_grid]]){
     device float *s=state+lane*p.stride,*io=output+lane*p.width;
     if(io[0]==0)return;
+    uint corrected=uint(max(0.0f,-io[0]-2));
     bool ordinary=io[0]>0,reverse=abs(io[0])==2;
     io[0]=-1;
     uint n=p.n,m=uint(s[1]);float mu=abs(s[0]);
@@ -519,5 +533,5 @@ kernel void products(device float *state [[buffer(0)]],device float *output [[bu
                        :product<float,false>(v,rows,n,m,mu,f,dr,x,u,false);
         if(ok){io[0]=1;return;}
     }
-    if(product<Wide,true>(v,rows,n,m,mu,f,dr,x,u,reverse))io[0]=1;
+    if(product<Wide,true>(v,rows,n,m,mu,f,dr,x,u,reverse,corrected))io[0]=1;
 }

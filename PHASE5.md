@@ -779,3 +779,109 @@ Device times varied substantially without clock control. JVP/VJP at
 16×32 rose from 1.10–1.11 on 874c913 to 1.16–1.18. Similar increases
 at 8×32, 32×8 and 32×256 suggest modest extra tangent work. The total
 timings do not resolve a consistent change.
+
+### CP-28 original spans and free time columns after 9ea34d3
+
+The grid fixes the binary64 doubled spacing S. On a right row the
+selected endpoint derivative is (b S + a)/S, on a left row (b S − a)/S.
+Metal preparation now fuses the numerator in binary64 before division.
+This can change the forward model rounded to FP32 when the old quotient
+rounded to exactly ±b. Losing that residual also changes the saved Hessian
+and mixed terms. A power-of-two lift keeps small residuals normal when
+the whole row fits. Original input, feasibility, audit and polish checks
+still apply. Other device uses of S retain FP32 precision.
+
+For spans inexact in FP32 the batch retains row indices and signed S.
+JVP packing independently applies the same rule to represented da, db
+when the selected seed shrinks to at most |db|. One mantissa/exponent
+pair per addressed row shares the initially unused output profile.
+The negative mode encodes the last corrected index plus three. Both
+the directional row value and gradient variation use the correction.
+Raw seeds survive, and short-span difference evaluation and exact-span
+fusion still apply. For n nodes, maximum m rows and last inexact row
+index j (zero based), JVP uses 1+n+4m+max(2n,2j+2) floats per lane,
+with j=−1 if absent. Dense batches can reach the allocation limit
+earlier. There is no extra dispatch or host readback.
+
+A free node has strictly negative time partials on every incident edge.
+A zero magnitude during final assembly therefore means a lost edge,
+even when the sum is normal. A positive marker invalidates that cached
+sum and excludes the lane from ordinary products. Both JVP and VJP
+then reconstruct both edges in Wide as for positive fixed nodes.
+Stops contribute zero. Complete free sums retain the cached path.
+
+#### Independent checks on Apple M1 Pro
+
+Use the isolated wheel recipe above, the complete binding suite and
+`"$p" -I validation/metal_span.py`. The latter re-solves stationarity at
+220 digits from represented inputs, with two central steps, and reports
+the separate CPU JVP and four CPU primal secants. For spacing .1 and
+(da,db)=(1,−5), the selected derivatives for (0,10), (−6,13), (−12,15)
+were .00330979704, 2.49688321e−5 and −7.18767013e−6. In the last case
+CPU JVP gave +6.35871e−8 while its primal secant at 2^-8 gave −7.18795e−6
+(CP-39). Metal gave −7.18766933e−6, previously −912.795.
+
+Across 40 cases including signs, reflections, adjacent coefficients,
+S near 1.3, S=3 and unit controls, observed worst relative error over
+the two free derivatives and time was 5.73e−7 against converged Decimal
+and 1.36e−4 against differentiation at the returned FP32 state before
+polish. All 40 returned state pairs matched the base. Axis VJP errors
+were at most 2.80e−7. At S near 1.3 and upper limit 4000 the effective
+rounded direction at step 1/64 gave Decimal 7.88873448, Metal JVP
+7.88873482 and Metal secant 7.890625. Separately rounded reverse
+components still cannot recover a severely cancelled dot product.
+For (−6,13) MPS and JAX reverse scalar chains gave −4 and −2, while
+JAX forward mode gave 2.49688219e−5. The MPS absolute error divided
+by the sum of absolute directional terms was 3.62e−8 or less there.
+
+For the free-time tests use T=(S0+S1)/sqrt(x), positivity barrier
+−μ log x and two rows with y=b x. Solve for the zero of the objective
+derivative, then dT/dU=T' μ b / ((U−y)^2 H) with total curvature H.
+The 69 cases per direction went from 48 misses each to zero, worst
+relative errors 1.17e−7 JVP and 1.07e−7 VJP. Unit and rescaled VJP
+gave −4.99333019e−10 and −.00209435448, including MPS and JAX.
+The mixed loss 2^-126 x + 16 T recovered the negative upper derivative.
+Sixteen fixed controls passed and eight overflows were rejected.
+
+The 96/360/108 endpoint suites had maxima 4.93e−6, 5.26e−7 and 6.76e−6.
+All 372 representable exponent probes, 3041 representable tight rows
+and 2944 tiny losses (1631 normal) passed the previous budgets.
+The prior 24/180 and 3/540 cancellation diagnostics remain, with no
+wrong signs or false zeros and worst time relative error 3.96e−6.
+The 26 downstream flushes still reproduce in pure Torch after bit-exact
+MPS gradient transfer. These are samples on one machine.
+
+#### Paired timings against 9ea34d3
+
+Release build, one OMP and OpenBLAS thread, base/candidate/candidate/base.
+Use uniform grids from 0 to 1, stop ends, one left acceleration row per
+stage, bounds ±1 except first upper 1+(lane mod 4)/16, μ=.02.
+Ordinary directions repeat (.1,.2,−.3,.4) and unit time weight.
+Weak adds a first-stage row with a=2^-126 before the ordinary row,
+seeds only that a and uses time weight 2048. Private timing probes
+bracketed packing before transfer. Average of two medians in µs,
+20 warmups then 61 saved pairs, 5 warmups then 5 totals including
+forward, JVP and VJP. Columns show base → candidate.
+
+|Stages × lanes|Device JVP|Device VJP|Device forward|Wall total|
+|---|---:|---:|---:|---:|
+|16×32|233→122|200→102|1379→1084|10103→9724|
+|16×32 weak|170→163|141→138|1131→1124|10255→10449|
+|64×128|436→431|370→367|10109→9075|158089→155451|
+|64×128 weak|552→562|470→492|8798→10529|158487→160679|
+
+The two ordinary 16×32 base medians drifted by 67% on device, so
+there is no reliable speedup estimate. At 64×128 weak, recomputing
+every Wide time column cost about 7–10% in an earlier sample. Marking
+only incomplete sums reduced this to 1.8% and 4.5% here. At 65×128,
+inexact spans raised ordinary JVP packing from 64.5 to 76.7 µs against
+348 ms total. Neighboring 15/17 and 63/65 shapes varied by −2.4% to
++0.4% in total. Transfer sizes were unchanged on these shapes.
+The standard benchmark still stalled on all 44 small-μ stress lanes.
+
+Rust tests passed (60 default and 65 release Metal). Eleven new tests
+failed on the verified base and all 147 binding tests passed here.
+Metal wheel SHA-256
+`598425aaea71f2ae150ec2100875cf83c3c70746a7938a7dbe52838b8a5cdddc`,
+loaded extension
+`85a055b43c5e22cdf52147f4ebbbfa8b7a5405535278ff644d4e48ca97b621fe`.

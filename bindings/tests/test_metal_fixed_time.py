@@ -231,3 +231,58 @@ def test_velocity_only_overflowing_slope(reverse, exponent):
             close(
                 j[4 if reverse else 3], (-1 if reverse else 1) * dx * seed / (2 * tiny)
             )
+
+
+@pytest.mark.parametrize(
+    "spans,e,m,k,dv,dw,expected",
+    [
+        ((1, 1), 86, 80, -100, 0, 0, -4.993330252215962e-10),
+        ((1, 4), 84, 80, -100, 0, 0, -9.986660504431924e-9),
+        ((2**-49, 2**-49), 52, 50, 0, 50, 120, -0.002094354505019042),
+    ],
+)
+def test_free_time_edges(spans, e, m, k, dv, dw, expected):
+    # Decimal(210) stationary dT/dU times 2**dw. Each edge can flush
+    # separately, even if the total column is normal (asymmetric case).
+    spec = cp.Problem(
+        (0, spans[0] / 2, sum(spans) / 2),
+        ("stop", "free", "stop"),
+        ((0, True), (1, False)),
+        2.0**m,
+        "metal",
+    )
+    x, scale = 2.0**e, 2.0**k
+    p = np.array([0, scale, x * scale / 2, 1.5 * x * scale, 0, 1, x / 2, 1.5 * x], "f")
+    v = np.eye(8, dtype="f")[3] * 2.0**dv
+    w = np.eye(6, dtype="f")[-1] * 2.0**dw
+    close(spec.jvp(p, v).require()[-1], expected * 2.0 ** (dv - dw))
+    close(spec.vjp(p, w).require()[3], expected)
+    if e == 86:
+        w[1], w[-1] = TINY, 16
+        close(spec.vjp(p, w).require()[3], -3.640549251906271e-9)
+
+
+def test_free_time_scalar_loss():
+    torch = pytest.importorskip("torch")
+    jax = pytest.importorskip("jax")
+    if not torch.backends.mps.is_available():
+        pytest.skip("requires MPS")
+    from chronopath.jax import solve as jax_solve
+    from chronopath.torch import solve as torch_solve
+
+    spec = cp.Problem(
+        (0, 0.5, 1), ("stop", "free", "stop"), ((0, True), (1, False)), 2.0**80, "metal"
+    )
+    p = np.array([0, 2**-100, 2**-15, 3 * 2**-15, 0, 1, 2**85, 3 * 2**85], "f")
+    w = np.array([0, TINY, 0, 0, 0, 16], "f")
+    # Losing the two time partials reverses the sign of this loss gradient.
+    expected = -3.640549251906271e-9
+    t = torch.tensor(p, device="mps", requires_grad=True)
+    (torch_solve(spec, t) * torch.tensor(w, device="mps")).sum().backward()
+    close(t.grad[3].item(), expected)
+
+    def loss(params):
+        return jax.numpy.dot(jax_solve(spec, params), w)
+
+    close(jax.grad(loss)(p)[3], expected)
+    close(jax.jvp(loss, (p,), (np.eye(8, dtype="f")[3],))[1], expected)

@@ -59,6 +59,7 @@ pub struct Batch<'a> {
     n: usize,
     stride: usize,
     counts: Vec<usize>,
+    inexact: Vec<Vec<(usize, f64)>>,
     state: Handle,
     results: Vec<Result<Forward, Error>>,
     pub timing: Timing,
@@ -82,7 +83,7 @@ fn ordinary_seed(x: f32) -> bool {
     x == 0. || (115..139).contains(&((x.to_bits() >> 23) & 255))
 }
 
-fn prepare(g: &Grid, mu: f64, s: &mut [f32]) -> Result<(), Error> {
+fn prepare(g: &Grid, mu: f64, s: &mut [f32], inexact: &mut Vec<(usize, f64)>) -> Result<(), Error> {
     if mu <= 0. {
         return Err(Error::Unsupported);
     }
@@ -117,21 +118,46 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32]) -> Result<(), Error> {
             return Err(Error::Unsupported);
         }
         for r in rows {
-            let (l, h) = r.coefficients().map_err(|_| Error::Unsupported)?;
+            let (mut l, mut h) = r.coefficients().map_err(|_| Error::Unsupported)?;
+            let span = g.spans[i];
+            let right = matches!(r.at, Endpoint::Right);
+            // Fuse before dividing. Even binary64 a/S can round to -b.
+            if r.row.b != 0. {
+                let selected = if right { &mut h } else { &mut l };
+                *selected = r
+                    .row
+                    .b
+                    .mul_add(span, if right { r.row.a } else { -r.row.a })
+                    / span;
+            }
+            if span != f64::from(span as f32) {
+                // Sign encodes the selected side for subsequent directions.
+                inexact.push((count, if right { span } else { -span }));
+            }
+            // A newly exposed cancellation residual can lie below the
+            // normal FP32 range even when every input is normal. Lift the
+            // entire row before rounding it, retaining the original units.
+            let selected = if right { h } else { l };
+            let lift = if selected != 0. && (selected as f32).abs() < f32::MIN_POSITIVE {
+                let exponent = ((selected.to_bits() >> 52) & 2047) as i32 - 1023;
+                fp(2_f64.powi(-126 - exponent))?
+            } else {
+                1.
+            };
             let b = r.bounds();
             // The stage and endpoint fit exactly in one FP32 slot (n <= 1024).
             // Keep the original row width and save the change of units for AD.
             let mut data = [
-                (2 * i + usize::from(matches!(r.at, Endpoint::Right))) as f32,
-                1.,
-                fp(r.row.a)?,
-                fp(r.row.b)?,
-                fp(b.lower)?,
-                fp(b.upper)?,
-                fp(l)?,
-                fp(h)?,
+                (2 * i + usize::from(right)) as f32,
+                lift,
+                fp(r.row.a)? * lift,
+                fp(r.row.b)? * lift,
+                fp(b.lower)? * lift,
+                fp(b.upper)? * lift,
+                fp(l * f64::from(lift))?,
+                fp(h * f64::from(lift))?,
             ];
-            if data[4] >= data[5] {
+            if data[4] >= data[5] || (lift != 1. && data.iter().any(|x| !x.is_finite())) {
                 return Err(Error::Unsupported);
             }
             // Keep the line search displacement and row seeds away from
@@ -141,7 +167,7 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32]) -> Result<(), Error> {
             // Invert the biased exponent (bias 127). For exponent +127
             // use 2^-126 so the multiplier itself stays normal on Metal.
             let biased = largest.to_bits() >> 23;
-            if biased != 127 {
+            if biased != 127 && lift == 1. {
                 let scale = f32::from_bits((254 - biased).max(1) << 23);
                 if data[2..]
                     .iter()
@@ -229,8 +255,14 @@ impl Metal {
             return Err(Error::Allocation);
         }
         let mut input = vec![0.; batch * stride];
-        for ((g, &mu), s) in grids.iter().zip(mus).zip(input.chunks_exact_mut(stride)) {
-            if prepare(g, mu, s).is_err() {
+        let mut inexact = vec![Vec::new(); batch];
+        for (((g, &mu), s), meta) in grids
+            .iter()
+            .zip(mus)
+            .zip(input.chunks_exact_mut(stride))
+            .zip(&mut inexact)
+        {
+            if prepare(g, mu, s, meta).is_err() {
                 s[0] = 0.;
             }
         }
@@ -280,6 +312,7 @@ impl Metal {
             engine: self,
             n,
             stride,
+            inexact,
             counts: input.chunks_exact(stride).map(|s| s[1] as usize).collect(),
             state,
             results,
@@ -302,6 +335,7 @@ impl Batch<'_> {
     fn products<T>(
         &self,
         count: usize,
+        scratch: usize,
         pack: impl Fn(usize, usize, &mut [f32]) -> Result<f32, Error>,
         read: impl Fn(usize, &[f32]) -> T,
     ) -> Result<Products<T>, Error> {
@@ -309,7 +343,7 @@ impl Batch<'_> {
             return Err(Error::Shape);
         }
         let n = self.n;
-        let width = 1 + 3 * n + 4 * self.counts.iter().max().unwrap();
+        let width = 1 + n + scratch.max(2 * n) + 4 * self.counts.iter().max().unwrap();
         if count * (width + self.stride) > 1 << 26 {
             return Err(Error::Allocation);
         }
@@ -358,6 +392,12 @@ impl Batch<'_> {
         let n = self.n;
         self.products(
             d.len(),
+            self.inexact
+                .iter()
+                .filter_map(|rows| rows.last())
+                .map(|&(j, _)| 2 * (j + 1))
+                .max()
+                .unwrap_or(0),
             |i, m, lane| {
                 let v = &d[i];
                 if v.fixed.len() != n || v.rows.len() != m {
@@ -371,7 +411,36 @@ impl Batch<'_> {
                     *out = fp(x)?;
                     ordinary &= ordinary_seed(*out);
                 }
-                Ok(if ordinary { 1. } else { -1. })
+                // Reuse the as-yet unwritten profile for (mantissa, shift)
+                // pairs. Zero shift code means no correction. Leave all raw
+                // directions intact for the difference form and retries.
+                let (raw, corrections) = lane[1 + n..].split_at_mut(4 * m);
+                let mut corrected = 0;
+                for &(j, signed_span) in &self.inexact[i] {
+                    let da = f64::from(raw[4 * j]);
+                    let db = f64::from(raw[4 * j + 1]);
+                    if da == 0. || db == 0. {
+                        continue;
+                    }
+                    let dd = db.mul_add(signed_span, da) / signed_span;
+                    if dd.abs() <= db.abs() {
+                        let shift = ((dd.to_bits() >> 52) & 2047) as i32 - 1023;
+                        let shift = if dd == 0. { 0 } else { shift };
+                        corrections[2 * j] =
+                            (dd * f64::from_bits(((1023 - shift) as u64) << 52)) as f32;
+                        corrections[2 * j + 1] = (shift + 512) as f32;
+                        corrected = j + 1;
+                    }
+                }
+                // Negative modes force Wide. Magnitudes above 2 encode
+                // the number of addressable correction pairs.
+                Ok(if corrected != 0 {
+                    -((2 + corrected) as f32)
+                } else if ordinary {
+                    1.
+                } else {
+                    -1.
+                })
             },
             |_, lane| {
                 let a = &lane[lane.len() - 2 * n..];
@@ -387,6 +456,7 @@ impl Batch<'_> {
         let n = self.n;
         self.products(
             w.len(),
+            0,
             |i, _, lane| {
                 let v = &w[i];
                 if v.x.len() != n || v.u.len() != n - 1 {
