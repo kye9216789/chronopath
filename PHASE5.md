@@ -142,3 +142,98 @@ Default 60 Rust tests and feature-enabled 65 tests in both debug and
 release passed. Phase 0's 17 tests and Phase 1–4 reference checks,
 including official TOPPRA, LP, LDLT, sensitivity and dynamics, reproduced
 the earlier outputs. Timings vary by run. No deployment claim.
+
+## CP-28 Positive row scaling
+
+Base `6d894fbdd79fd99074974669bcae8cc5af87a417`, M1 Pro arm64,
+Rust 1.90.0, Python 3.12.9, NumPy 2.5.5, Torch 2.16.0, JAX 0.12.2.
+The 11 cases in `bindings/tests/test_metal_scale.py` all failed against
+the isolated base wheel. For two Left rows [1,0,-1,1], stops at 0 and 1,
+free node at .5, μ=.02, multiply the first row by K and its upper bound
+by θ. At θ=1, K=2^65 and 2^80, forward converged and both products
+reported Ok but the time JVP, chained VJP and MPS backward were zero.
+Even at 2^60 the chained derivative was about -0.500838.
+
+The unweighted inverse-square slack terms could flush or overflow before
+meeting their row coefficients. The device now uses coefficient/slack
+ratios in diagonal, off-diagonal and mixed terms. Packing changes units
+by an exact power of two when all entries stay normal or zero, protecting
+line-search displacements too. The stage and endpoint share one exact
+integer slot so the scale fits in the existing buffer. Since scaling
+adds a constant to the barrier, hold the units fixed for differentiation.
+Multiply row directions and returned row adjoints by that same factor.
+Moving boundary terms use the invariant curvature. For large normalized
+directions the device scales the entire RHS once, including preceding
+rows, and restores solution units after the residual check.
+
+### Reproduction and observations
+
+Run the following in each checkout with a distinct empty temporary
+directory D. Use the revised Python test file against both wheels.
+The SDK and linker exports follow validation/check_wheels.sh.
+
+```sh
+cargo fmt --check && cargo fmt --manifest-path bindings/Cargo.toml --check
+cargo clippy --locked --all-targets --features metal -- -D warnings
+cargo clippy --manifest-path bindings/Cargo.toml --locked --features metal -- -D warnings
+cargo test --locked
+cargo test --release --locked --features metal
+cargo run --release --locked --features metal --example metal_bench
+cargo build --locked --example sensitivity
+export CP_RUST="$PWD/target/debug/examples/sensitivity"
+export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+export RUSTFLAGS="-C link-arg=-fuse-ld=$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/ld64.lld"
+uv venv --python 3.12 "$D/env"
+p="$D/env/bin/python"
+uv pip install --python "$p" maturin==1.17.0
+(cd bindings && CARGO_TARGET_DIR="$D/target" "$D/env/bin/maturin" build -r --locked --features metal -i "$p" -o "$D")
+uv pip install --python "$p" "$D"/*.whl pytest==9.2.0 numpy==2.5.5 torch==2.16.0 jax==0.12.2
+"$p" -I bindings/tests/identity.py "$D"/*.whl
+"$p" -I -m pytest -qs bindings/tests
+```
+
+Rust checks passed, Python 28 passed. Identity checked installed bytes
+against each archive (Metal enabled). SHA-256 values in base/fixed order:
+
+- Wheel `5b5ae7f815c0c66e4962d2c5aa3c9aba99b33e89bd6f02ad70a40c8ca53f282b` / `a36c8f61f688e9816c4889496940f9599daec4e89569510204eaeeb1fa00f895`
+- Loaded `d949c0d65a1f821656a46317d33fa83b3d66c6464eee9ee2af7a79743663abe4` / `835b842f6935ea18cd576fa2711e9e5a3557ca73829cc7c39a811ce04020bc8b`
+
+The 70-digit scalar bisection and implicit derivative give
+-0.5007563823535911. Sample maxima of absolute error in chained units
+were 5.89e-10 JVP and 5.91e-8 VJP/MPS. Across both signs and sides,
+all eight columns and the time pullback differed from CPU FP64 by at
+most 6.38e-8. On the nonuniform moving-boundary fixture the maxima
+were 1.277e-6 and 1.252e-6. The 1e-5 absolute budget is in original
+units after chaining, matching the existing small Torch fixture.
+
+| Metal re-solve h | absolute error vs derivative | vs Decimal secant |
+|---|---:|---:|
+| 1/64 | 2.3031e-3 | 3.40e-6 |
+| 1/256 | 1.5915e-4 | 4.27e-6 |
+| 1/1024 | 9.811e-5 | 8.84e-5 |
+
+The coarse secant has truncation error even in Decimal. Check all
+secants within 3e-4 (roughly one FP32 time ULP per side divided by
+the smallest step), and the two finer derivatives within 1e-3.
+The negative perturbation at 2^-126 is subnormal and explicitly
+Unsupported. At 2^114 the lower-bound adjoint leaves normal range,
+so the full pullback reports Numerical even though the chained upper
+JVP still works. A time weight of 16 at 2^-126 overflows the pullback.
+The tests check neighboring lanes and unit directions separately.
+
+ABBA order, two process medians per build, 3 warmups and 11 samples
+each, μ=.02. Times in microseconds from metal_bench, including host
+setup in total. Frequency variation was substantial on short batches.
+
+| stages × batch | total base → fixed | device forward | device JVP | device VJP |
+|---|---|---|---|---|
+| 8 × 32 | 6788/6871 → 6900/7031 | 2078/2080 → 2067/2064 | 217/212 → 234/229 | 193/194 → 197/198 |
+| 16 × 32 | 12328/12499 → 12299/12542 | 3180/3212 → 3154/3177 | 385/377 → 422/397 | 343/344 → 343/341 |
+| 32 × 8 | 11224/11545 → 11656/11945 | 5261/5263 → 5285/5443 | 502/529 → 660/636 | 469/464 → 551/548 |
+
+The longest case showed roughly 4% extra total time and higher
+device product costs. All ordinary benchmark lanes succeeded. The
+existing μ=1e-6 stress case still stalled on 44/44 runs in both builds.
+No general extended-exponent arithmetic, guarantee for arbitrary
+within-row dynamic range, extreme seeds, cancellation, subnormal
+tails, or measurements on other GPU families.

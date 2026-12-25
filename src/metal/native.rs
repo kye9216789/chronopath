@@ -113,13 +113,11 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32]) -> Result<(), Error> {
         for r in rows {
             let (l, h) = r.coefficients().map_err(|_| Error::Unsupported)?;
             let b = r.bounds();
-            let data = [
-                i as f32,
-                if matches!(r.at, Endpoint::Right) {
-                    1.
-                } else {
-                    0.
-                },
+            // The stage and endpoint fit exactly in one FP32 slot (n <= 1024).
+            // Keep the original row width and save the change of units for AD.
+            let mut data = [
+                (2 * i + usize::from(matches!(r.at, Endpoint::Right))) as f32,
+                1.,
                 fp(r.row.a)?,
                 fp(r.row.b)?,
                 fp(b.lower)?,
@@ -129,6 +127,25 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32]) -> Result<(), Error> {
             ];
             if data[4] >= data[5] {
                 return Err(Error::Unsupported);
+            }
+            // Keep the line search displacement and row seeds away from
+            // flush-to-zero and overflow. Only shift by exact binary powers
+            // that retain *all* nonzero entries as normal binary32 values.
+            let largest = data[2..].iter().fold(0_f32, |m, x| m.max(x.abs()));
+            // Invert the biased exponent (bias 127). For exponent +127
+            // use 2^-126 so the multiplier itself stays normal on Metal.
+            let biased = largest.to_bits() >> 23;
+            if biased != 127 {
+                let scale = f32::from_bits((254 - biased).max(1) << 23);
+                if data[2..]
+                    .iter()
+                    .all(|&x| x == 0. || (x * scale).is_normal())
+                {
+                    data[1] = scale;
+                    for x in &mut data[2..] {
+                        *x *= scale;
+                    }
+                }
             }
             s[j..j + 8].copy_from_slice(&data);
             j += 8;

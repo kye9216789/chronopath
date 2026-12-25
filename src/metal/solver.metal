@@ -2,13 +2,13 @@
 using namespace metal;
 // Each thread owns one chain, including its final LDLT factors.
 struct Node { float x, fixed, span, g, diag, off, scale, step, trial, pivot, lower, time; };
-struct Row { float i, right, a, b, lo, hi, left_d, right_d; };
+struct Row { float endpoint, scale, a, b, lo, hi, left_d, right_d; };
 struct Params { uint batch, n, stride, width; };
 
 float value(device Row& r,device Node *v,bool trial){
-    uint i=uint(r.i);
+    uint i=(uint(r.endpoint)>>1);
     float x=trial?v[i].trial:v[i].x, y=trial?v[i+1].trial:v[i+1].x;
-    return fma(r.a,(y-x)/v[i].span,r.b*(r.right?y:x));
+    return fma(r.a,(y-x)/v[i].span,r.b*((uint(r.endpoint)&1)?y:x));
 }
 void add_term(device Node& v,float g,float h){
     if (!v.fixed){ v.g+=g; v.scale+=abs(g); v.diag+=h; }
@@ -34,16 +34,22 @@ bool assemble(device Node *v,device Row *rows,uint n,uint m,float mu,thread floa
         }
     }
     for(uint j=0;j<m;j++){
-        device Row &r=rows[j]; uint i=uint(r.i);
+        device Row &r=rows[j]; uint i=(uint(r.endpoint)>>1);
         float y=value(r,v,false),l=y-r.lo,h=r.hi-y;
         if(!(l>0 && h>0))return false;
-        float w=mu/h-mu/l,c=mu/l/l+mu/h/h;
+        // Form dimensionless ratios before multiplication. mu/slack² can
+        // vanish or overflow even when every curvature entry is ordinary.
+        float2 d=float2(r.left_d,r.right_d);
+        float2 low=d/l,high=d/h;
         for(uint k=0;k<2;k++){
-            float d=k?r.right_d:r.left_d;
             device Node &p=v[i+k];
-            if(!p.fixed){p.g+=w*d;p.scale+=(mu/h+mu/l)*abs(d);p.diag+=c*d*d;}
+            if(p.fixed)continue;
+            p.g+=mu*(high[k]-low[k]);
+            p.scale+=mu*(abs(high[k])+abs(low[k]));
+            p.diag+=(mu*low[k])*low[k]+(mu*high[k])*high[k];
         }
-        if(!v[i].fixed && !v[i+1].fixed)v[i].off+=c*r.left_d*r.right_d;
+        if(!v[i].fixed && !v[i+1].fixed)
+            v[i].off+=(mu*low.x)*low.y+(mu*high.x)*high.y;
     }
     return isfinite(time);
 }
@@ -89,7 +95,7 @@ bool search(device Node *v,device Row *rows,uint n,uint m,float mu,float alpha){
         device Row &r=rows[j];
         float y=value(r,v,true),x=value(r,v,false);
         if(!(y>r.lo && y<r.hi))return false;
-        uint i=uint(r.i);
+        uint i=(uint(r.endpoint)>>1);
         float d=r.left_d*(v[i].trial-v[i].x)+r.right_d*(v[i+1].trial-v[i+1].x);
         change-=mu*(log_delta(d/(x-r.lo))+log_delta(-d/(r.hi-x)));
     }
@@ -174,27 +180,62 @@ kernel void products(device float *state [[buffer(0)]],device float *output [[bu
         }
         v[i].step=v[i].fixed?0:b;
     }
+    // A unit tangent on a minimum-normal row is ~2^126 in row units.
+    // Reserve 32 exponent bits for curvature and the residual sum when
+    // needed. Scale the whole linear RHS, undoing it after the solve.
+    float rhsScale=1;
     for(uint pass=0;pass<2;pass++){
         if(uint(reverse)==pass){
             for(uint j=0;j<m;j++){
-                device Row &r=rows[j];uint i=uint(r.i);
+                device Row &r=rows[j];uint i=(uint(r.endpoint)>>1);
                 float y=value(r,v,false),l=y-r.lo,h=r.hi-y;
-                float w=mu/h-mu/l,L=mu/l/l,H=mu/h/h;
-                float a=(v[i+1].x-v[i].x)/v[i].span,b=v[i+uint(r.right)].x;
+                float a=(v[i+1].x-v[i].x)/v[i].span,b=v[i+(uint(r.endpoint)&1)].x;
+                float2 d=float2(r.left_d,r.right_d);
+                float2 low=d/l,high=d/h;
+                float cross=(mu*low.x)*low.y+(mu*high.x)*high.y;
+                // Each mixed block has one inverse slack left. Contract
+                // with the seed before division, including both endpoints.
+                float4 dl=0,dh=0,seed=0;
+                if(!reverse){
+                    float4 input=float4(dr[4*j],dr[4*j+1],dr[4*j+2],dr[4*j+3]);
+                    if(rhsScale==1 && any(abs(input)*r.scale>=0x1p96f)){
+                        rhsScale=0x1p-32f;
+                        for(uint q=0;q<n;q++){
+                            float prev=v[q].step;
+                            v[q].step*=rhsScale;
+                            if(prev!=0 && v[q].step==0)return;
+                        }
+                    }
+                    seed=input*r.scale;
+                    if(rhsScale!=1){
+                        // Scale the larger factor first to avoid a transient
+                        // overflow or flushing a small multiplier to zero.
+                        seed=r.scale>1 ? input*(r.scale*rhsScale) : (input*rhsScale)*r.scale;
+                    }
+                    if(any((input!=0) & (seed==0)))return;
+                }
                 for(uint k=0;k<2;k++){
                     if(v[i+k].fixed)continue;
-                    float d=k?r.right_d:r.left_d,other=k?r.left_d:r.right_d;
-                    float c=(L+H)*d;
-                    float4 mixed=float4(c*a+w*(k?1.f:-1.f)/v[i].span,
-                        c*b+w*float(k==uint(r.right)),-L*d,-H*d);
+                    float4 dd=float4((k?1.f:-1.f)/v[i].span,float(k==(uint(r.endpoint)&1)),0,0);
+                    float4 ml=mu*(low[k]*float4(a,b,-1,0)-dd);
+                    float4 mh=mu*(high[k]*float4(a,b,0,-1)+dd);
                     uint z=i+1-k;
-                    float cross=c*other;
                     if(reverse){
-                        for(uint t=0;t<4;t++)dr[4*j+t]-=v[i+k].step*mixed[t];
+                        dl-=v[i+k].step*ml;
+                        dh-=v[i+k].step*mh;
                         if(v[z].fixed && v[z].x>0)f[z]-=v[i+k].step*cross;
                     }else{
-                        for(uint t=0;t<4;t++)v[i+k].step-=dr[4*j+t]*mixed[t];
-                        v[i+k].step-=cross*f[z];
+                        v[i+k].step-=dot(seed,ml)/l+dot(seed,mh)/h;
+                        if(v[z].fixed && v[z].x>0)v[i+k].step-=cross*(f[z]*rhsScale);
+                    }
+                }
+                if(reverse){
+                    float4 raw=dl/l+dh/h,grad=raw*r.scale;
+                    // Each bound has just one contributing slack.
+                    if((dl.z!=0 && raw.z==0) || (dh.w!=0 && raw.w==0))return;
+                    for(uint t=0;t<4;t++){
+                        if(raw[t]!=0 && grad[t]==0)return;
+                        dr[4*j+t]=grad[t];
                     }
                 }
             }
@@ -222,7 +263,7 @@ kernel void products(device float *state [[buffer(0)]],device float *output [[bu
                 if(i+1<n)f[i]-=cross_time(v,i)*v[i+1].step;
             }
         }else{
-            x[i]=v[i].step+f[i];dt+=v[i].time*x[i];
+            x[i]=v[i].step/rhsScale+f[i];dt+=v[i].time*x[i];
             if(i)u[i-1]=(x[i]-x[i-1])/v[i-1].span;
         }
     }
