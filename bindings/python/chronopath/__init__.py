@@ -1,0 +1,116 @@
+"""Host arrays for fixed-grid ChronoPath. See PHASE6.md for the layout."""
+from dataclasses import dataclass
+from numbers import Real
+import numpy as np
+from . import _native
+
+has_metal = _native.has_metal
+
+
+@dataclass(frozen=True)
+class Result:
+    values: np.ndarray
+    status: tuple
+    diagnostics: tuple
+    budget: tuple
+
+    def require(self):
+        """Raise on unsuccessful lanes, including finite early iterates."""
+        failed = [(i, s) for i, s in enumerate(self.status) if s not in ("Converged", "Ok")]
+        if failed:
+            raise RuntimeError(f"ChronoPath failed lanes {failed}")
+        return self.values
+
+
+def _positive(v):
+    return isinstance(v, Real) and not isinstance(v, bool) and np.isfinite(v) and v > 0
+
+
+@dataclass(frozen=True)
+class Problem:
+    """Immutable topology. Kinds are free, stop or fixed. Rows are (stage, right)."""
+    nodes: tuple
+    kinds: tuple
+    rows: tuple
+    mu: float = .001
+    backend: str = "cpu"
+    tolerance: float = 1e-9
+    iterations: int = 100
+
+    def __post_init__(self):
+        nodes, kinds = tuple(self.nodes), tuple(self.kinds)
+        rows = tuple(tuple(r) for r in self.rows)
+        if (len(nodes) < 2 or len(kinds) != len(nodes)
+                or any(isinstance(v, bool) or not isinstance(v, Real) for v in nodes)
+                or not np.isfinite(nodes).all()
+                or any(float(a) >= float(b) for a, b in zip(nodes, nodes[1:]))
+                or any(k not in ("free", "stop", "fixed") for k in kinds)):
+            raise ValueError("invalid grid")
+        if any(len(r) != 2 or type(r[0]) is not int or type(r[1]) is not bool
+               or not 0 <= r[0] < len(nodes)-1 for r in rows) or any(
+                    a[0] > b[0] for a, b in zip(rows, rows[1:])):
+            raise ValueError("expected stage-ordered (int, bool) rows")
+        if (self.backend not in ("cpu", "metal") or not _positive(self.mu)
+                or not _positive(self.tolerance) or self.tolerance >= 1
+                or type(self.iterations) is not int or self.iterations < 0):
+            raise ValueError("invalid solver options")
+        if self.backend == "metal" and (self.tolerance != 1e-9 or self.iterations != 100):
+            raise ValueError("Metal has fixed convergence settings")
+        object.__setattr__(self, "nodes", tuple(map(float, nodes)))
+        object.__setattr__(self, "kinds", kinds)
+        object.__setattr__(self, "rows", rows)
+
+    @property
+    def dtype(self):
+        return np.dtype("float64" if self.backend == "cpu" else "float32")
+
+    @property
+    def inputs(self):
+        return self.kinds.count("fixed") + 4*len(self.rows)
+
+    @property
+    def outputs(self):
+        return 2*len(self.nodes)
+
+    def _run(self, p, mode, arg=None, budget=None):
+        def array(a, width):
+            if not isinstance(a, np.ndarray) or a.dtype != self.dtype:
+                raise TypeError(f"expected host numpy {self.dtype}")
+            if a.ndim not in (1, 2) or a.shape[-1] != width or (a.ndim == 2 and not len(a)):
+                raise ValueError(f"expected ({width},) or (batch,{width})")
+            return a[None, :] if a.ndim == 1 else a
+
+        if budget is not None and not _positive(budget):
+            raise ValueError("budget must be positive and finite")
+        a = array(p, self.inputs)
+        v = array(arg, self.outputs if mode == 2 else self.inputs) if mode else None
+        if mode and (arg.ndim != p.ndim or len(v) != len(a)):
+            raise ValueError("batch mismatch")
+        lanes = _native.run(self.nodes, tuple(("free", "stop", "fixed").index(k)
+                            for k in self.kinds), self.rows, a.tolist(),
+                            (self.mu, self.tolerance, self.iterations), mode,
+                            v.tolist() if mode else [[] for _ in a],
+                            self.backend == "metal", budget)
+        values = np.full((len(a), self.inputs if mode == 2 else self.outputs),
+                         np.nan, dtype=self.dtype)
+        statuses, diagnostics, budgets = [], [], []
+        for i, (status, y, info, flag) in enumerate(lanes):
+            if y:
+                if any(not np.isfinite(t) or abs(t) > float(np.finfo(self.dtype).max) for t in y):
+                    status, flag = "Range", "Unverified"
+                else:
+                    values[i] = y
+            statuses.append(status)
+            diagnostics.append(info)
+            budgets.append(flag)
+        return Result(values if p.ndim == 2 else values[0].copy(),
+                      tuple(statuses), tuple(diagnostics), tuple(budgets))
+
+    def solve(self, p, *, budget=None):
+        return self._run(p, 0, budget=budget)
+
+    def jvp(self, p, direction):
+        return self._run(p, 1, direction)
+
+    def vjp(self, p, loss):
+        return self._run(p, 2, loss)

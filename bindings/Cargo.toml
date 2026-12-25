@@ -1,0 +1,16 @@
+[package]
+name = "chronopath-python"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[features]
+metal = ["chronopath/metal"]
+
+[dependencies]
+chronopath = { path = ".." }
+pyo3 = "=0.30.1"
