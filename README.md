@@ -23,7 +23,7 @@ The pinned forward code stores entries after (u,x) as auxiliary variables.
 Our sufficient condition for monotone costs is as follows. If each maximum successor
 map is nondecreasing, induction gives componentwise dominance and hence
 optimality for any decreasing time cost. On an upper facet au+bx<=c
-with a>0 the slope is 1-2hb/a. Coarse grids can reverse its sign.
+with a>0 the slope is 1-2hb/a. Its sign reverses only for b>0 and 2hb/a>1.
 Theorem 2 uses sufficiently small uniform steps without zero inertia.
 Appendix B uses continuity over a compact path with finitely many rows
 to bound |a| away from zero and the positive-a ratios b/a from above.
@@ -50,7 +50,14 @@ a scale-sensitive perturbation of exact projection. _forward_step minimizes
 -x-2hu. compute_parameterization flags FailUncontrollable for invalid
 sets/start, retries failed forward solves by reducing x, and can leave
 NaNs with ErrUnknown. Even successful steps reduce the raw successor
-using max(x_next-TINY, 0.9999 x_next) before clipping. Clipping to K and numerical reductions warrant
+using max(x_next-TINY, 0.9999 x_next) before clipping. The pinned
+[constants](https://github.com/hungpham2511/toppra/blob/adc177e79977945833b641b7ef7d9a4f1da73023/toppra/constants.py)
+set TINY=1e-8 and SMALL=1e-5. The squared start check (line 291)
+allows absolute slack SMALL. Line 185 seeds K_N with the squared
+requested range without an explicit terminal state intersection there.
+Check endpoint coverage separately for each discretization, since a
+preceding interpolated stage may already enforce terminal rows.
+Clipping to K and numerical reductions warrant
 rechecking dynamics and physical rows even on Ok. Source comparison only.
 
 ## CP-2. Finite-grid theorem
@@ -75,7 +82,10 @@ Every changed free node touches a positive interval, so summation preserves
 strictness. A nonempty compact P containing a finite profile therefore
 attains a unique minimum by lower semicontinuity. The eliminated controls
 are unique too. A cap on each speed or bounded accelerations from a fixed
-start suffice for boundedness. An isolated fixed stop splits the problem.
+start suffice for boundedness. An isolated fixed stop separates adjacent time
+terms. It splits the optimization only when the constraints also separate,
+as with stage-local rows in (x_i,u_i). For example a bound on the sum
+of the two neighboring squared speeds still couples the two sides.
 With no free nodes simply check feasibility and time.
 
 Conversely an unbounded polyhedron here with a finite profile has a
@@ -144,8 +154,8 @@ of x between nodes can fall below it at missed switches, increasing time.
 * grid rows give V (m/s), interval count, max squared-speed error (m²/s²),
   absolute discrete time error and signed continuous gap (s), acceleration
   and speed excess (m/s² and m/s). For L=1 m, a=1 m/s², 20 cases had
-  maxima 1.34e-15, 8.89e-16, 0.007689, 1.94e-14 and 0 respectively
-  (rounded up). The smallest signed gap was -2.22e-16 s. The 1e-8
+  maxima 2.11e-15, 8.89e-16, 0.007689, 2.65e-14 and 0 respectively
+  (rounded up). The smallest signed gap was 0 s. The 1e-8
   regression budgets at unit scale allow solver variation while resolving
   the smallest tested misalignment. A nonuniform moving-start case,
   invalid grids, nonfinite limits, unreachable speed and adjacent stops
@@ -191,7 +201,7 @@ The continuous formula compares V with √L √a to avoid squaring V.
 
 Scaled rows list L, minimum interval, a, V, computed and envelope seconds,
 and max relative interior error. The eight cases include two irregular grids,
-a small path and a tight speed cap. Max relative node error was 1.06e-14.
+a small path and a tight speed cap. Max relative node error was 2.67e-15.
 The largest absolute time difference was 1.14e-13 s. Boundary and invalid
 input checks are in test_scales.py.
 
@@ -213,3 +223,49 @@ including μ=1e155. With k=2, m=7 (four acceleration rows, positivity
 and two caps). The test uses diameter min(p,1) and checks the gap
 with the corresponding residual allowance. These samples provide no
 uniform error bound for arbitrary scales or cap multiplicities.
+
+### Neon R1 replication on 5a3f868
+
+Run the full suite above or `python3 -B -m unittest -v test_neon`.
+For the earlier version create a temporary directory, place test_neon.py
+there with reference.py and test_scales.py from `git show 5a3f868:<file>`,
+and run the latter command there. The original review targeted 2c9e143.
+On 5a3f868 all five D1 cases and the first two D2 cases already passed.
+The 1e-6 switch refinement failed the independent check with relative node
+error 4e-6. The 1e-9 m/s start failed SLSQP because interpolating squared
+speeds alone initialized free nodes near zero. D3–D5 already gave resolved
+slack diagnostics or explicit scale rejection, correct extreme continuous
+times, and invalid-input errors. D6 is addressed in CP-1 and CP-2 above.
+
+The seed now adds a triangular lift to the affine interpolant with half
+the unused slope budget, then clips at the speed cap. This preserves
+the endpoints and acceleration bound. Tightening normalized ftol from
+1e-12 to 1e-14 resolved the 1e-6 case. Even so, a central node between
+two tiny stages has very little weight in total time. At 1e-7 and 1e-8
+the first solve still missed that node. If validation fails, solve again
+from the seed maximizing the sum of scaled free nodes with the same
+constraints. The attainable greatest vector proved above uniquely
+maximizes this sum since every weight is positive. This fallback applies
+only to this scalar model. Both solves must independently pass the same
+checks before their output can be used. Neither receives the envelope
+as input.
+
+* neon rows report L, minimum step, a, V, start speed, time, absolute
+  time error versus discrete envelope (s), maximum relative interior
+  squared-speed error and relative acceleration excess. Across eleven
+  cases maxima were 1.43e-14 s, 1.12e-15 and 5.56e-11. The 21-node
+  V=.01 case took 110 s. Four refined grids took 2 s to roundoff.
+  Separate asymmetric tests include either, both or neither of the two
+  trapezoid switches at .125 and .875 m.
+* objective rows report p, μ, k and absolute errors in z, dz/dp and
+  dT/dp. A 75-digit Decimal golden-section search minimizes the log
+  objective directly for 145 iterations at p and p±1e-13. Maxima over
+  six cases were 1.12e-16, 6.78e-20 and 2.23e-16 respectively.
+* near rows report p, μ, relative z and dz/dp errors, retained and
+  reconstructed absolute residuals divided by the sum of absolute
+  stationarity terms at rounded z, and relative H error. Maxima versus
+  Decimal were 2.23e-16, 2.23e-16 and 3.34e-15 for z, dz/dp and H.
+  Retained residual ratios reached 7.23e-16. Reconstructing the slack
+  gave up to 0.14933 at p=1, μ=1e-16. The returned diagnostics cannot
+  certify that rounded iterate. Extreme inputs with unresolved roots,
+  curvature overflow or sensitivity underflow are rejected in the tests.

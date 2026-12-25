@@ -98,9 +98,12 @@ def solve(grid, acceleration, speed, start=0., end=0.):
     row_scale = np.maximum(abs(delta).max(axis=1), limits)
     rows = LinearConstraint(delta/row_scale[:, None], (-limits-shift)/row_scale,
                             (limits-shift)/row_scale)
-    initial = np.interp(grid[1:-1], grid[[0, -1]], fixed[[0, -1]])/scale
-    if start == end == 0:
-        initial.fill(.25)
+    # Lift the interpolant with a tent using half the remaining slope
+    # budget. Clipping to a constant cap preserves its Lipschitz bound.
+    base = np.interp(grid[1:-1], grid[[0, -1]], fixed[[0, -1]])
+    reserve = budget - abs(right-left)
+    lift = .5*reserve*(distance/(grid[-1]-grid[0]))
+    initial = np.minimum(base+lift, cap)/scale
     unit = duration(np.r_[left, scale, right], h)
 
     def objective(z):
@@ -113,20 +116,26 @@ def solve(grid, acceleration, speed, start=0., end=0.):
 
     # The optimum has positive interior nodes. Exclude the singular
     # derivative at zero and independently reject any floor-induced bias.
-    result = minimize(objective, initial, method="SLSQP", jac=True,
-                      bounds=Bounds(np.finfo(float).eps, cap/scale), constraints=[rows],
-                      options={"ftol": 1e-12, "maxiter": 500})
-    x = np.r_[left, result.x*scale, right]
     # Independent upper bounds from integrating each acceleration limit.
     # Their pointwise minimum is attainable for this scalar model.
     envelope = np.minimum(cap, np.minimum(left+2*acceleration*(grid-grid[0]),
                                          right+2*acceleration*(grid[-1]-grid)))
-    error = max(abs(x[1:-1]/envelope[1:-1]-1))
-    violation = max(max(abs(np.diff(x))/limits)-1, max(x)/cap-1, 0.)
-    if (not result.success or not np.isfinite([error, violation, result.fun]).all()
-            or error > 1e-8 or violation > 1e-8):
-        raise RuntimeError(f"{result.message}, relative error {error}, violation {violation}")
-    return x, duration(x, h)
+    def monotone_objective(z):
+        # A greatest feasible vector exists here, so maximizing any strictly
+        # positive weighted sum selects that same vector even on tiny stages.
+        return -z.sum(), -np.ones_like(z)
+
+    for cost in (objective, monotone_objective):
+        result = minimize(cost, initial, method="SLSQP", jac=True,
+                          bounds=Bounds(np.finfo(float).eps, cap/scale), constraints=[rows],
+                          options={"ftol": 1e-14, "maxiter": 500})
+        x = np.r_[left, result.x*scale, right]
+        error = np.max(abs(x[1:-1]/envelope[1:-1]-1))
+        violation = max(np.max(abs(np.diff(x))/limits)-1, max(x)/cap-1, 0.)
+        if (result.success and np.isfinite([error, violation, result.fun]).all()
+                and error <= 1e-8 and violation <= 1e-8):
+            return x, duration(x, h)
+    raise RuntimeError(f"{result.message}, relative error {error}, violation {violation}")
 
 
 def barrier(p, mu, copies=1):
