@@ -62,6 +62,16 @@ impl Row {
 
 /// Constraints for one sampled pose. Torque rows are optional.
 pub fn rows(joints: &[Joint], torques: &[Torque]) -> Result<Vec<Row>, Error> {
+    node_rows(joints, torques, false)
+}
+
+/// A locked stop has identically zero velocity. Retain its acceleration
+/// and effort rows, including any touching constants.
+pub(crate) fn node_rows(
+    joints: &[Joint],
+    torques: &[Torque],
+    stop: bool,
+) -> Result<Vec<Row>, Error> {
     if joints.is_empty() {
         return Err(Error::InvalidInput);
     }
@@ -69,7 +79,7 @@ pub fn rows(joints: &[Joint], torques: &[Torque]) -> Result<Vec<Row>, Error> {
     for &j in joints {
         j.velocity.validate()?;
         let acceleration = Row::new(j.tangent, j.curvature, j.acceleration)?;
-        if j.tangent == 0. {
+        if stop || j.tangent == 0. {
             if !j.velocity.contains(0.) {
                 return Err(Error::Infeasible);
             }
