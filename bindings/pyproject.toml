@@ -14,3 +14,4 @@ python-source = "python"
 
 [project.optional-dependencies]
 torch = ["torch>=2.2"]
+jax = ["jax==0.12.2"]

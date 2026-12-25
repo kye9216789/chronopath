@@ -91,3 +91,68 @@ normalized directions per h, fresh forward loss differences at
 tensor time gradients differed from CPU FP64 by at most 6.38e-8 on
 the two-stage fixture. Strided batch isolation, mutation, invalid
 device/dtype, loose tolerance and higher-order rejection were tested.
+
+## CP-24 JAX
+
+Using the CP-22 environment and wheel, run
+
+```sh
+uv pip install --python "$d/env/bin/python" torch==2.16.0 jax==0.12.2
+python -I -m pytest -qs "$root/bindings/tests"
+python -I "$root/bindings/transforms.py"
+```
+
+chronopath.jax.solve(spec,p) expects a static Problem and CPU JAX
+arrays. Enable jax_enable_x64 explicitly for CPU FP64. Metal requires
+float32 and a Metal wheel. JAX and jaxlib 0.12.2 were tested on one CPU
+device. The pinned extension primitives lower to pure_callback, staging
+inputs and outputs on the host. A Metal callback uses the same explicit
+native batch dispatch as CP-22. JIT compiles surrounding JAX operations,
+not the Rust solver. Batch rules flatten mapped dimensions for a single
+native call. JVP and transpose callbacks request actual Rust products.
+There is no trace through Newton iterations. Changing the static topology
+or μ requires a separate trace. Dynamic shapes, accelerator-side JAX
+lowerings, sharding, higher orders and other JAX versions are unsupported.
+
+A failed lane returns NaNs in the forward or derivative that failed.
+solve_with_status returns the forward finiteness mask. Check product
+finiteness separately, including before reducing across mixed batches.
+Use Problem.solve for detailed status and diagnostics. Passing a loose
+forward tolerance can yield finite values and a rejected derivative.
+The JAX adapter deliberately leaves failed gradient lanes as NaNs.
+
+The installed wheel passed eager and jitted JVP and VJP, jit(vmap(grad)),
+vmap(jit(grad)), jit(grad(sum(vmap))), batched JVP, nested vmap and
+jitted jacfwd/jacrev. Hessian, dtype and shape negative controls passed.
+Seed 2401, five normalized directions, fresh CPU solves on both sides
+gave these maximum absolute discrepancies against the transformed
+products for the same coupled input and scalar loss as CP-23.
+
+| h | JVP | scalar loss |
+|---|---:|---:|
+| 1e-3 | 3.513e-6 | 3.581e-6 |
+| 1e-4 | 3.513e-8 | 3.581e-8 |
+| 1e-5 | 3.502e-10 | 3.209e-10 |
+| 1e-6 | 2.505e-10 | 2.437e-10 |
+
+The independent scalar stationarity check had errors below 1e-14
+in both dx and dT. The jitted native Metal time pullback differed by
+6.38e-8 or less from CPU FP64. These are sampled errors.
+
+### Final clean-install records
+
+Final wheel SHA256 values for this local build (wheel metadata can vary
+across rebuilds). Both loaded extension hashes remained those in CP-22.
+
+- CPU 680ca6ff42ebd020346c891b21e5b6f9b5efb38902990e667feede14766e73f1
+- Metal d668926a37cd896a1cb8599ed25f9c5c68081ab3fbf11a4d67efd3dd4e27e1a9
+
+Fresh CPython 3.12.9 environments outside the repository gave 4 passes
+and 2 optional module skips without Torch/JAX, 13 passes with both
+frameworks and Metal. Both examples ran, with identical Torch and JAX
+time gradients. Standard Rust checks passed 60 default and 65 Metal
+tests (Metal debug and release). Both crates passed strict clippy.
+The 17 Phase 0 tests and previous TOPPRA, LP, LDLT, barrier, sensitivity
+and dynamics reference checks reproduced their results. No new GPU
+throughput measurements were taken. Host copies, native re-solves and
+Metal pipeline creation are included in binding calls.
