@@ -19,3 +19,4 @@ pub mod grid;
 pub mod interior;
 pub mod ldlt;
 pub mod reachability;
+pub mod validation;
