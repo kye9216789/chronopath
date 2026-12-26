@@ -349,7 +349,8 @@ def test_graph_layout_lifetime(dtype):
             assert ref() is None
 
 
-def test_graph_fork_join_layout_lifetime():
+@pytest.mark.parametrize("dtype", ["f", "d"])
+def test_graph_fork_join_layout_lifetime(dtype):
     spec_old, row_old = chain(6)
     spec_active, row_active = chain(10, k=3)
     s1 = torch.cuda.Stream()
@@ -357,8 +358,9 @@ def test_graph_fork_join_layout_lifetime():
     ev_fork = torch.cuda.Event()
     ev_join = torch.cuda.Event()
     with torch.inference_mode():
-        p_old = parameter(row_old)
-        p_active = parameter(np.tile(row_active, (4, 1)))
+        p_old = parameter(row_old.astype(dtype))
+        p_active = parameter(np.tile(row_active.astype(dtype), (4, 1)))
+        s2.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s2):
             ct.solve(spec_old, p_old)
             ct.solve(spec_active, p_active)
@@ -388,6 +390,7 @@ def test_graph_fork_join_layout_lifetime():
         for scale in (0.9, 1.2, 1.05):
             p_active[:, 3::4].mul_(scale)
             g_active.replay()
+            s1.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(s1):
                 expected = ct.solve(spec_active, p_active)
             s1.synchronize()
