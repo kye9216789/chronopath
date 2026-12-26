@@ -535,23 +535,47 @@ fn constant_rows_keep_mixed_partials_and_reject_nonpositive_slack() {
 #[test]
 fn alternating_precision_primary_context() {
     let g = grid(8, 1.);
-    let fp32 = || {
-        let gpu = Cuda::new().unwrap();
-        let batch = gpu.solve(std::slice::from_ref(&g), &[0.02]).unwrap();
-        let y = batch.results()[0].as_ref().unwrap();
+    let d = [Parameters {
+        fixed: vec![0.; 9],
+        rows: vec![[0.1, 0.2, -0.3, 0.4]; 8],
+    }];
+    let w = [Profile {
+        x: vec![0.3; 9],
+        u: vec![0.1; 8],
+        seconds: 1.4,
+    }];
+    let bits = |y: &Forward, j: Products<Profile>, v: Products<Parameters>| {
         y.x.iter()
             .chain([&y.seconds, &y.residual, &y.device_residual])
-            .map(|x| x.to_bits())
+            .copied()
+            .chain(flat(j.results[0].as_ref().unwrap()))
+            .chain(params(v.results[0].as_ref().unwrap()))
+            .map(f64::to_bits)
             .collect::<Vec<_>>()
     };
+    let fp32 = || {
+        let batch = Cuda::new()
+            .unwrap()
+            .solve(std::slice::from_ref(&g), &[0.02])
+            .unwrap();
+        bits(
+            batch.results()[0].as_ref().unwrap(),
+            batch.jvp(&d).unwrap(),
+            batch.vjp(&w).unwrap(),
+        )
+    };
     let fp64 = || {
-        CudaF64::new()
-            .unwrap()
-            .phase_one(std::slice::from_ref(&g))
-            .unwrap()
-            .pop()
-            .unwrap()
-            .unwrap()
+        let gpu = CudaF64::new().unwrap();
+        let batch = gpu.solve_f64(std::slice::from_ref(&g), &[0.02]).unwrap();
+        let seed = gpu.phase_one(std::slice::from_ref(&g)).unwrap();
+        (
+            seed,
+            bits(
+                batch.results()[0].as_ref().unwrap(),
+                batch.jvp_f64(&d).unwrap(),
+                batch.vjp_f64(&w).unwrap(),
+            ),
+        )
     };
     let single = fp32();
     let double = fp64();
@@ -565,7 +589,7 @@ fn alternating_precision_primary_context() {
     };
     alternate();
     std::thread::scope(|scope| {
-        for _ in 0..4 {
+        for _ in 0..8 {
             scope.spawn(alternate);
         }
     });
@@ -738,4 +762,665 @@ fn phase_one_f64_cancellation() {
     let x = result[2].as_ref().unwrap();
     let value = rational(x[1]) - rational(x[0]) + rational(1f64.next_up()) * rational(x[0]);
     assert!(rational(1.) < value && value < rational(2.));
+}
+
+fn graded_f64(n: usize, k: usize) -> Grid {
+    let nodes: Vec<_> = (0..=n)
+        .map(|i| {
+            let x = i as f64 / n as f64;
+            x * (0.65 + 0.35 * x)
+        })
+        .collect();
+    let mut fixed = vec![None; n + 1];
+    fixed[0] = Some(0.);
+    fixed[n] = Some(0.);
+    let mut g = Grid::new(&nodes, &fixed).unwrap();
+    for i in 0..n {
+        for j in 0..k {
+            let (a, b) = match j {
+                0 => (1., 0.),
+                1 => (0.4, 0.25),
+                _ => (0., 0.),
+            };
+            g.add(
+                i,
+                Right,
+                Row::new(a, b, Bounds::new(-1., 1.).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    g
+}
+
+fn cancellation_f64() -> Grid {
+    let ds = 0.1;
+    let mut g = Grid::new(
+        &[0., ds, 2. * ds, 3. * ds],
+        &[Some(0.), None, None, Some(0.)],
+    )
+    .unwrap();
+    let small = 2f64.powi(-12);
+    for (i, end, a, b, limit) in [
+        (0, Left, 2. * ds, 0., small),
+        (1, Right, 1., -5., 20. * small),
+        (2, Left, 2. * ds, 0., 2f64.powi(15)),
+    ] {
+        g.add(
+            i,
+            end,
+            Row::new(a, b, Bounds::new(-limit, limit).unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+    g
+}
+
+fn max_scaled_error(a: impl Iterator<Item = f64>, b: impl Iterator<Item = f64>) -> f64 {
+    a.zip(b)
+        .map(|(x, y)| {
+            assert!(x.is_finite() && y.is_finite());
+            (x - y).abs() / (1. + y.abs())
+        })
+        .fold(0., f64::max)
+}
+
+#[test]
+fn fp64_sweep() {
+    let gpu = CudaF64::new().unwrap();
+    for mu in [4e-3, 1e-3, 1e-6] {
+        for n in [2, 8, 32, 128, 512] {
+            let k = if n <= 32 { 64 } else { 2 };
+            for (kind, g) in [("uniform", grid(n, 1.)), ("graded", graded_f64(n, k))] {
+                compare_fp64(&gpu, &g, mu, n, kind);
+            }
+        }
+        compare_fp64(&gpu, &cancellation_f64(), mu, 3, "cp39");
+    }
+}
+
+fn compare_fp64(gpu: &CudaF64, g: &Grid, mu: f64, n: usize, kind: &str) {
+    let batch = gpu.solve_f64(std::slice::from_ref(g), &[mu]).unwrap();
+    let options = Options {
+        mu,
+        tolerance: 2f64.powi(-45),
+        ..Options::default()
+    };
+    let cpu = g.barrier(options);
+    let got = &batch.results()[0];
+    println!(
+        "case {kind} n={n} mu={mu:e} cpu={:?} gpu={:?}",
+        cpu.as_ref().map(|p| (p.status, p.scaled_residual)),
+        got.as_ref().map(|p| p.residual)
+    );
+    let y = got.as_ref().unwrap();
+    let cpu = cpu.unwrap();
+    let dx = max_scaled_error(y.x.iter().copied(), cpu.x.iter().copied());
+    let dt = (y.seconds - cpu.seconds).abs();
+    let lin = g
+        .linearize(Options {
+            tolerance: cpu.scaled_residual.max(options.tolerance).min(1e-9),
+            ..options
+        })
+        .unwrap();
+    let mut d = lin.zeros();
+    d.rows.fill([0.1, 0.2, -0.3, 0.4]);
+    let w = Profile {
+        x: vec![0.3; n + 1],
+        u: vec![0.1; n],
+        seconds: 1.4,
+    };
+    let j = batch.jvp_f64(std::slice::from_ref(&d)).unwrap();
+    let v = batch.vjp_f64(std::slice::from_ref(&w)).unwrap();
+    let dj = max_scaled_error(
+        flat(j.results[0].as_ref().unwrap()),
+        flat(&lin.jvp(&d).unwrap()),
+    );
+    let dv = max_scaled_error(
+        params(v.results[0].as_ref().unwrap()),
+        params(&lin.vjp(&w).unwrap()),
+    );
+    println!(
+        "errors {kind} {n} {mu:e} {dx:e} {dt:e} {dj:e} {dv:e} {:e} {:e} {:e}",
+        y.residual,
+        y.device_residual,
+        lin.condition()
+    );
+    assert!(dx < 1e-12 && dt < 1e-12 && dv < 2e-11);
+    assert!(dj < if n >= 128 { 5e-11 } else { 1e-11 });
+    assert!(y.residual <= 1e-9 && (y.device_residual - y.residual).abs() < 1e-13);
+}
+
+#[test]
+fn fp64_restart_at_target() {
+    let span = 2f64.powi(-506);
+    let hi = 2f64.powi(-10);
+    let mu = 2f64.powi(-20);
+    let mut g = Grid::new(&[0., span, 2. * span], &[Some(0.), None, Some(0.)]).unwrap();
+    for i in 0..2 {
+        g.add(
+            i,
+            Left,
+            Row::new(1., 0., Bounds::new(-hi, hi).unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+    let cpu = g
+        .linearize(Options {
+            mu,
+            ..Options::default()
+        })
+        .unwrap();
+    let mut d = cpu.zeros();
+    d.rows[0][3] = 1.;
+    let gpu = CudaF64::new().unwrap();
+    let batch = gpu.solve_f64(&[g.clone(), g], &[mu, 0.02]).unwrap();
+    assert!(matches!(batch.results()[1], Err(Error::Numerical)));
+    let j = batch.jvp_f64(&[d.clone(), d.clone()]).unwrap();
+    let x = j.results[0].as_ref().unwrap().x[1];
+    assert!((x / cpu.jvp(&d).unwrap().x[1] - 1.).abs() < 1e-10);
+    assert!(matches!(j.results[1], Err(Error::Numerical)));
+}
+
+#[test]
+fn fp64_phase_rejects_equal_subnormal_free_nodes() {
+    let mut g = Grid::new(&[0., 0.5], &[None, None]).unwrap();
+    for end in [Left, Right] {
+        g.add(
+            0,
+            end,
+            Row::new(
+                0.,
+                2f64.powi(1000),
+                Bounds::new(0., 2f64.powi(-50)).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        CudaF64::new().unwrap().phase_one(&[g]).unwrap(),
+        vec![Err(chronopath::interior::PhaseFailure::Unresolved)]
+    );
+}
+
+#[test]
+fn fp64_rejection_gates() {
+    let make = |lo, hi, limit: f64| {
+        let mut g = Grid::new(&[0., 0.5], &[None, None]).unwrap();
+        for end in [Left, Right] {
+            g.add(
+                0,
+                end,
+                Row::new(0., 1., Bounds::new(lo, hi).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        g.add(
+            0,
+            Left,
+            Row::new(1., 0., Bounds::new(-limit, limit).unwrap()).unwrap(),
+        )
+        .unwrap();
+        g
+    };
+    let grids = [
+        make(0., 2., 1.),
+        make(1., 1f64.next_up(), 1.),
+        make(0., 2., 1e-8),
+        make(0., 2., 1.),
+        make(0., 2., 1.),
+    ];
+    let gpu = CudaF64::new().unwrap();
+    let batch = gpu
+        .solve_f64(&grids, &[1e-3, 1e-3, 1e-3, f64::NAN, 1e-25])
+        .unwrap();
+    println!("gates {:?}", batch.results());
+    let mut d = vec![
+        Parameters {
+            fixed: vec![0.; 2],
+            rows: vec![[0.1, 0.2, -0.3, 0.4]; 3]
+        };
+        5
+    ];
+    let mut w = vec![
+        Profile {
+            x: vec![0.3; 2],
+            u: vec![0.1],
+            seconds: 1.4
+        };
+        5
+    ];
+    let j = batch.jvp_f64(&d).unwrap();
+    let v = batch.vjp_f64(&w).unwrap();
+    assert!(batch.results()[0].is_ok() && j.results[0].is_ok() && v.results[0].is_ok());
+    for (i, err) in [
+        (1, Error::PrecisionLimit),
+        (2, Error::IllConditioned),
+        (3, Error::Unsupported),
+        (4, Error::PrecisionLimit),
+    ] {
+        assert_eq!(batch.results()[i].as_ref().unwrap_err(), &err);
+        assert_eq!(j.results[i].as_ref().unwrap_err(), &err);
+        assert_eq!(v.results[i].as_ref().unwrap_err(), &err);
+    }
+    d[0].rows[0][2] = f64::NAN;
+    w[0].seconds = f64::INFINITY;
+    assert!(batch.jvp_f64(&d).unwrap().results[0].is_err());
+    assert!(batch.vjp_f64(&w).unwrap().results[0].is_err());
+    assert!(matches!(batch.jvp_f64(&[]), Err(Error::Shape)));
+}
+
+#[test]
+fn fp64_decimal_central_differences() {
+    let mut g = Grid::new(&[0., 0.5], &[Some(0.25), None]).unwrap();
+    g.add(
+        0,
+        Right,
+        Row::new(1., 0.5, Bounds::new(-1., 1.25).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let batch = CudaF64::new().unwrap().solve_f64(&[g], &[1e-3]).unwrap();
+    let d = Parameters {
+        fixed: vec![0.25, 0.],
+        rows: vec![[0.25, -0.5, 0.25, 0.5]],
+    };
+    let w = Profile {
+        x: vec![0.3, -0.1],
+        u: vec![-0.5],
+        seconds: 1.4,
+    };
+    let j = batch.jvp_f64(&[d]).unwrap();
+    let v = batch.vjp_f64(&[w]).unwrap();
+    let expected_j = [
+        0.25,
+        0.7032104558863959,
+        0.4532104558863958,
+        -0.2685241820554764,
+    ];
+    let expected_v = [
+        -0.4240722621628997,
+        0.,
+        0.454003125552728,
+        0.605340172496966,
+        -5.343519990842471e-6,
+        -0.6053428442569615,
+    ];
+    let dj = max_scaled_error(flat(j.results[0].as_ref().unwrap()), expected_j.into_iter());
+    let dv = max_scaled_error(
+        params(v.results[0].as_ref().unwrap()),
+        expected_v.into_iter(),
+    );
+    println!("decimal fd {dj:e} {dv:e}");
+    assert!(dj < 1e-13 && dv < 1e-13);
+}
+
+#[test]
+fn fp64_full_row_capacity() {
+    let gpu = CudaF64::new().unwrap();
+    let g = graded_f64(512, 64);
+    let y = gpu.solve_f64(&[g], &[1e-3]).unwrap();
+    let p = y.results()[0].as_ref().unwrap();
+    assert!(p.residual <= 1e-9);
+    let d = Parameters {
+        fixed: vec![0.; 513],
+        rows: vec![[0.; 4]; 512 * 64],
+    };
+    let j = y.jvp_f64(&[d]).unwrap();
+    assert!(flat(j.results[0].as_ref().unwrap()).all(|v| v == 0.));
+    assert_eq!(
+        ParamsF64::forward(65536, 513, 512 * 64),
+        Err(Error::Allocation)
+    );
+}
+
+#[test]
+fn fp64_equivalent_row_scaling() {
+    let scales = [1., 2f64.powi(-600), 2f64.powi(600)];
+    let grids = scales.map(|scale| {
+        let mut g = Grid::new(&[0., 0.5, 1.], &[Some(0.), None, Some(0.)]).unwrap();
+        for i in 0..2 {
+            g.add(
+                i,
+                Left,
+                Row::new(scale, 0., Bounds::new(-scale, scale).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        g
+    });
+    let batch = CudaF64::new()
+        .unwrap()
+        .solve_f64(&grids, &[1e-3; 3])
+        .unwrap();
+    let d = scales.map(|scale| Parameters {
+        fixed: vec![0.; 3],
+        rows: vec![[0., 0., 0., scale], [0.; 4]],
+    });
+    let w = Profile {
+        x: vec![0., 1., 0.],
+        u: vec![0.; 2],
+        seconds: 0.,
+    };
+    let j = batch.jvp_f64(&d).unwrap();
+    let v = batch.vjp_f64(&[w.clone(), w.clone(), w]).unwrap();
+    let reference = grids[0]
+        .linearize(Options::default())
+        .unwrap()
+        .jvp(&d[0])
+        .unwrap()
+        .x[1];
+    for (i, scale) in scales.into_iter().enumerate() {
+        assert!((j.results[i].as_ref().unwrap().x[1] - reference).abs() < 1e-11);
+        assert!((v.results[i].as_ref().unwrap().rows[0][3] * scale - reference).abs() < 1e-11);
+    }
+}
+
+fn cancellation_residual(x: f64, width: f64, mu: f64) -> f64 {
+    use num_traits::{Signed, ToPrimitive};
+    let mut speed = rational(x.sqrt());
+    let x = rational(x);
+    speed = (&speed + &x / &speed) / rational(2.);
+    let span = rational(0.2);
+    let c = rational(5.) - rational(1.) / &span;
+    let value = &c * &x;
+    let mu = rational(mu);
+    let terms = [
+        -span / (rational(2.) * &x * speed),
+        -&mu / &x,
+        -&mu / (rational(1.) + &x),
+        &mu / (rational(1.) - &x),
+        -&mu * &c / (rational(width) + &value),
+        &mu * &c / (rational(width) - &value),
+    ];
+    let sum: num_rational::BigRational = terms.iter().sum();
+    let scale: num_rational::BigRational = terms.iter().map(Signed::abs).sum();
+    (sum.abs() / scale).to_f64().unwrap()
+}
+
+#[test]
+fn fp64_cancelling_slacks_match_rational_gradient_and_decimal_differences() {
+    let gpu = CudaF64::new().unwrap();
+    let widths = [10., 37., 99., 300.].map(|i| i * 1e-16);
+    let grids = widths.map(|w| {
+        let mut g = Grid::new(&[0., 0.1, 0.6], &[None, Some(0.), Some(1.)]).unwrap();
+        for (a, b, limit) in [(0., 1., 1.), (1., 5., w)] {
+            g.add(
+                0,
+                Left,
+                Row::new(a, b, Bounds::new(-limit, limit).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        g
+    });
+    let direction = Parameters {
+        fixed: vec![0.; 3],
+        rows: vec![[0.; 4], [0., 1., 0., 0.]],
+    };
+    let loss = Profile {
+        x: vec![1., 0., 0.],
+        u: vec![0.; 2],
+        seconds: 0.,
+    };
+    for (mu, decimal_fd) in [
+        (
+            4e-3,
+            [
+                -1522844624004.915,
+                -96005217299.5606,
+                -13281745366.45166,
+                -1444378320.828882,
+            ],
+        ),
+        (
+            1e-3,
+            [
+                -119916478305.2128,
+                -7547534176.945327,
+                -1044054333.120476,
+                -113538420.48148428,
+            ],
+        ),
+        (
+            1e-6,
+            [
+                -130318.15392349307,
+                -8201.087549201136,
+                -1134.4514581353747,
+                -123.36874814968478,
+            ],
+        ),
+    ] {
+        let batch = gpu.solve_f64(&grids, &[mu; 4]).unwrap();
+        let j = batch.jvp_f64(&vec![direction.clone(); 4]).unwrap();
+        let v = batch.vjp_f64(&vec![loss.clone(); 4]).unwrap();
+        for (i, &w) in widths.iter().enumerate() {
+            let p = batch.results()[i].as_ref().unwrap();
+            let residual = cancellation_residual(p.x[0], w, mu);
+            assert!(residual <= 1e-9, "{mu} {w} {residual}");
+            assert!((p.residual - residual).abs() < 1e-14);
+            assert!((p.device_residual - residual).abs() < 1e-14);
+            for d in [
+                j.results[i].as_ref().unwrap().x[0],
+                v.results[i].as_ref().unwrap().rows[1][1],
+            ] {
+                assert!((d / decimal_fd[i] - 1.).abs() < 5e-11, "{mu} {w} {d}");
+            }
+        }
+    }
+}
+
+struct ScalarCase<'a> {
+    span: f64,
+    free: usize,
+    fixed: f64,
+    right: bool,
+    rows: &'a [[f64; 4]],
+    tangent: &'a [[f64; 4]],
+}
+
+impl ScalarCase<'_> {
+    fn check(&self, root: f64, derivative: f64, allow_limit: bool) {
+        let mut fixed = [Some(self.fixed); 2];
+        fixed[self.free] = None;
+        let mut grid = Grid::new(&[0., self.span / 2.], &fixed).unwrap();
+        for &[a, b, lo, hi] in self.rows {
+            grid.add(
+                0,
+                if self.right { Right } else { Left },
+                Row::new(a, b, Bounds::new(lo, hi).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        let batch = CudaF64::new().unwrap().solve_f64(&[grid], &[1e-3]).unwrap();
+        let jvp = batch
+            .jvp_f64(&[Parameters {
+                fixed: vec![0.; 2],
+                rows: self.tangent.to_vec(),
+            }])
+            .unwrap();
+        let stream = self.stream_result();
+        match &batch.results()[0] {
+            Ok(y) => {
+                let dx = jvp.results[0].as_ref().unwrap().x[self.free];
+                assert_eq!(stream, Some((y.x[self.free], dx)));
+                assert!((y.x[self.free] - root).abs() < 1e-14);
+                assert!((dx - derivative).abs() < 1e-13, "{dx} {derivative}");
+            }
+            Err(Error::PrecisionLimit) if allow_limit => {
+                assert_eq!(stream, None);
+                assert!(matches!(jvp.results[0], Err(Error::PrecisionLimit)));
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    fn stream_result(&self) -> Option<(f64, f64)> {
+        use std::ffi::{c_char, c_void};
+        use std::ptr::{from_mut, null_mut};
+        type Handle = *mut c_void;
+        #[link(name = "dl")]
+        unsafe extern "C" {
+            fn dlopen(name: *const c_char, flags: i32) -> Handle;
+            fn dlsym(lib: Handle, name: *const c_char) -> Handle;
+            fn dlclose(lib: Handle) -> i32;
+        }
+        let m = self.rows.len();
+        let mut dims = ParamsF64::forward(1, 2, m).unwrap();
+        let mut prod = ParamsF64::products(1, 2, m).unwrap();
+        let mut data = vec![f64::NAN; dims.stride as usize];
+        let input = data.len();
+        let mut kind = [-1.; 2];
+        kind[self.free] = 0.;
+        if self.fixed != 0. {
+            kind[1 - self.free] = 1.;
+            data.push(self.fixed);
+        }
+        let count = data.len() - input;
+        data.extend(self.rows.as_flattened());
+        let layout = data.len();
+        data.extend([
+            1e-3,
+            (layout - input) as f64,
+            count as f64,
+            kind[0],
+            self.span,
+            0.,
+            kind[1],
+            0.,
+            m as f64,
+        ]);
+        data.extend(std::iter::repeat_n(f64::from(self.right), m));
+        let result = data.len();
+        let jvp = result + dims.width as usize;
+        let profile = jvp + prod.width as usize;
+        let mask = profile + 4;
+        data.resize(mask + 1, 0.);
+        data[jvp] = 1.;
+        data[jvp + 3..jvp + 3 + 4 * m].copy_from_slice(self.tangent.as_flattened());
+        let bytes = std::mem::size_of_val(data.as_slice());
+        unsafe {
+            let lib = dlopen(c"libcuda.so.1".as_ptr(), 2);
+            assert!(!lib.is_null());
+            macro_rules! call {
+                ($name:ident, ($($ty:ty),+), $($arg:expr),+) => {{
+                    let name = concat!(stringify!($name), "\0");
+                    let symbol = dlsym(lib, name.as_ptr().cast());
+                    assert!(!symbol.is_null());
+                    let function = std::mem::transmute::<Handle, unsafe extern "C" fn($($ty),+) -> i32>(symbol);
+                    assert_eq!(function($($arg),+), 0, stringify!($name));
+                }};
+            }
+            let mut ctx = null_mut();
+            let mut stream = null_mut();
+            let mut base = 0usize;
+            call!(cuDevicePrimaryCtxRetain, (*mut Handle, i32), &mut ctx, 0);
+            call!(cuCtxPushCurrent_v2, (Handle), ctx);
+            call!(cuStreamCreate, (*mut Handle, u32), &mut stream, 1);
+            let gpu = CudaF64::for_stream(stream, 0).unwrap();
+            call!(cuMemAlloc_v2, (*mut usize, usize), &mut base, bytes);
+            call!(
+                cuMemcpyHtoD_v2,
+                (usize, *const c_void, usize),
+                base,
+                data.as_ptr().cast(),
+                bytes
+            );
+            call!(cuStreamSynchronize, (Handle), null_mut());
+            let mut ptrs =
+                [0, input, layout, result, jvp, profile, mask].map(|i| base + i * size_of::<f64>());
+            let [s, p, l, o, j, y, ok] = ptrs.each_mut().map(|x| from_mut(x).cast());
+            let f = from_mut(&mut dims).cast();
+            let launch = |kernel, args: &mut [Handle]| gpu.launch(kernel, 1, stream, args).unwrap();
+            launch(Kernel::PackSmall, &mut [s, p, l, f]);
+            launch(Kernel::Forward, &mut [s, o, f]);
+            launch(Kernel::UnpackForward, &mut [y, ok, o, p, l, f, s]);
+            launch(Kernel::Products, &mut [s, j, from_mut(&mut prod).cast()]);
+            call!(cuStreamSynchronize, (Handle), stream);
+            call!(
+                cuMemcpyDtoH_v2,
+                (Handle, usize, usize),
+                data.as_mut_ptr().cast(),
+                base,
+                bytes
+            );
+            call!(cuMemFree_v2, (usize), base);
+            call!(cuStreamDestroy_v2, (Handle), stream);
+            call!(cuCtxPopCurrent_v2, (*mut Handle), &mut ctx);
+            call!(cuDevicePrimaryCtxRelease_v2, (i32), 0);
+            assert_eq!(dlclose(lib), 0);
+        }
+        if data[mask].to_ne_bytes()[0] == 1 {
+            assert_eq!(data[jvp], 1.);
+            Some((data[profile + self.free], data[profile - 4 + self.free]))
+        } else {
+            assert_eq!(data[result], 5.);
+            assert!(
+                data[..input]
+                    .iter()
+                    .chain(&data[jvp..profile])
+                    .all(|&x| x == 0.)
+            );
+            assert!(data[profile..mask].iter().all(|x| x.is_nan()));
+            None
+        }
+    }
+}
+
+#[test]
+fn fp64_tiny_span_coefficients_match_decimal_roots_and_differences() {
+    for (base, root, dx) in [
+        (1., 0.05773502691896258, 0.6220084679281462),
+        (1.2, 0.05773344545531706, 0.6219619183911799),
+        (1.7, 0.05772753472101222, 0.6217879192611995),
+    ] {
+        for exponent in [-1019, -1018, -1010, -970] {
+            let span = base * 2f64.powi(exponent);
+            for right in [false, true] {
+                let a = if right { -0.3 * span } else { 0.3 * span };
+                ScalarCase {
+                    span,
+                    free: usize::from(right),
+                    fixed: 0.,
+                    right,
+                    rows: &[[0., 1., -0.1, 0.1], [a, 0.3, -1e-16, 1e-16]],
+                    tangent: &[[0., 0., 0., 1.], [0.; 4]],
+                }
+                .check(root, dx, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn fp64_rescaling_and_nearby_directions_match_decimal_differences() {
+    for exponent in [30, 42, 48, 50] {
+        for b in [1., 2f64.powi(exponent)] {
+            let radius = b * 2f64.powi(-exponent);
+            for right in [false, true] {
+                let a = if right { -radius } else { radius };
+                let row = [a, b, b - radius, b + radius];
+                let mut upper = row;
+                upper[3] += radius / 4.;
+                let mut slope = row;
+                slope[0] *= 1.125;
+                for (direction, dx) in [
+                    (row, 0.),
+                    (upper, 0.24782421122443193),
+                    (slope, -0.12390396876745953),
+                ] {
+                    ScalarCase {
+                        span: 1.,
+                        free: usize::from(!right),
+                        fixed: 1.,
+                        right,
+                        rows: &[row],
+                        tangent: &[direction],
+                    }
+                    .check(1.9839233324267953, dx, exponent >= 48);
+                }
+            }
+        }
+    }
 }

@@ -1,6 +1,6 @@
-use super::Error;
+use super::{Error, ParamsF64};
 use crate::{
-    barrier::replay_gpu,
+    barrier::{replay_cuda_f64, replay_gpu},
     budget::Budget,
     grid::{Endpoint, Grid},
     interior::{PhaseFailure, Problem},
@@ -40,7 +40,14 @@ unsafe extern "C" {
         kernel_count: i32,
     ) -> *mut c_void;
     fn cpc_drop(p: *mut c_void);
-    fn cpc_open_f64(src: *const c_char, limit: *mut u64, created: *mut i32) -> *mut c_void;
+    fn cpc_initializations() -> usize;
+    fn cpc_open_f64(
+        src: *const c_char,
+        limit: *mut u64,
+        created: *mut i32,
+        stream: *mut c_void,
+        ordinal: i32,
+    ) -> *mut c_void;
     fn cpc_phase_one_f64(
         state: *mut c_void,
         dims: *const u32,
@@ -53,7 +60,7 @@ unsafe extern "C" {
         state: *mut c_void,
         mode: u32,
         dims: *const u32,
-        io: *mut f32,
+        io: *mut c_void,
         bytes: usize,
     ) -> f64;
 }
@@ -103,9 +110,8 @@ pub unsafe fn stream_capture_info(stream: *mut c_void) -> Result<(bool, u64), Er
     }
 }
 
-static INITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub fn initializations() -> usize {
-    INITS.load(std::sync::atomic::Ordering::Relaxed)
+    unsafe { cpc_initializations() }
 }
 
 #[derive(Clone)]
@@ -277,38 +283,9 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32], inexact: &mut Vec<(usize, f64)>) ->
     s[0] = m;
     Ok(())
 }
-impl Cuda {
-    pub fn new() -> Result<Self, Error> {
-        Self::open(std::ptr::null_mut(), -1)
-    }
-
-    #[allow(clippy::missing_safety_doc)]
-    pub unsafe fn for_stream(stream: *mut c_void, ordinal: i32) -> Result<Self, Error> {
-        if stream.is_null() || ordinal < 0 {
-            return Err(Error::Shape);
-        }
-        Self::open(stream, ordinal)
-    }
-
-    #[allow(clippy::missing_safety_doc)]
-    pub unsafe fn copy_async(
-        &self,
-        dst: usize,
-        src: usize,
-        bytes: usize,
-        stream: *mut c_void,
-    ) -> Result<(), Error> {
-        if unsafe { cpc_copy(self.ctx.device.as_ptr(), dst, src, bytes, stream) } == 0 {
-            Ok(())
-        } else {
-            Err(Error::Dispatch)
-        }
-    }
-
-    fn open(stream: *mut c_void, ordinal: i32) -> Result<Self, Error> {
-        let src = concat!(
-            include_str!("solver.cu"),
-            r#"
+const FP32_SOURCE: &str = concat!(
+    include_str!("solver.cu"),
+    r#"
 extern "C" __global__ void pack_jvp(float *scratch,const float *seed,const bool *mask,
                                     const Layout& layout,Params p){
     uint lane=blockIdx.x*blockDim.x+threadIdx.x;
@@ -353,8 +330,38 @@ extern "C" __global__ void unpack_jvp(float *result,const float *scratch,Params 
     for(uint i=0;i<2*p.n;i++)result[lane*2*p.n+i]=ok?y[i]:NAN;
 }
 "#,
-            "\0"
-        );
+    "\0"
+);
+impl Cuda {
+    pub fn new() -> Result<Self, Error> {
+        Self::open(std::ptr::null_mut(), -1)
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn for_stream(stream: *mut c_void, ordinal: i32) -> Result<Self, Error> {
+        if stream.is_null() || ordinal < 0 {
+            return Err(Error::Shape);
+        }
+        Self::open(stream, ordinal)
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn copy_async(
+        &self,
+        dst: usize,
+        src: usize,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> Result<(), Error> {
+        if unsafe { cpc_copy(self.ctx.device.as_ptr(), dst, src, bytes, stream) } == 0 {
+            Ok(())
+        } else {
+            Err(Error::Dispatch)
+        }
+    }
+
+    fn open(stream: *mut c_void, ordinal: i32) -> Result<Self, Error> {
+        let src = FP32_SOURCE;
         let mut created = 0;
         let mut name = [0; 256];
         let mut limit = 0;
@@ -371,7 +378,6 @@ extern "C" __global__ void unpack_jvp(float *result,const float *scratch,Params 
             )
         })
         .ok_or(Error::Unavailable)?;
-        INITS.fetch_add(created as usize, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             ctx: Arc::new(Context { device: ctx }),
             name: unsafe { CStr::from_ptr(name.as_ptr()) }
@@ -380,6 +386,18 @@ extern "C" __global__ void unpack_jvp(float *result,const float *scratch,Params 
             recommended_bytes: limit,
         })
     }
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn launch(
+        &self,
+        kernel: Kernel,
+        batch: u32,
+        stream: *mut c_void,
+        arguments: &mut [*mut c_void],
+    ) -> Result<(), Error> {
+        unsafe { self.ctx.launch(kernel, batch, stream, arguments) }
+    }
+}
+impl Context {
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn launch(
         &self,
@@ -402,7 +420,7 @@ extern "C" __global__ void unpack_jvp(float *result,const float *scratch,Params 
         }
         if unsafe {
             cpc_launch(
-                self.ctx.device.as_ptr(),
+                self.device.as_ptr(),
                 kernel as u32,
                 batch,
                 stream,
@@ -415,20 +433,20 @@ extern "C" __global__ void unpack_jvp(float *result,const float *scratch,Params 
             Err(Error::Dispatch)
         }
     }
-    fn dispatch(
+    fn dispatch<T>(
         &self,
         state: &Handle,
         mode: u32,
         dims: [u32; 4],
-        io: &mut [f32],
+        io: &mut [T],
     ) -> Result<f64, Error> {
         let t = unsafe {
             cpc_run(
-                self.ctx.device.as_ptr(),
+                self.device.as_ptr(),
                 state.0.as_ptr(),
                 mode,
                 dims.as_ptr(),
-                io.as_mut_ptr(),
+                io.as_mut_ptr().cast(),
                 size_of_val(io),
             )
         };
@@ -438,6 +456,8 @@ extern "C" __global__ void unpack_jvp(float *result,const float *scratch,Params 
             Err(Error::Dispatch)
         }
     }
+}
+impl Cuda {
     pub fn solve_budget(
         &self,
         grids: &[Grid],
@@ -505,8 +525,8 @@ extern "C" __global__ void unpack_jvp(float *result,const float *scratch,Params 
             })
             .ok_or(Error::Allocation)?,
         );
-        let mut io = vec![0.; batch * width];
-        let device_seconds = self.dispatch(
+        let mut io = vec![0f32; batch * width];
+        let device_seconds = self.ctx.dispatch(
             &state,
             0,
             [batch as u32, n as u32, stride as u32, width as u32],
@@ -599,7 +619,7 @@ impl OwnedBatch {
                 .and_then(|_| pack(i, self.counts[i], lane));
             errors.push(result.map(|mode| lane[0] = mode));
         }
-        let device_seconds = self.engine.dispatch(
+        let device_seconds = self.engine.ctx.dispatch(
             &*self.state.lock().map_err(|_| Error::Dispatch)?,
             1,
             [count as u32, n as u32, self.stride as u32, width as u32],
@@ -726,8 +746,9 @@ impl OwnedBatch {
     }
 }
 
+#[derive(Clone)]
 pub struct CudaF64 {
-    ctx: Context,
+    ctx: Arc<Context>,
     limit: u64,
 }
 
@@ -740,17 +761,63 @@ struct PhaseBatch {
 
 impl CudaF64 {
     pub fn new() -> Result<Self, Error> {
+        Self::open(std::ptr::null_mut(), -1)
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn for_stream(stream: *mut c_void, ordinal: i32) -> Result<Self, Error> {
+        if stream.is_null() || ordinal < 0 {
+            return Err(Error::Shape);
+        }
+        Self::open(stream, ordinal)
+    }
+
+    fn open(stream: *mut c_void, ordinal: i32) -> Result<Self, Error> {
         let src = concat!(include_str!("solver_f64.cu"), "\0");
         let mut created = 0;
         let mut limit = 0;
-        let device =
-            NonNull::new(unsafe { cpc_open_f64(src.as_ptr().cast(), &mut limit, &mut created) })
-                .ok_or(Error::Unavailable)?;
-        INITS.fetch_add(created as usize, std::sync::atomic::Ordering::Relaxed);
+        let device = NonNull::new(unsafe {
+            cpc_open_f64(
+                src.as_ptr().cast(),
+                &mut limit,
+                &mut created,
+                stream,
+                ordinal,
+            )
+        })
+        .ok_or(Error::Unavailable)?;
         Ok(Self {
-            ctx: Context { device },
+            ctx: Arc::new(Context { device }),
             limit,
         })
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn launch(
+        &self,
+        kernel: Kernel,
+        batch: u32,
+        stream: *mut c_void,
+        arguments: &mut [*mut c_void],
+    ) -> Result<(), Error> {
+        if matches!(kernel, Kernel::PackJvp | Kernel::UnpackJvp) {
+            return Err(Error::Unsupported);
+        }
+        unsafe { self.ctx.launch(kernel, batch, stream, arguments) }
+    }
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn copy_async(
+        &self,
+        dst: usize,
+        src: usize,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> Result<(), Error> {
+        if unsafe { cpc_copy(self.ctx.device.as_ptr(), dst, src, bytes, stream) } == 0 {
+            Ok(())
+        } else {
+            Err(Error::Dispatch)
+        }
     }
 
     pub fn phase_one(&self, grids: &[Grid]) -> Result<Vec<PhaseOneResult>, Error> {
@@ -758,22 +825,7 @@ impl CudaF64 {
     }
 
     fn prepare(&self, grids: &[Grid], fill: f64) -> Result<PhaseBatch, Error> {
-        let batch = grids.len();
-        let n = grids.first().ok_or(Error::Shape)?.fixed.len();
-        if batch > 65536 || n > 1024 || grids.iter().any(|g| g.fixed.len() != n) {
-            return Err(Error::Shape);
-        }
-        let mut rows = 0;
-        for grid in grids {
-            let mut count = 0;
-            for stage in &grid.stages {
-                if stage.len() > 64 {
-                    return Err(Error::Shape);
-                }
-                count += stage.len();
-            }
-            rows = rows.max(count);
-        }
+        let (batch, n, rows) = dimensions(grids)?;
         if rows > 8192 {
             return Err(Error::Shape);
         }
@@ -790,26 +842,7 @@ impl CudaF64 {
             .iter()
             .zip(input[batch * (n + 1)..].chunks_exact_mut(stride))
         {
-            let (nodes, packed) = lane.split_at_mut(3 * n);
-            let mut j = 0;
-            for (i, fixed) in grid.fixed.iter().enumerate() {
-                nodes[3 * i] = fixed.unwrap_or(-1.);
-                nodes[3 * i + 2] = j as f64;
-                if i + 1 == n {
-                    break;
-                }
-                nodes[3 * i + 1] = grid.spans[i];
-                for row in &grid.stages[i] {
-                    packed[5 * j..5 * j + 5].copy_from_slice(&[
-                        row.row.a,
-                        row.row.b,
-                        row.bounds().lower,
-                        row.bounds().upper,
-                        f64::from(matches!(row.at, Endpoint::Right)),
-                    ]);
-                    j += 1;
-                }
-            }
+            pack_grid(grid, n, lane);
         }
         let state = Handle(
             NonNull::new(unsafe {
@@ -824,6 +857,47 @@ impl CudaF64 {
     }
 }
 
+fn dimensions(grids: &[Grid]) -> Result<(usize, usize, usize), Error> {
+    let batch = grids.len();
+    let n = grids.first().ok_or(Error::Shape)?.fixed.len();
+    if batch > 65536 || n > 1024 || grids.iter().any(|g| g.fixed.len() != n) {
+        return Err(Error::Shape);
+    }
+    let mut rows = 0;
+    for grid in grids {
+        let mut count = 0;
+        for stage in &grid.stages {
+            if stage.len() > 64 {
+                return Err(Error::Shape);
+            }
+            count += stage.len();
+        }
+        rows = rows.max(count);
+    }
+    Ok((batch, n, rows))
+}
+fn pack_grid(grid: &Grid, n: usize, lane: &mut [f64]) {
+    let (nodes, packed) = lane.split_at_mut(3 * n);
+    let mut j = 0;
+    for (i, fixed) in grid.fixed.iter().enumerate() {
+        nodes[3 * i] = fixed.unwrap_or(-1.);
+        nodes[3 * i + 2] = j as f64;
+        if i + 1 == n {
+            break;
+        }
+        nodes[3 * i + 1] = grid.spans[i];
+        for row in &grid.stages[i] {
+            packed[5 * j..5 * j + 5].copy_from_slice(&[
+                row.row.a,
+                row.row.b,
+                row.bounds().lower,
+                row.bounds().upper,
+                f64::from(matches!(row.at, Endpoint::Right)),
+            ]);
+            j += 1;
+        }
+    }
+}
 impl PhaseBatch {
     fn run(&mut self) -> Result<Vec<PhaseOneResult>, Error> {
         let width = self.dims[1] as usize + 1;
@@ -851,6 +925,215 @@ impl PhaseBatch {
                 })
             })
             .collect()
+    }
+}
+
+pub struct OwnedBatchF64 {
+    engine: CudaF64,
+    n: usize,
+    stride: usize,
+    counts: Vec<usize>,
+    state: Mutex<Handle>,
+    results: Vec<Result<Forward, Error>>,
+    pub timing: Timing,
+}
+
+impl CudaF64 {
+    pub fn solve_f64(&self, grids: &[Grid], mus: &[f64]) -> Result<OwnedBatchF64, Error> {
+        self.solve_filled(grids, mus, 0.)
+    }
+
+    fn solve_filled(&self, grids: &[Grid], mus: &[f64], fill: f64) -> Result<OwnedBatchF64, Error> {
+        let (batch, n, rows) = dimensions(grids)?;
+        if mus.len() != batch {
+            return Err(Error::Shape);
+        }
+        let dims = ParamsF64::forward(batch, n, rows)?;
+        let stride = dims.stride as usize;
+        let width = dims.width as usize;
+        let bytes = batch * (stride + width) * 8;
+        if bytes as u64 > self.limit {
+            return Err(Error::Allocation);
+        }
+        let mut input = vec![fill; batch * stride];
+        let mut counts = Vec::with_capacity(batch);
+        for ((g, &mu), lane) in grids.iter().zip(mus).zip(input.chunks_exact_mut(stride)) {
+            lane[0] = mu;
+            lane[1] = 0.;
+            pack_grid(g, n, &mut lane[2..]);
+            counts.push(lane[2 + 3 * n - 1] as usize);
+        }
+        let upload = size_of_val(input.as_slice());
+        let state = Handle(
+            NonNull::new(unsafe {
+                cpc_state(self.ctx.device.as_ptr(), input.as_ptr().cast(), upload)
+            })
+            .ok_or(Error::Allocation)?,
+        );
+        let mut io = vec![fill; batch * width];
+        let device_seconds = self.ctx.dispatch(&state, 0, dims.dimensions(), &mut io)?;
+        let results = io
+            .chunks_exact(width)
+            .enumerate()
+            .map(|(i, y)| {
+                match y[0] {
+                    0. => {}
+                    1. => return Err(Error::Unsupported),
+                    3. => return Err(Error::Stalled),
+                    4. => return Err(Error::IterationLimit),
+                    5. => return Err(Error::PrecisionLimit),
+                    6. => return Err(Error::IllConditioned),
+                    _ => return Err(Error::Numerical),
+                }
+                let x = y[4..].to_vec();
+                let (time, residual) =
+                    replay_cuda_f64(&grids[i], &x, mus[i]).ok_or(Error::PrecisionLimit)?;
+                if residual > 1e-9
+                    || !y[1].is_finite()
+                    || !y[2].is_finite()
+                    || y[2] > 1e-9
+                    || (time - y[1]).abs() > 2. * n as f64 * f64::EPSILON * time
+                {
+                    return Err(Error::Audit);
+                }
+                Ok(Forward {
+                    mu: mus[i],
+                    x,
+                    seconds: y[1],
+                    iterations: y[3] as usize,
+                    device_residual: y[2],
+                    residual,
+                })
+            })
+            .collect();
+        Ok(OwnedBatchF64 {
+            engine: self.clone(),
+            n,
+            stride,
+            counts,
+            state: Mutex::new(state),
+            results,
+            timing: Timing {
+                device_seconds,
+                upload,
+                readback: size_of_val(io.as_slice()),
+                buffer_bytes: bytes,
+            },
+        })
+    }
+}
+
+impl OwnedBatchF64 {
+    pub fn results(&self) -> &[Result<Forward, Error>] {
+        &self.results
+    }
+
+    fn products<T>(
+        &self,
+        count: usize,
+        mode: f64,
+        pack: impl Fn(usize, usize, &mut [f64]) -> Result<(), Error>,
+        read: impl Fn(usize, &[f64]) -> T,
+    ) -> Result<Products<T>, Error> {
+        if count != self.results.len() {
+            return Err(Error::Shape);
+        }
+        let n = self.n;
+        let dims = ParamsF64::products(count, n, *self.counts.iter().max().unwrap())?;
+        let width = dims.width as usize;
+        let buffer_bytes = count * (self.stride + width) * 8;
+        if buffer_bytes as u64 > self.engine.limit {
+            return Err(Error::Allocation);
+        }
+        let mut io = vec![0.; count * width];
+        let mut errors = Vec::with_capacity(count);
+        for (i, lane) in io.chunks_exact_mut(width).enumerate() {
+            let status = self.results[i]
+                .as_ref()
+                .map_err(|e| *e)
+                .and_then(|_| pack(i, self.counts[i], lane));
+            if status.is_ok() {
+                lane[0] = mode;
+            }
+            errors.push(status);
+        }
+        let device_seconds = self.engine.ctx.dispatch(
+            &*self.state.lock().map_err(|_| Error::Dispatch)?,
+            1,
+            dims.dimensions(),
+            &mut io,
+        )?;
+        let results = io
+            .chunks_exact(width)
+            .zip(errors)
+            .enumerate()
+            .map(|(i, (lane, status))| {
+                status?;
+                if lane[0] != 1. {
+                    return Err(Error::Numerical);
+                }
+                Ok(read(i, lane))
+            })
+            .collect();
+        let bytes = size_of_val(io.as_slice());
+        Ok(Products {
+            results,
+            timing: Timing {
+                device_seconds,
+                upload: bytes,
+                readback: bytes,
+                buffer_bytes,
+            },
+        })
+    }
+
+    pub fn jvp_f64(&self, d: &[Parameters]) -> Result<Products<Profile>, Error> {
+        let n = self.n;
+        self.products(
+            d.len(),
+            1.,
+            |i, m, lane| {
+                if d[i].fixed.len() != n || d[i].rows.len() != m {
+                    return Err(Error::Shape);
+                }
+                lane[1..=n].copy_from_slice(&d[i].fixed);
+                lane[1 + n..1 + n + 4 * m].copy_from_slice(d[i].rows.as_flattened());
+                Ok(())
+            },
+            |_, lane| {
+                let y = &lane[lane.len() - 2 * n..];
+                Profile {
+                    x: y[..n].to_vec(),
+                    u: y[n..2 * n - 1].to_vec(),
+                    seconds: y[2 * n - 1],
+                }
+            },
+        )
+    }
+
+    pub fn vjp_f64(&self, w: &[Profile]) -> Result<Products<Parameters>, Error> {
+        let n = self.n;
+        self.products(
+            w.len(),
+            2.,
+            |i, _, lane| {
+                if w[i].x.len() != n || w[i].u.len() != n - 1 {
+                    return Err(Error::Shape);
+                }
+                let start = lane.len() - 2 * n;
+                lane[start..start + n].copy_from_slice(&w[i].x);
+                lane[start + n..start + 2 * n - 1].copy_from_slice(&w[i].u);
+                lane[start + 2 * n - 1] = w[i].seconds;
+                Ok(())
+            },
+            |i, lane| Parameters {
+                fixed: lane[1..=n].to_vec(),
+                rows: lane[n + 1..n + 1 + 4 * self.counts[i]]
+                    .as_chunks::<4>()
+                    .0
+                    .to_vec(),
+            },
+        )
     }
 }
 
@@ -883,19 +1166,100 @@ mod tests {
         let mut created = 0;
         let single = unsafe {
             cpc_open_stream(
-                concat!(include_str!("solver.cu"), "\0").as_ptr().cast(),
+                FP32_SOURCE.as_ptr().cast(),
                 name.as_mut_ptr(),
                 name.len(),
                 &mut limit,
                 &mut created,
                 std::ptr::null_mut(),
                 -1,
-                1,
+                9,
             )
         };
         assert!(!single.is_null());
         assert_ne!(single, double.ctx.device.as_ptr());
         assert_eq!(double.ctx.device, CudaF64::new().unwrap().ctx.device);
+    }
+
+    #[test]
+    fn retained_f64_recycled_storage() {
+        let gpu = CudaF64::new().unwrap();
+        let grids = [
+            (0., 2., 1.),
+            (1., 1. + 1e-9, 1.),
+            (0., 2., 1e-8),
+            (-2., -1., 1.),
+        ]
+        .map(|(lo, hi, limit): (f64, f64, f64)| {
+            let mut g = Grid::new(&[0., 0.5], &[None, None]).unwrap();
+            for end in [Endpoint::Left, Endpoint::Right] {
+                g.add(
+                    0,
+                    end,
+                    Row::new(0., 1., Bounds::new(lo, hi).unwrap()).unwrap(),
+                )
+                .unwrap();
+            }
+            g.add(
+                0,
+                Endpoint::Left,
+                Row::new(1., 0., Bounds::new(-limit, limit).unwrap()).unwrap(),
+            )
+            .unwrap();
+            g
+        });
+        let d = vec![
+            Parameters {
+                fixed: vec![0.; 2],
+                rows: vec![[0.1, 0.2, -0.3, 0.4]; 3]
+            };
+            4
+        ];
+        let w = vec![
+            Profile {
+                x: vec![0.3; 2],
+                u: vec![0.1],
+                seconds: 1.4
+            };
+            4
+        ];
+        let run = |fill| {
+            let batch = gpu.solve_filled(&grids, &[1e-3; 4], fill).unwrap();
+            let y = batch.results()[0].as_ref().unwrap();
+            let mut bits = vec![y.seconds, y.residual];
+            bits.extend(&y.x);
+            for _ in 0..3 {
+                let j = batch.jvp_f64(&d).unwrap();
+                let v = batch.vjp_f64(&w).unwrap();
+                for (i, e) in [
+                    (1, Error::PrecisionLimit),
+                    (2, Error::IllConditioned),
+                    (3, Error::Unsupported),
+                ] {
+                    assert_eq!(j.results[i].as_ref().unwrap_err(), &e);
+                    assert_eq!(v.results[i].as_ref().unwrap_err(), &e);
+                }
+                let a = j.results[0].as_ref().unwrap();
+                let b = v.results[0].as_ref().unwrap();
+                bits.extend(&a.x);
+                bits.extend(&a.u);
+                bits.push(a.seconds);
+                bits.extend(&b.fixed);
+                bits.extend(b.rows.as_flattened());
+            }
+            bits.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+        };
+        let expected = run(0.);
+        for poison in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e-5,
+            1e5,
+            f64::from_bits(0xdeadbeefdeadbeef),
+        ] {
+            assert_eq!(run(poison), expected);
+        }
     }
 
     #[test]

@@ -141,6 +141,21 @@ impl<'a> Newton<'a> {
     // Enclose the original difference-form physical evaluation. A strict
     // trial must be separated from both endpoints even after rounding.
     fn slacks(&self, x: &[f64]) -> Option<Vec<f64>> {
+        self.slacks_with(x, |row, left, right, span| {
+            let (_, lo, hi) = row.row_enclosure(left, right, span)?;
+            let bounds = row.bounds();
+            if !(lo > bounds.lower && hi < bounds.upper) {
+                return None;
+            }
+            row.compensated_slacks(left, right, span)
+        })
+    }
+
+    fn slacks_with(
+        &self,
+        x: &[f64],
+        gaps: impl Fn(Adjacent, f64, f64, f64) -> Option<[f64; 2]>,
+    ) -> Option<Vec<f64>> {
         if !self.grid.physical_feasible(x) {
             return None;
         }
@@ -156,12 +171,7 @@ impl<'a> Newton<'a> {
         for c in &self.rows {
             let i = c.i;
             let (l, r) = (x[i], x[i + 1]);
-            let row = c.row.row;
-            let (value, lo, hi) = c.row.row_enclosure(l, r, self.grid.spans[i])?;
-            if !(lo > row.bounds.lower && hi < row.bounds.upper) {
-                return None;
-            }
-            for s in [value - row.bounds.lower, row.bounds.upper - value] {
+            for s in gaps(c.row, l, r, self.grid.spans[i])? {
                 if !s.is_normal() || s <= 0. {
                     return None;
                 }
@@ -518,6 +528,26 @@ pub(crate) fn audit_gradient(problem: &Problem<'_>, x: &[f64], mu: f64) -> Optio
     all(feature = "cuda", target_os = "linux")
 ))]
 pub(crate) fn replay_gpu(grid: &Grid, x: &[f64], mu: f64) -> Option<(f64, f64)> {
+    replay_with(grid, x, mu, |solver| solver.slacks(x))
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(crate) fn replay_cuda_f64(grid: &Grid, x: &[f64], mu: f64) -> Option<(f64, f64)> {
+    replay_with(grid, x, mu, |solver| {
+        solver.slacks_with(x, Adjacent::compensated_slacks)
+    })
+}
+
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", target_os = "linux")
+))]
+fn replay_with(
+    grid: &Grid,
+    x: &[f64],
+    mu: f64,
+    slacks: impl FnOnce(&Newton<'_>) -> Option<Vec<f64>>,
+) -> Option<(f64, f64)> {
     if x.iter()
         .zip(&grid.fixed)
         .any(|(&v, f)| !v.is_finite() || f.is_some_and(|a| a != v))
@@ -525,7 +555,7 @@ pub(crate) fn replay_gpu(grid: &Grid, x: &[f64], mu: f64) -> Option<(f64, f64)> 
         return None;
     }
     let solver = Newton::from_grid(grid, mu).ok()?;
-    let h = solver.system(x, &solver.slacks(x)?).ok()?;
+    let h = solver.system(x, &slacks(&solver)?).ok()?;
     Some((h.seconds, h.residual().1))
 }
 

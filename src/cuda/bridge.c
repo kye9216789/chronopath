@@ -67,6 +67,14 @@ typedef struct Engine {
     struct Engine *next;
 } Engine;
 static Engine *cache;
+static size_t initializations;
+
+size_t cpc_initializations(void) {
+    pthread_mutex_lock(&lock);
+    size_t count = initializations;
+    pthread_mutex_unlock(&lock);
+    return count;
+}
 
 static void cleanup(void) {
     while (cache) {
@@ -174,7 +182,7 @@ static int compile(Engine *e, const char *src, int cc, int binary) {
                && !cuModuleLoadData(&e->module, data)) {
         ok = 1;
         for (int i = 0; i < e->kernel_count; i++) {
-            const char *symbol = e->program == FP64 ? "phase_one_f64" : names[i];
+            const char *symbol = e->program == FP64 && i == 8 ? "phase_one_f64" : names[i];
             if (cuModuleGetFunction(&e->functions[i], e->module, symbol)) {
                 cuModuleUnload(e->module);
                 ok = 0;
@@ -237,6 +245,7 @@ static Engine *open_program(enum Program program, const char *src, char *name, s
     retained = 0;
     e->next = cache;
     result = cache = e;
+    ++initializations;
     *created = 1;
 pop:
     cuCtxPopCurrent_v2(&popped);
@@ -252,9 +261,9 @@ Engine *cpc_open_stream(const char *src, char *name, size_t capacity, uint64_t *
     return open_program(FP32, src, name, capacity, limit, created, stream, ordinal, kernel_count);
 }
 
-Engine *cpc_open_f64(const char *src, uint64_t *limit, int *created) {
+Engine *cpc_open_f64(const char *src, uint64_t *limit, int *created, Handle stream, int ordinal) {
     char name[256];
-    return open_program(FP64, src, name, sizeof name, limit, created, NULL, -1, 1);
+    return open_program(FP64, src, name, sizeof name, limit, created, stream, ordinal, 9);
 }
 
 Engine *cpc_open(const char *src, char *name, size_t capacity, uint64_t *limit, int *created) {
@@ -315,7 +324,7 @@ void cpc_drop(State *s) {
     free(s);
 }
 
-double cpc_run(Engine *e, State *state, unsigned mode, unsigned *dims, float *io, size_t bytes) {
+double cpc_run(Engine *e, State *state, unsigned mode, unsigned *dims, void *io, size_t bytes) {
     if (!enter(e)) return -1;
     Handle start = NULL, stop = NULL, popped;
     Address output = 0;
@@ -338,7 +347,7 @@ int cpc_phase_one_f64(State *state, const unsigned *dims, double *output, size_t
     Handle popped;
     if (e->program != FP64 || !dims[0] || dims[0] > 65536 || !enter(e)) return -1;
     void *args[] = {&state->data, (void *)dims};
-    int rc = launch(e, 0, dims[0], NULL, args);
+    int rc = launch(e, 8, dims[0], NULL, args);
     if (!rc) rc = cuMemcpyDtoH_v2(output, state->data, bytes);
     cuCtxPopCurrent_v2(&popped);
     return rc;
