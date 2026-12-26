@@ -267,8 +267,12 @@ extern "C" __global__ void reachability(const double *input, Real *output, Param
         u[i] = (y-current)/span;
         Real dl = sub_down(envelope.lo,previous.hi), dh = sub_up(envelope.hi,previous.lo);
         Real ulo = div_down(dl,dl < 0 ? sl : sh), uhi = div_up(dh,dh > 0 ? sl : sh);
-        if (!resolved(u[i],ulo) || !resolved(u[i],uhi)) return;
-        if (!isfinite(u[i]) || (fabs(u[i]) < min_normal && ulo != uhi)) return;
+        if (!isfinite(u[i]) || !resolved(u[i],ulo) || !resolved(u[i],uhi)) return;
+        if (fabs(u[i]) < min_normal && ulo != uhi) {
+            bool cruise = u[i] == 0 && previous.lo > 0 && envelope.lo > 0 &&
+                          ulo <= -min_normal && uhi >= min_normal && resolved(ulo,uhi);
+            if (!cruise) return;
+        }
         x[i+1] = current = y;
     }
     out[0] = Ok; out[2] = 0; out[4] = monotone; out[5] = seconds;

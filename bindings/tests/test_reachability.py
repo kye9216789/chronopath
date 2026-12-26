@@ -231,3 +231,39 @@ def test_point_ties_only(backend):
                 assert r["unresolved_predicates"]
             if backend != "cpu" and all(row == exact for row in rows):
                 assert not r["unresolved_predicates"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_cruise_and_adjacent_caps(backend):
+    cap = .64
+    limits = [cap, np.nextafter(cap, inf), np.nextafter(cap, -inf),
+              cap + 1e-5, cap + 1e-6, cap - 1e-6]
+    lanes = [([[(0, 1, 0, cap)], [(0, 1, 0, limit)]], (0, 1), (0, 1))
+             for limit in limits]
+    results = _native.reachability([0., .5], lanes, backend)
+    assert results[0]["unresolved_predicates"] == 0
+    assert results[0]["u"] == [0.] and results[0]["seconds"] == .625
+    for r, limit in zip(results, limits, strict=True):
+        assert r["status"] == "Ok" and not r["active_ties"]
+        tol = np.finfo(np.float32 if backend == "cuda32" else np.float64).eps
+        np.testing.assert_allclose(r["x"], [cap, limit], atol=tol, rtol=0.)
+        assert abs(r["u"][0] - (limit - cap)) <= tol
+        assert abs(r["seconds"] - 1 / (sqrt(cap) + sqrt(limit))) <= tol
+        if abs(limit - cap) > tol:
+            assert r["u"][0] * (limit - cap) > 0.
+
+
+@pytest.mark.parametrize("backend", [b for b in BACKENDS if b != "cpu"] or ["cpu"])
+def test_nonuniform_cruise_batch(backend):
+    nodes = np.linspace(0., 1., 17)**1.25
+    box = (0, 1, 0, .8**2)
+    rows = [[box, (1, 0, -1.5, 1.5)]] * 16 + [[box]]
+    results = _native.reachability(nodes, [(rows, ZERO, ZERO)] * 512, backend)
+    assert len(results) == 512
+    assert all(r["status"] == "Ok" and not r["unresolved_predicates"] for r in results)
+    expected = np.minimum(np.minimum(3 * nodes, 3 * (1 - nodes)), .8**2)
+    duration = np.sum(2 * np.diff(nodes) / (np.sqrt(expected[:-1]) + np.sqrt(expected[1:])))
+    tol = 3e-6 if backend == "cuda32" else 1e-13
+    np.testing.assert_allclose([r["x"] for r in results], np.tile(expected, (512, 1)),
+                               atol=tol, rtol=0.)
+    np.testing.assert_allclose([r["seconds"] for r in results], duration, atol=tol, rtol=0.)

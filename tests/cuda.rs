@@ -1541,3 +1541,63 @@ fn reachability_ambiguous_greedy_predicates() {
         assert_eq!(s[4].unresolved_predicates, 0);
     }
 }
+
+#[test]
+fn reachability_fp32_cruise_and_adjacent_caps() {
+    use chronopath::{
+        grid::ReachGrid,
+        reachability::{Interval, Status},
+    };
+    let gpu = ReachCuda::new(ReachPrecision::F32).unwrap();
+    let range = Interval::new(0., 1.).unwrap();
+    let cap = 0.64f64;
+    let limits = [
+        cap,
+        cap.next_up(),
+        cap.next_down(),
+        cap + 1e-5,
+        cap + 1e-6,
+        cap - 1e-6,
+    ];
+    let lanes = limits.map(|limit| {
+        let mut g = ReachGrid::new(&[0., 0.5]).unwrap();
+        g.add(0, 0., 1., 0., cap).unwrap();
+        g.add(1, 0., 1., 0., limit).unwrap();
+        (g, range, range)
+    });
+    let batch = gpu.solve(&lanes).unwrap();
+    let cruise = &batch.results[0];
+    assert_eq!(cruise.unresolved_predicates, 0);
+    assert_eq!(cruise.u, [0.]);
+    assert_eq!(cruise.seconds, Some(0.625));
+    for (r, limit) in batch.results.iter().zip(limits) {
+        assert_eq!(r.status, Status::Ok);
+        assert!(!r.active_ties);
+        let tol = f64::from(f32::EPSILON);
+        assert!((r.u[0] - (limit - cap)).abs() <= tol);
+        assert!((r.seconds.unwrap() - 1. / (cap.sqrt() + limit.sqrt())).abs() <= tol);
+    }
+
+    let nodes: Vec<_> = (0..=16).map(|i| (f64::from(i) / 16.).powf(1.25)).collect();
+    let mut g = ReachGrid::new(&nodes).unwrap();
+    for i in 0..=16 {
+        g.add(i, 0., 1., 0., 0.8 * 0.8).unwrap();
+        if i < 16 {
+            g.add(i, 1., 0., -1.5, 1.5).unwrap();
+        }
+    }
+    let zero = Interval::new(0., 0.).unwrap();
+    let reference = g.reachability(zero, zero).unwrap();
+    let batch = gpu.solve(&vec![(g, zero, zero); 512]).unwrap();
+    assert_eq!(batch.results.len(), 512);
+    for r in batch.results {
+        assert_eq!(r.status, Status::Ok);
+        assert_eq!(r.unresolved_predicates, 0);
+        assert!((r.seconds.unwrap() - reference.seconds.unwrap()).abs() < 3e-6);
+        assert!(
+            r.u.iter()
+                .zip(&reference.u)
+                .all(|(a, b)| (a - b).abs() < 3e-6)
+        );
+    }
+}
