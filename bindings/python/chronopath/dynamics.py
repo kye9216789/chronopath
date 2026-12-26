@@ -128,6 +128,17 @@ def _friction(direction, coulomb, reversal, viscous):
     return fc * np.sign(direction), radius if reversal == "tighten" else 0.0
 
 
+def _stop_mask(stops, count):
+    if stops is None:
+        mask = np.zeros(count, dtype=bool)
+        mask[[0, -1]] = True
+        return mask
+    mask = np.asarray(stops)
+    if mask.dtype != np.bool_ or mask.shape != (count,):
+        raise ValueError("expected a boolean stop mask with one entry per node")
+    return mask
+
+
 def torque_rows(
     robot,
     q,
@@ -140,18 +151,34 @@ def torque_rows(
     coulomb=0.0,
     reversal="tighten",
     viscous=0.0,
+    stops=None,
 ):
     """Return (..., dof, 4) rows [a,b,lo,hi] for forward motion.
 
     At zero tangent, tighten reserves both friction signs, zero omits friction,
-    and error rejects ambiguous nonzero friction.
+    and error rejects ambiguous nonzero friction. A boolean stops mask along
+    the node axis defaults to the first and last nodes for sampled paths.
+    At stops, tighten covers both signs and zero includes both static zero
+    friction and the adjacent motion limit. Error uses the motion tangent.
+    Pass an all-false mask for motion limits alone.
     """
     a, b, c = torque_coefficients(robot, q, q_s, q_ss, gravity=gravity)
     lo, hi = _limits(c.shape, tau_min, tau_max)
     bias, radius = _friction(np.asarray(q_s, dtype=float), coulomb, reversal, viscous)
+    if c.ndim == 1 and stops is not None:
+        raise ValueError("stops requires a node axis")
+    if c.ndim >= 2:
+        mask = _stop_mask(stops, c.shape[-2])[:, None]
+        if reversal == "tighten":
+            radius = np.where(mask, np.maximum(abs(bias), radius), radius)
+            bias = np.where(mask, 0.0, bias)
     with np.errstate(over="raise"):
-        lo, hi = _limits(c.shape, lo - (c + bias) + radius, hi - (c + bias) - radius)
-    return np.stack((a, b, lo, hi), -1)
+        lower, upper = lo - (c + bias) + radius, hi - (c + bias) - radius
+        if c.ndim >= 2 and reversal == "zero":
+            lower = np.where(mask, np.maximum(lower, lo - c), lower)
+            upper = np.where(mask, np.minimum(upper, hi - c), upper)
+        lower, upper = _limits(c.shape, lower, upper)
+    return np.stack((a, b, lower, upper), -1)
 
 
 class TorqueReplay(NamedTuple):
@@ -172,17 +199,26 @@ def verify_torques(
     coulomb=0.0,
     reversal="tighten",
     viscous=0.0,
+    direction=None,
 ):
     """Sampled interval check. Ratios use directional limits, or normalized
     distance from center for bounded intervals excluding zero. A one-sided
     minimum magnitude uses required divided by delivered magnitude.
-    Tightening uses the worst sign at rest. Torques are nominal.
+    Tightening uses the worst sign at rest. Torques are nominal. Supply
+    sampled path tangents as direction for one-sided motion at stops.
     """
     tau = rnea(robot, q, q_dot, q_ddot, gravity=gravity)
     if tau.ndim != 2:
         raise ValueError("expected (samples,dof)")
     lo, hi = _limits(tau.shape, tau_min, tau_max)
-    bias, radius = _friction(np.asarray(q_dot, dtype=float), coulomb, reversal, viscous)
+    velocity = np.asarray(q_dot, dtype=float)
+    if direction is None:
+        direction = velocity
+    else:
+        direction = _array(direction, tau.shape, "motion direction")
+        if np.any((velocity != 0) & (np.sign(direction) != np.sign(velocity))):
+            raise ValueError("motion direction must agree with nonzero velocity")
+    bias, radius = _friction(direction, coulomb, reversal, viscous)
     with np.errstate(over="raise"):
         tau += bias
         low, high = tau - radius, tau + radius
@@ -207,9 +243,9 @@ def verify_torques(
     return TorqueReplay(tau, ratios.max(0), feasible)
 
 
-def _finite_sides(nodes, topology, params):
+def _finite_sides(nodes, topology, params, stops):
     """Enclose missing sides using nonnegative x and endpoint reachability."""
-    caps = [0] + [None] * (len(nodes) - 2) + [0]
+    caps = [0 if stop else None for stop in stops]
     linear = []
     for (i, right), (a, b, lo, hi) in zip(topology, params):
         slope = Fraction(a) / Fraction(2 * (nodes[i + 1] - nodes[i]))
@@ -241,15 +277,23 @@ def _finite_sides(nodes, topology, params):
                             "cannot enclose one-sided row without additional speed or torque bounds"
                         )
                     bound += coeff * cap
-            redundant = float(bound + max(1, bound))
+            if (side == 3 and bound < Fraction(lo)) or (
+                side == 2 and -bound > Fraction(hi)
+            ):
+                raise ValueError("infeasible torque rows")
+            try:
+                redundant = float(bound + max(1, bound))
+            except OverflowError as exc:
+                raise ValueError("one-sided bound exceeds FP64 range") from exc
             if not np.isfinite(redundant):
                 raise ValueError("one-sided bound exceeds FP64 range")
             row[side] = sign * redundant
 
 
-def torque_problem(nodes, rows, **options):
+def torque_problem(nodes, rows, *, stops=None, **options):
     """Pack both stage endpoints for a rest-to-rest CPU or CUDA FP64 solve.
 
+    Pass the same stop mask to torque_rows for static friction at extra stops.
     One-sided rows require a finite implied opposite bound from the grid.
     The redundant side preserves feasibility and contributes to the barrier.
     """
@@ -266,6 +310,9 @@ def torque_problem(nodes, rows, **options):
     ):
         raise ValueError("expected (nodes,dof,4) torque rows")
     _limits(rows.shape[:-1], rows[..., 2], rows[..., 3])
+    stops = _stop_mask(stops, len(nodes))
+    if not (stops[0] and stops[-1]) or (stops[:-1] & stops[1:]).any():
+        raise ValueError("expected nonadjacent stops including both endpoints")
     if options.get("backend", "cpu") not in ("cpu", "cuda"):
         raise ValueError("expected FP64 CPU or CUDA")
     topology = []
@@ -278,11 +325,11 @@ def torque_problem(nodes, rows, **options):
                     params.append(row)
     spec = Problem(
         tuple(nodes),
-        ("stop",) + ("free",) * (len(nodes) - 2) + ("stop",),
+        tuple("stop" if stop else "free" for stop in stops),
         tuple(topology),
         **options,
     )
     params = np.array(params, dtype=float).reshape(-1, 4)
     if not np.isfinite(params).all():
-        _finite_sides(nodes, topology, params)
+        _finite_sides(nodes, topology, params, stops)
     return spec, params.ravel()

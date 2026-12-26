@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 GRAVITY = (0.0, 0.0, -9.81)
+MJ_MINVAL = 1e-15
 ZERO = (0.0, 0.0, 0.0)
 
 
@@ -52,7 +53,7 @@ class Link:
         scale = np.max(abs(matrix))
         if scale:
             a, b, c = np.linalg.eigvalsh(matrix / scale)
-            if not mass or a < -1e-14 or c > a + b + 1e-14:
+            if not mass or a < 0 or c > a + b + 1e-14:
                 raise ValueError("nonphysical principal moments of inertia")
         object.__setattr__(self, "mass", mass)
         object.__setattr__(self, "com", _array(self.com, (3,), "COM"))
@@ -145,6 +146,7 @@ class RobotModel:
     @classmethod
     def from_urdf_string(cls, xml, *, gravity=GRAVITY):
         root = _parse(xml, "robot", "name", "link joint material")
+        _name(root.get("name"))
         joints = []
         for j in root.findall("joint"):
             _check(j, "name type", "parent child origin axis limit dynamics")
@@ -158,10 +160,19 @@ class RobotModel:
                 _check(dynamics, "friction damping")
                 if any(float(v) != 0 for v in dynamics.attrib.values()):
                     raise ValueError("nonzero URDF friction or damping")
-            limit = _one(j, "limit", optional=True)
+            moving = j.get("type") in ("revolute", "prismatic")
+            limit = _one(j, "limit", optional=not moving)
             if limit is not None:
                 _check(limit, "lower upper velocity effort")
                 _finite_attributes(limit)
+                if moving:
+                    for key in ("effort", "velocity"):
+                        if float(_required(limit, key)) < 0:
+                            raise ValueError(f"negative joint {key} limit")
+                    if float(limit.get("lower", "-inf")) > float(
+                        limit.get("upper", "inf")
+                    ):
+                        raise ValueError("reversed joint limits")
             joints.append(
                 Joint(
                     j.get("name"),
@@ -224,23 +235,30 @@ class RobotModel:
         _check(world, "", "body")
         links, joints = [_base("world")], []
 
-        def visit(body, parent):
+        def visit(body, parent, moving=False):
             _check(body, "name pos quat", "joint inertial body")
             name = _name(body.get("name"))
+            j = _one(body, "joint", optional=True)
+            moving = moving or j is not None
             inertial = _one(body, "inertial")
             _check(inertial, "mass pos quat diaginertia fullinertia")
             if "fullinertia" in inertial.attrib:
                 if {"quat", "diaginertia"} & inertial.attrib.keys():
                     raise ValueError("fullinertia requires body axes")
                 inertia = _tensor(_vec(inertial, "fullinertia", size=6), np.eye(3))
+                minimum = np.linalg.eigvalsh(inertia)[0]
             else:
-                inertia = _tensor(
-                    [*_vec(inertial, "diaginertia"), 0, 0, 0], _quat(inertial)
-                )
-            links.append(
-                Link(name, _required(inertial, "mass"), _vec(inertial, "pos"), inertia)
+                moments = _vec(inertial, "diaginertia")
+                minimum = moments.min()
+                inertia = _tensor([*moments, 0, 0, 0], _quat(inertial))
+            link = Link(
+                name, _required(inertial, "mass"), _vec(inertial, "pos"), inertia
             )
-            j = _one(body, "joint", optional=True)
+            if moving and (link.mass <= MJ_MINVAL or minimum <= MJ_MINVAL):
+                raise ValueError(
+                    f"moving body {name} requires mass and principal moments above {MJ_MINVAL}"
+                )
+            links.append(link)
             pose = (_vec(body, "pos", ZERO), _quat(body))
             if j is None:
                 joint = Joint(f"{name}_fixed", parent, name, "fixed", *pose)
@@ -262,7 +280,7 @@ class RobotModel:
                 )
             joints.append(joint)
             for child in body.findall("body"):
-                visit(child, name)
+                visit(child, name, moving)
 
         for body in world.findall("body"):
             visit(body, "world")
