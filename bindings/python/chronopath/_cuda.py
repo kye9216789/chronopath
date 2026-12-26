@@ -47,8 +47,23 @@ if (
     torch.cuda.graphs.register_graph_capture_end_hook(_capture_end)
 
 
+def _plain(tensor):
+    return (
+        tensor if type(tensor) is torch.Tensor else tensor.as_subclass(torch.Tensor)
+    )
+
+
 def _launch(backward, dims, state, io, p, y, mask, layout):
-    capture_id = _native.cuda_launch(backward, dims, state, io, p, y, mask, layout)
+    capture_id = _native.cuda_launch(
+        backward,
+        dims,
+        _plain(state),
+        _plain(io),
+        _plain(p),
+        _plain(y),
+        _plain(mask),
+        _plain(layout),
+    )
     if capture_id is not None:
         graph = _active_graphs.get(capture_id)
         if graph is None:
@@ -76,11 +91,12 @@ class Solve(torch.autograd.Function):
             raise ValueError("CUDA problem exceeds shape or allocation limits")
         layout, k = _layout(spec, p.device)
         dims = batch, n, m, spec.kinds.count("fixed"), k
-        snapshot = p.detach().resolve_neg().clone(memory_format=torch.contiguous_format)
-        state = p.new_empty((batch, stride)).zero_()
-        io = p.new_empty((batch, max(n + 4, k))).zero_()
-        y = p.new_empty((*p.shape[:-1], 2 * n))
-        mask = p.new_empty(p.shape[:-1], dtype=torch.bool)
+        base = _plain(p.detach())
+        snapshot = base.resolve_neg().clone(memory_format=torch.contiguous_format)
+        state = base.new_empty((batch, stride)).zero_()
+        io = base.new_empty((batch, max(n + 4, k))).zero_()
+        y = base.new_empty((*p.shape[:-1], 2 * n))
+        mask = base.new_empty(p.shape[:-1], dtype=torch.bool)
         _launch(False, dims, state, io, snapshot, y, mask, layout)
         ctx.mark_non_differentiable(mask)
         ctx.save_for_backward(p, mask.clone(), state)
@@ -95,8 +111,9 @@ class Solve(torch.autograd.Function):
         p, mask, state = ctx.saved_tensors
         batch, n, m, _, _ = ctx.dims
         with torch.cuda.device(p.device):
-            io = p.new_empty((batch, 1 + 3 * n + 4 * m)).zero_()
-            result = p.new_empty(p.shape)
+            base = _plain(p.detach())
+            io = base.new_empty((batch, 1 + 3 * n + 4 * m)).zero_()
+            result = base.new_empty(p.shape)
             _launch(
                 True,
                 ctx.dims,

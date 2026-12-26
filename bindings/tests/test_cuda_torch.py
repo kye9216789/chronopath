@@ -517,12 +517,37 @@ def test_buffer_contract(monkeypatch):
     launch = cp._native.cuda_launch
     checked = []
 
+    class FakeWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def __class__(self):
+            return torch.Tensor
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class Sub(torch.Tensor):
+        @staticmethod
+        def __new__(cls, tensor):
+            return torch.Tensor._make_subclass(cls, tensor, tensor.requires_grad)
+
     def check(backward, dims, *tensors):
         checked.append(backward)
         for i, tensor in enumerate(tensors):
             args = list(tensors)
             args[i] = tensor.data_ptr()
             with pytest.raises(TypeError):
+                launch(backward, dims, *args)
+            args[i] = weakref.proxy(tensor)
+            with pytest.raises(TypeError, match="exact torch.Tensor"):
+                launch(backward, dims, *args)
+            args[i] = FakeWrapper(tensor)
+            with pytest.raises(TypeError, match="exact torch.Tensor"):
+                launch(backward, dims, *args)
+            args[i] = Sub(tensor)
+            with pytest.raises(TypeError, match="exact torch.Tensor"):
                 launch(backward, dims, *args)
             args[i] = tensor.cpu()
             with pytest.raises(TypeError):
@@ -551,6 +576,11 @@ def test_buffer_contract(monkeypatch):
             args[i] = torch.cat((tensor.reshape(-1), tensor.reshape(-1)[:1]))
             with pytest.raises(ValueError, match="elements"):
                 launch(backward, dims, *args)
+        shadowed = tensors[0].clone()
+        shadowed.data_ptr = lambda: 0
+        shadowed.numel = lambda: 0
+        shadowed.is_contiguous = lambda: False
+        launch(backward, dims, shadowed, *tensors[1:])
         return launch(backward, dims, *tensors)
 
     monkeypatch.setattr(cp._native, "cuda_launch", check)
@@ -561,3 +591,10 @@ def test_buffer_contract(monkeypatch):
         actual = ct.solve(spec, p)
         expected = ct.solve(spec, p, audit=True)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+    monkeypatch.setattr(cp._native, "cuda_launch", launch)
+    param = torch.nn.Parameter(p.detach().clone())
+    param_y = ct.solve(spec, param)
+    param_y.sum().backward()
+    torch.testing.assert_close(param_y, actual, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(param.grad, p.grad, atol=1e-5, rtol=1e-5)

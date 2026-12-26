@@ -611,9 +611,9 @@ mod _native {
         let mut addresses = [0_usize; 6];
         let mut device_index: Option<i32> = None;
         for (i, (&tensor, expected)) in tensors.iter().zip(sizes).enumerate() {
-            if !tensor.is_instance(&tensor_type)? {
+            if !tensor.get_type().is(&tensor_type) {
                 return Err(PyTypeError::new_err(format!(
-                    "CUDA buffer {i} must be a torch.Tensor"
+                    "CUDA buffer {i} must be an exact torch.Tensor"
                 )));
             }
             if !tensor
@@ -651,33 +651,35 @@ mod _native {
             } else {
                 device_index = Some(index);
             }
-            if !tensor
-                .call_method0(pyo3::intern!(py, "is_contiguous"))?
+            if !tensor_type
+                .call_method1(pyo3::intern!(py, "is_contiguous"), (tensor,))?
                 .extract::<bool>()?
             {
                 return Err(PyValueError::new_err(format!(
                     "CUDA buffer {i} must be contiguous"
                 )));
             }
-            if tensor
-                .call_method0(pyo3::intern!(py, "is_neg"))?
+            if tensor_type
+                .call_method1(pyo3::intern!(py, "is_neg"), (tensor,))?
                 .extract::<bool>()?
-                || tensor
-                    .call_method0(pyo3::intern!(py, "is_conj"))?
+                || tensor_type
+                    .call_method1(pyo3::intern!(py, "is_conj"), (tensor,))?
                     .extract::<bool>()?
             {
                 return Err(PyValueError::new_err(format!(
                     "CUDA buffer {i} must not be negated or conjugated"
                 )));
             }
-            let count: u64 = tensor.call_method0(pyo3::intern!(py, "numel"))?.extract()?;
+            let count: u64 = tensor_type
+                .call_method1(pyo3::intern!(py, "numel"), (tensor,))?
+                .extract()?;
             if count != expected {
                 return Err(PyValueError::new_err(format!(
                     "CUDA buffer {i} must have {expected} elements"
                 )));
             }
-            let ptr: usize = tensor
-                .call_method0(pyo3::intern!(py, "data_ptr"))?
+            let ptr: usize = tensor_type
+                .call_method1(pyo3::intern!(py, "data_ptr"), (tensor,))?
                 .extract()?;
             let alignment = if i == 4 { 1 } else { 4 };
             if ptr == 0 || ptr % alignment != 0 {
@@ -734,7 +736,7 @@ mod _native {
         if capturing {
             Ok(Some(capture_id))
         } else {
-            layout.call_method1(pyo3::intern!(py, "record_stream"), (stream,))?;
+            tensor_type.call_method1(pyo3::intern!(py, "record_stream"), (layout, stream))?;
             Ok(None)
         }
     }
