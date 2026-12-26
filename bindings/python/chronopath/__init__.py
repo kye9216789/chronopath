@@ -72,26 +72,29 @@ class Problem:
     def outputs(self):
         return 2*len(self.nodes)
 
-    def _run(self, p, mode, arg=None, budget=None, scale_mu=False):
-        def array(a, width):
-            if not isinstance(a, np.ndarray) or a.dtype != self.dtype:
-                raise TypeError(f"expected host numpy {self.dtype}")
-            if a.ndim not in (1, 2) or a.shape[-1] != width or (a.ndim == 2 and not len(a)):
-                raise ValueError(f"expected ({width},) or (batch,{width})")
-            return a[None, :] if a.ndim == 1 else a
+    def _array(self, a, width):
+        if not isinstance(a, np.ndarray) or a.dtype != self.dtype:
+            raise TypeError(f"expected host numpy {self.dtype}")
+        if a.ndim not in (1, 2) or a.shape[-1] != width or (a.ndim == 2 and not len(a)):
+            raise ValueError(f"expected ({width},) or (batch,{width})")
+        return a[None, :] if a.ndim == 1 else a
 
+    def _prepare(self, p, budget=None, scale_mu=False):
         if budget is not None and not _positive(budget):
             raise ValueError("budget must be positive and finite")
-        a = array(p, self.inputs)
-        v = array(arg, self.outputs if mode == 2 else self.inputs) if mode else None
-        if mode and (arg.ndim != p.ndim or len(v) != len(a)):
-            raise ValueError("batch mismatch")
-        lanes = _native.run(self.nodes, tuple(("free", "stop", "fixed").index(k)
-                            for k in self.kinds), self.rows, a.tolist(),
-                            (self.mu, self.tolerance, self.iterations), mode,
-                            v.tolist() if mode else [[] for _ in a],
-                            self.backend == "metal", budget, scale_mu)
-        values = np.full((len(a), self.inputs if mode == 2 else self.outputs),
+        a = self._array(p, self.inputs)
+        lanes, handle = _native.prepare(
+            self.nodes, tuple(("free", "stop", "fixed").index(k) for k in self.kinds),
+            self.rows, a.tolist(), (self.mu, self.tolerance, self.iterations),
+            self.backend == "metal", budget, scale_mu)
+        return Prepared(self, self._result(lanes, p.ndim, self.outputs), handle)
+
+    def prepare(self, p):
+        """Solve once and retain the state for repeated fixed-mu products."""
+        return self._prepare(p)
+
+    def _result(self, lanes, ndim, width):
+        values = np.full((len(lanes), width),
                          np.nan, dtype=self.dtype)
         statuses, diagnostics, budgets = [], [], []
         for i, (status, y, info, flag) in enumerate(lanes):
@@ -103,12 +106,12 @@ class Problem:
             statuses.append(status)
             diagnostics.append(info)
             budgets.append(flag)
-        return Result(values if p.ndim == 2 else values[0].copy(),
+        return Result(values if ndim == 2 else values[0].copy(),
                       tuple(statuses), tuple(diagnostics), tuple(budgets))
 
     def solve(self, p, *, budget=None):
         """Solve at fixed mu and optionally audit the time gap in seconds."""
-        return self._run(p, 0, budget=budget)
+        return self._prepare(p, budget).result
 
     def solve_budget(self, p, *, target):
         """Choose mu per lane and audit a target time gap in seconds.
@@ -117,10 +120,31 @@ class Problem:
         retains a finite profile but cannot supply derivatives. For fixed-mu products
         use a Problem with the lane's reported mu_used.
         """
-        return self._run(p, 0, budget=target, scale_mu=True)
+        return self._prepare(p, target, scale_mu=True).result
 
     def jvp(self, p, direction):
-        return self._run(p, 1, direction)
+        return self.prepare(p).jvp(direction)
 
     def vjp(self, p, loss):
-        return self._run(p, 2, loss)
+        return self.prepare(p).vjp(loss)
+
+@dataclass(frozen=True)
+class Prepared:
+    """Owned forward result and reusable first-order products."""
+    spec: Problem
+    result: Result
+    _handle: object
+
+    def _product(self, mode, arg):
+        spec = self.spec
+        v = spec._array(arg, spec.inputs if mode == 1 else spec.outputs)
+        if arg.ndim != self.result.values.ndim or len(v) != len(self.result.status):
+            raise ValueError("batch mismatch")
+        lanes = self._handle.product(mode, v.tolist())
+        return spec._result(lanes, arg.ndim, spec.outputs if mode == 1 else spec.inputs)
+
+    def jvp(self, direction):
+        return self._product(1, direction)
+
+    def vjp(self, loss):
+        return self._product(2, loss)

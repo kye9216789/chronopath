@@ -35,15 +35,15 @@ pub struct Profile {
     pub seconds: f64,
 }
 /// Two free stationarity equations against four row parameters.
-struct Block<'a> {
-    row: &'a crate::physical::Row,
+struct Block {
+    row: crate::physical::Row,
     i: usize,
     mixed: [[f64; 4]; 2],
     at: usize,
     opposite: Option<f64>,
 }
 
-impl Block<'_> {
+impl Block {
     fn scaled_tangent(&self, k: usize, da: f64, db: f64, scale: Wide) -> Option<Wide> {
         let row = self.row;
         if row.a == 0. {
@@ -87,11 +87,13 @@ impl Block<'_> {
 }
 
 /// Immutable pairing of the grid, final solution and final Hessian.
-pub struct Linearization<'a> {
-    grid: &'a Grid,
+pub type Linearization<'a> = OwnedLinearization;
+pub struct OwnedLinearization {
+    fixed: Vec<Option<f64>>,
+    spans: Vec<f64>,
     p: Solution,
     h: Equilibrated,
-    blocks: Vec<Block<'a>>,
+    blocks: Vec<Block>,
     // Entry k multiplies the fixed coordinate opposite free side k.
     cross: Vec<[f64; 2]>,
     time: Vec<f64>,
@@ -104,9 +106,38 @@ fn checked(v: f64) -> Result<f64, Error> {
         Err(Error::Range)
     }
 }
+pub struct Solved {
+    grid: Grid,
+    solution: Solution,
+}
+
+impl Solved {
+    pub fn assess(&self, target: f64) -> crate::budget::Budget {
+        self.grid.assess(&self.solution, target)
+    }
+    pub fn solution(&self) -> &Solution {
+        &self.solution
+    }
+
+    pub fn linearize(&self) -> Result<OwnedLinearization, Error> {
+        self.grid.linearize_solution(self.solution.clone())
+    }
+}
+
 impl Grid {
+    pub fn prepare(self, options: Options) -> Result<Solved, Failure> {
+        let solution = self.barrier(options)?;
+        Ok(Solved {
+            grid: self,
+            solution,
+        })
+    }
+
     pub fn linearize(&self, options: Options) -> Result<Linearization<'_>, Error> {
-        let p = self.barrier(options)?;
+        self.linearize_solution(self.barrier(options)?)
+    }
+
+    fn linearize_solution(&self, p: Solution) -> Result<OwnedLinearization, Error> {
         if p.scaled_residual > Options::default().tolerance && p.status == Status::Converged {
             return Err(Error::InsufficientAccuracy);
         }
@@ -198,7 +229,7 @@ impl Grid {
                     }
                 }
                 blocks.push(Block {
-                    row: &r.row,
+                    row: r.row,
                     i,
                     mixed,
                     at,
@@ -206,8 +237,9 @@ impl Grid {
                 });
             }
         }
-        Ok(Linearization {
-            grid: self,
+        Ok(OwnedLinearization {
+            fixed: self.fixed.clone(),
+            spans: self.spans.clone(),
             p,
             h,
             blocks,
@@ -217,7 +249,7 @@ impl Grid {
     }
 }
 
-impl Linearization<'_> {
+impl OwnedLinearization {
     pub fn solution(&self) -> &Solution {
         &self.p
     }
@@ -239,7 +271,7 @@ impl Linearization<'_> {
         let mut rhs = vec![Wide::default(); d.fixed.len()];
         for (i, &v) in d.fixed.iter().enumerate() {
             checked(v)?;
-            if v != 0. && !self.grid.fixed[i].is_some_and(|x| x > 0.) {
+            if v != 0. && !self.fixed[i].is_some_and(|x| x > 0.) {
                 return Err(Error::Domain);
             }
         }
@@ -248,7 +280,7 @@ impl Linearization<'_> {
             for &v in row {
                 checked(v)?;
             }
-            let span = self.grid.spans[block.i];
+            let span = self.spans[block.i];
             for (k, &[a, b, low, high]) in block.mixed.iter().enumerate() {
                 let state_term = Wide::of(db) * b;
                 let mut mixed = Wide::of(da) * a + state_term;
@@ -274,7 +306,7 @@ impl Linearization<'_> {
         }
         let u: Vec<_> = x
             .windows(2)
-            .zip(&self.grid.spans)
+            .zip(&self.spans)
             .map(|(w, &h)| (w[1] - w[0]) / h)
             .collect();
         Ok(Profile {
@@ -286,7 +318,7 @@ impl Linearization<'_> {
 
     #[cold]
     fn loss_partial(&self, loss: &Profile, i: usize) -> Wide {
-        let edge = |j: usize| Wide::quotient(loss.u[j], self.grid.spans[j]);
+        let edge = |j: usize| Wide::quotient(loss.u[j], self.spans[j]);
         let (left, left_error) = i.checked_sub(1).map(edge).unwrap_or_default();
         let (right, right_error) = if i < loss.u.len() {
             edge(i)
@@ -312,7 +344,7 @@ impl Linearization<'_> {
         let mut incoming = Wide::default();
         for (i, (&v, &g)) in loss.x.iter().zip(&self.time).enumerate() {
             let outgoing = match loss.u.get(i) {
-                Some(&w) => Wide::of(checked(w)?) / self.grid.spans[i],
+                Some(&w) => Wide::of(checked(w)?) / self.spans[i],
                 None => Wide::default(),
             };
             let state = Wide::of(checked(v)?) + time * g;
@@ -326,7 +358,7 @@ impl Linearization<'_> {
             incoming = outgoing;
         }
         let mut fixed = vec![Wide::default(); n];
-        for (i, f) in self.grid.fixed.iter().enumerate() {
+        for (i, f) in self.fixed.iter().enumerate() {
             if let Some(x) = f {
                 if *x > 0. {
                     fixed[i] = rhs[i];

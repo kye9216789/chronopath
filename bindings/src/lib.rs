@@ -1,7 +1,7 @@
 use chronopath::{
     barrier::{
         Options,
-        implicit::{Parameters, Profile},
+        implicit::{self, OwnedLinearization, Parameters, Profile, Solved},
     },
     budget::Budget,
     grid::{Endpoint, Grid},
@@ -11,7 +11,20 @@ use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static CPU_SOLVES: AtomicUsize = AtomicUsize::new(0);
+static CPU_LINEARIZATIONS: AtomicUsize = AtomicUsize::new(0);
+static METAL_INITS: AtomicUsize = AtomicUsize::new(0);
+static METAL_SOLVES: AtomicUsize = AtomicUsize::new(0);
+static METAL_PRODUCTS: AtomicUsize = AtomicUsize::new(0);
 
 type Lane = (String, Vec<f64>, BTreeMap<String, f64>, String);
 fn failed(e: impl std::fmt::Debug) -> Lane {
@@ -111,38 +124,39 @@ impl Layout {
             .chain(p.rows.into_iter().flatten())
             .collect()
     }
-    fn cpu(&self, g: &Grid, op: Options, mode: u8, arg: &[f64], target: Option<f64>) -> Lane {
+    fn cpu_forward(&self, p: &chronopath::barrier::Solution, audit: Option<Budget>) -> Lane {
         let mut diag = BTreeMap::new();
-        if mode == 0 {
-            let p = match g.barrier(op) {
-                Ok(p) => p,
-                Err(e) => return failed(e),
-            };
-            for (key, val) in [
-                ("iterations", p.iterations as f64),
-                ("scaled_residual", p.scaled_residual),
-                ("residual_inf", p.residual_inf),
-                ("max_condition", p.max_condition),
-                ("max_linear_residual", p.max_linear_residual),
-                ("inequalities", p.inequalities as f64),
-                ("backtracks", p.backtracks as f64),
-            ] {
-                diag.insert(key.into(), val);
-            }
-            if let Some(v) = p.min_slack {
-                diag.insert("min_slack".into(), v);
-            }
-            diag.insert("mu_used".into(), p.mu);
-            let budget = budget_info(&mut diag, target.map(|t| g.assess(&p, t)));
-            return (
-                format!("{:?}", p.status),
-                self.forward(&p.x, p.seconds),
-                diag,
-                budget.into(),
-            );
+        for (key, val) in [
+            ("iterations", p.iterations as f64),
+            ("scaled_residual", p.scaled_residual),
+            ("residual_inf", p.residual_inf),
+            ("max_condition", p.max_condition),
+            ("max_linear_residual", p.max_linear_residual),
+            ("inequalities", p.inequalities as f64),
+            ("backtracks", p.backtracks as f64),
+        ] {
+            diag.insert(key.into(), val);
         }
-        let l = match g.linearize(op) {
-            Ok(s) => s,
+        if let Some(v) = p.min_slack {
+            diag.insert("min_slack".into(), v);
+        }
+        diag.insert("mu_used".into(), p.mu);
+        let budget = budget_info(&mut diag, audit);
+        (
+            format!("{:?}", p.status),
+            self.forward(&p.x, p.seconds),
+            diag,
+            budget.into(),
+        )
+    }
+
+    fn product(&self, state: &CpuLane, mode: u8, arg: &[f64]) -> Lane {
+        let mut diag = BTreeMap::new();
+        let l = match state.linear.get_or_init(|| {
+            CPU_LINEARIZATIONS.fetch_add(1, Relaxed);
+            state.solved.linearize()
+        }) {
+            Ok(l) => l,
             Err(e) => return failed(e),
         };
         diag.insert("condition".into(), l.condition());
@@ -161,19 +175,147 @@ fn flat(y: Profile) -> Vec<f64> {
     y.x.into_iter().chain(y.u).chain([y.seconds]).collect()
 }
 
+struct CpuLane {
+    solved: Solved,
+    linear: OnceLock<Result<OwnedLinearization, implicit::Error>>,
+}
+
+enum State {
+    Cpu(Vec<Result<CpuLane, Lane>>),
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Metal(Box<DeviceBatch>),
+}
+
+#[pyclass(frozen)]
+struct Prepared {
+    layout: Layout,
+    count: usize,
+    state: State,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Relaxed);
+    }
+}
+
+#[pymethods]
+impl Prepared {
+    fn product(&self, py: Python<'_>, mode: u8, args: Vec<Vec<f64>>) -> PyResult<Vec<Lane>> {
+        let l = &self.layout;
+        let width = match mode {
+            1 => l.moving.len() + 4 * l.rows.len(),
+            2 => 2 * l.nodes.len(),
+            _ => return Err(PyValueError::new_err("invalid product")),
+        };
+        if args.len() != self.count || args.iter().any(|v| v.len() != width) {
+            return Err(PyValueError::new_err("invalid batch layout"));
+        }
+        py.detach(|| match &self.state {
+            State::Cpu(lanes) => Ok(lanes
+                .iter()
+                .zip(&args)
+                .map(|(lane, arg)| match lane {
+                    Ok(cpu) => l.product(cpu, mode, arg),
+                    Err(e) => e.clone(),
+                })
+                .collect()),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            State::Metal(device) => device.product(l, mode, &args),
+        })
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+struct DeviceBatch {
+    batch: Option<chronopath::metal::OwnedBatch>,
+    valid: Vec<usize>,
+    failures: Vec<Lane>,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn metal_error(e: chronopath::metal::Error) -> PyErr {
+    PyRuntimeError::new_err(format!("Metal {e:?}"))
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl DeviceBatch {
+    fn product(&self, l: &Layout, mode: u8, args: &[Vec<f64>]) -> PyResult<Vec<Lane>> {
+        let mut out = self.failures.clone();
+        let Some(batch) = &self.batch else {
+            return Ok(out);
+        };
+        let valid = &self.valid;
+        METAL_PRODUCTS.fetch_add(1, Relaxed);
+        let products = if mode == 1 {
+            batch
+                .jvp(
+                    &valid
+                        .iter()
+                        .map(|&i| l.tangent(&args[i]))
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(metal_error)?
+                .results
+                .into_iter()
+                .map(|r| r.map(flat))
+                .collect::<Vec<_>>()
+        } else {
+            batch
+                .vjp(&valid.iter().map(|&i| l.loss(&args[i])).collect::<Vec<_>>())
+                .map_err(metal_error)?
+                .results
+                .into_iter()
+                .map(|r| r.map(|p| l.pull(p)))
+                .collect()
+        };
+        for (k, (result, &i)) in products.into_iter().zip(valid).enumerate() {
+            out[i] = match result {
+                Ok(v) => (
+                    "Ok".into(),
+                    v,
+                    diagnostics(batch.profile(k).unwrap()),
+                    "Unrequested".into(),
+                ),
+                Err(e) => failed(e),
+            };
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn diagnostics(p: &chronopath::metal::Forward) -> BTreeMap<String, f64> {
+    BTreeMap::from([
+        ("iterations".into(), p.iterations as f64),
+        ("mu_used".into(), p.mu),
+        ("device_mu".into(), f64::from(p.mu as f32)),
+        ("scaled_residual".into(), p.residual),
+        ("device_residual".into(), p.device_residual),
+    ])
+}
+
 #[cfg(all(feature = "metal", target_os = "macos"))]
 fn device(
     l: &Layout,
-    mut grids: Vec<Result<Grid, chronopath::Error>>,
+    grids: Vec<Result<Grid, chronopath::Error>>,
     mu: f64,
-    mode: u8,
-    args: &[Vec<f64>],
     target: Option<f64>,
     scale_mu: bool,
-) -> PyResult<Vec<Lane>> {
+) -> PyResult<(Vec<Lane>, State)> {
     use chronopath::metal::Metal;
-    let err = |e| PyRuntimeError::new_err(format!("Metal {e:?}"));
-    let gpu = Metal::new().map_err(err)?;
+    use std::sync::Mutex;
+    static ENGINE: Mutex<Option<Metal>> = Mutex::new(None);
+    let gpu = {
+        let mut engine = ENGINE
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("Metal init poisoned"))?;
+        if engine.is_none() {
+            *engine = Some(Metal::new().map_err(metal_error)?);
+            METAL_INITS.fetch_add(1, Relaxed);
+        }
+        engine.as_ref().unwrap().clone()
+    };
     let mut out: Vec<_> = grids
         .iter()
         .map(|g| g.as_ref().map_or_else(failed, |_| Lane::default()))
@@ -183,78 +325,47 @@ fn device(
         .enumerate()
         .filter_map(|(i, g)| g.is_ok().then_some(i))
         .collect();
+    let mut state = DeviceBatch {
+        valid,
+        failures: out.clone(),
+        batch: None,
+    };
+    let valid = &state.valid;
     if valid.is_empty() {
-        return Ok(out);
+        return Ok((out, State::Metal(Box::new(state))));
     }
-    let inputs: Vec<_> = grids.drain(..).flatten().collect();
+    let inputs: Vec<_> = grids.into_iter().flatten().collect();
+    METAL_SOLVES.fetch_add(1, Relaxed);
     let (batch, budgets) = if let Some(t) = target.filter(|_| scale_mu) {
-        let (b, audit) = gpu.solve_budget(&inputs, t).map_err(err)?;
+        let (b, audit) = gpu.solve_budget(&inputs, t).map_err(metal_error)?;
         (b, Some(audit))
     } else {
         (
-            gpu.solve(&inputs, &vec![mu; inputs.len()]).map_err(err)?,
+            gpu.solve(&inputs, &vec![mu; inputs.len()])
+                .map_err(metal_error)?,
             None,
         )
-    };
-    let products = match mode {
-        1 => Some(
-            batch
-                .jvp(
-                    &valid
-                        .iter()
-                        .map(|&i| l.tangent(&args[i]))
-                        .collect::<Vec<_>>(),
-                )
-                .map_err(err)?
-                .results
-                .into_iter()
-                .map(|r| r.map(flat))
-                .collect::<Vec<_>>(),
-        ),
-        2 => Some(
-            batch
-                .vjp(&valid.iter().map(|&i| l.loss(&args[i])).collect::<Vec<_>>())
-                .map_err(err)?
-                .results
-                .into_iter()
-                .map(|r| r.map(|p| l.pull(p)))
-                .collect(),
-        ),
-        _ => None,
     };
     for (k, &i) in valid.iter().enumerate() {
         let Some(p) = batch.profile(k) else {
             out[i] = failed(batch.results()[k].as_ref().unwrap_err());
             continue;
         };
-        let mut diag = BTreeMap::from([
-            ("iterations".into(), p.iterations as f64),
-            ("mu_used".into(), p.mu),
-            ("device_mu".into(), f64::from(p.mu as f32)),
-            ("scaled_residual".into(), p.residual),
-            ("device_residual".into(), p.device_residual),
-        ]);
-        out[i] = match &products {
-            None => {
-                let audit = target.map(|t| {
-                    budgets
-                        .as_ref()
-                        .map_or_else(|| p.assess(&inputs[k], t), |b| b[k])
-                });
-                let flag = budget_info(&mut diag, audit);
-                let status = match &batch.results()[k] {
-                    Ok(_) => "Converged".into(),
-                    Err(e) => format!("{e:?}"),
-                };
-                (status, l.forward(&p.x, p.seconds), diag, flag.into())
-            }
-            Some(values) => match &values[k] {
-                Ok(v) => ("Ok".into(), v.clone(), diag, "Unrequested".into()),
-                Err(e) => failed(e),
-            },
+        let mut diag = diagnostics(p);
+        let audit = target.map(|t| {
+            budgets
+                .as_ref()
+                .map_or_else(|| p.assess(&inputs[k], t), |b| b[k])
+        });
+        let flag = budget_info(&mut diag, audit);
+        let status = match &batch.results()[k] {
+            Ok(_) => "Converged".into(),
+            Err(e) => format!("{e:?}"),
         };
+        out[i] = (status, l.forward(&p.x, p.seconds), diag, flag.into());
     }
-    Ok(out)
+    state.batch = Some(batch);
+    Ok((out, State::Metal(Box::new(state))))
 }
 
 #[pymodule]
@@ -266,18 +377,17 @@ mod _native {
     }
     #[pyfunction]
     #[allow(clippy::too_many_arguments)]
-    fn run(
+    fn prepare(
+        py: Python<'_>,
         nodes: Vec<f64>,
         kinds: Vec<u8>,
         rows: Vec<(usize, bool)>,
         params: Vec<Vec<f64>>,
         options: (f64, f64, usize),
-        mode: u8,
-        args: Vec<Vec<f64>>,
         metal: bool,
         target: Option<f64>,
         scale_mu: bool,
-    ) -> PyResult<Vec<Lane>> {
+    ) -> PyResult<(Vec<Lane>, Prepared)> {
         let moving: Vec<_> = kinds
             .iter()
             .enumerate()
@@ -292,11 +402,6 @@ mod _native {
             || rows.windows(2).any(|w| w[0].0 > w[1].0)
             || params.is_empty()
             || params.iter().any(|p| p.len() != width)
-            || mode > 2
-            || args.len() != params.len()
-            || args
-                .iter()
-                .any(|v| v.len() != [0, width, 2 * n][mode as usize])
         {
             return Err(PyValueError::new_err("invalid batch layout"));
         }
@@ -311,39 +416,73 @@ mod _native {
             tolerance: options.1,
             max_iterations: options.2,
         };
-        let grids: Vec<_> = params.iter().map(|p| l.build(p)).collect();
+
         if (scale_mu && target.is_none())
-            || target.is_some_and(|t| {
-                mode != 0 || !t.is_finite() || t <= 0. || (scale_mu && !t.is_normal())
-            })
+            || target.is_some_and(|t| !t.is_finite() || t <= 0. || (scale_mu && !t.is_normal()))
         {
             return Err(PyValueError::new_err("invalid solve budget"));
         }
-        if metal {
-            if options.1 != 1e-9 || options.2 != 100 {
-                return Err(PyValueError::new_err("Metal uses fixed solver settings"));
-            }
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            return device(&l, grids, op.mu, mode, &args, target, scale_mu);
-            #[cfg(not(all(feature = "metal", target_os = "macos")))]
-            return Err(PyRuntimeError::new_err("Metal not compiled"));
-        }
-        Ok(grids
-            .into_iter()
-            .zip(args)
-            .map(|(g, a)| match g {
-                Ok(g) => {
-                    let mut options = op;
-                    if let Some(t) = target.filter(|_| scale_mu) {
-                        options.mu = match g.budget_mu(t) {
-                            Ok(mu) => mu,
-                            Err(e) => return failed(e),
-                        };
-                    }
-                    l.cpu(&g, options, mode, &a, target)
+        let count = params.len();
+        let (lanes, state) = py.detach(|| {
+            let grids: Vec<_> = params.iter().map(|p| l.build(p)).collect();
+            if metal {
+                if options.1 != 1e-9 || options.2 != 100 {
+                    return Err(PyValueError::new_err("Metal uses fixed solver settings"));
                 }
-                Err(e) => failed(e),
-            })
-            .collect())
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                return device(&l, grids, op.mu, target, scale_mu);
+                #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                return Err(PyRuntimeError::new_err("Metal not compiled"));
+            }
+            let (lanes, states) = grids
+                .into_iter()
+                .map(|grid| {
+                    let result = grid.map_err(failed).and_then(|g| {
+                        let mut options = op;
+                        if let Some(t) = target.filter(|_| scale_mu) {
+                            options.mu = g.budget_mu(t).map_err(failed)?;
+                        }
+                        CPU_SOLVES.fetch_add(1, Relaxed);
+                        Ok(g.prepare(options))
+                    });
+                    match result {
+                        Ok(Ok(solved)) => {
+                            let audit = target.map(|t| solved.assess(t));
+                            (
+                                l.cpu_forward(solved.solution(), audit),
+                                Ok(CpuLane {
+                                    solved,
+                                    linear: OnceLock::new(),
+                                }),
+                            )
+                        }
+                        Ok(Err(e)) => (failed(e), Err(failed(implicit::Error::Forward(e)))),
+                        Err(error) => (error.clone(), Err(error)),
+                    }
+                })
+                .unzip();
+            Ok((lanes, State::Cpu(states)))
+        })?;
+        LIVE.fetch_add(1, Relaxed);
+        Ok((
+            lanes,
+            Prepared {
+                layout: l,
+                count,
+                state,
+            },
+        ))
+    }
+
+    #[pyfunction]
+    fn stats() -> BTreeMap<&'static str, usize> {
+        BTreeMap::from([
+            ("live", LIVE.load(Relaxed)),
+            ("cpu_solves", CPU_SOLVES.load(Relaxed)),
+            ("cpu_linearizations", CPU_LINEARIZATIONS.load(Relaxed)),
+            ("metal_inits", METAL_INITS.load(Relaxed)),
+            ("metal_solves", METAL_SOLVES.load(Relaxed)),
+            ("metal_products", METAL_PRODUCTS.load(Relaxed)),
+        ])
     }
 }

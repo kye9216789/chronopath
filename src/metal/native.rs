@@ -9,6 +9,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     mem::size_of_val,
     ptr::NonNull,
+    sync::{Arc, Mutex},
 };
 
 unsafe extern "C" {
@@ -35,8 +36,16 @@ impl Drop for Handle {
         unsafe { cp_drop(self.0.as_ptr()) }
     }
 }
+unsafe impl Send for Handle {}
+
+struct Context {
+    device: Handle,
+}
+unsafe impl Sync for Context {}
+
+#[derive(Clone)]
 pub struct Metal {
-    ctx: Handle,
+    ctx: Arc<Context>,
     pub name: String,
     pub recommended_bytes: u64,
 }
@@ -56,13 +65,14 @@ pub struct Timing {
     pub readback: usize,
     pub buffer_bytes: usize,
 }
-pub struct Batch<'a> {
-    engine: &'a Metal,
+pub type Batch<'a> = OwnedBatch;
+pub struct OwnedBatch {
+    engine: Metal,
     n: usize,
     stride: usize,
     counts: Vec<usize>,
     inexact: Vec<Vec<(usize, f64)>>,
-    state: Handle,
+    state: Mutex<Handle>,
     results: Vec<Result<Forward, Error>>,
     limited: std::collections::BTreeMap<usize, Forward>,
     pub timing: Timing,
@@ -72,7 +82,7 @@ impl Forward {
         grid.assess_export(&self.x, self.seconds, self.mu, None, target)
     }
 }
-impl Batch<'_> {
+impl OwnedBatch {
     pub fn profile(&self, lane: usize) -> Option<&Forward> {
         self.results
             .get(lane)?
@@ -215,7 +225,7 @@ impl Metal {
             .ok_or(Error::Unavailable)?,
         );
         Ok(Self {
-            ctx,
+            ctx: Arc::new(Context { device: ctx }),
             name: unsafe { CStr::from_ptr(name.as_ptr()) }
                 .to_string_lossy()
                 .into_owned(),
@@ -231,7 +241,7 @@ impl Metal {
     ) -> Result<f64, Error> {
         let t = unsafe {
             cp_run(
-                self.ctx.0.as_ptr(),
+                self.ctx.device.0.as_ptr(),
                 state.0.as_ptr(),
                 mode,
                 dims.as_ptr(),
@@ -245,11 +255,11 @@ impl Metal {
             Err(Error::Dispatch)
         }
     }
-    pub fn solve_budget<'a>(
-        &'a self,
+    pub fn solve_budget(
+        &self,
         grids: &[Grid],
         target: f64,
-    ) -> Result<(Batch<'a>, Vec<Budget>), Error> {
+    ) -> Result<(OwnedBatch, Vec<Budget>), Error> {
         if !target.is_normal() || target <= 0. {
             return Err(Error::Unsupported);
         }
@@ -270,7 +280,7 @@ impl Metal {
         Ok((batch, budgets))
     }
     /// Equal node counts, one positive barrier parameter per lane.
-    pub fn solve<'a>(&'a self, grids: &[Grid], mus: &[f64]) -> Result<Batch<'a>, Error> {
+    pub fn solve(&self, grids: &[Grid], mus: &[f64]) -> Result<OwnedBatch, Error> {
         let batch = grids.len();
         let n = grids.first().ok_or(Error::Shape)?.fixed.len();
         if batch != mus.len()
@@ -307,7 +317,7 @@ impl Metal {
         }
         let upload = size_of_val(input.as_slice());
         let state = Handle(
-            NonNull::new(unsafe { cp_state(self.ctx.0.as_ptr(), input.as_ptr(), upload) })
+            NonNull::new(unsafe { cp_state(self.ctx.device.0.as_ptr(), input.as_ptr(), upload) })
                 .ok_or(Error::Allocation)?,
         );
         let mut io = vec![0.; batch * width];
@@ -355,13 +365,13 @@ impl Metal {
             })
             .collect();
         let readback = size_of_val(io.as_slice());
-        Ok(Batch {
-            engine: self,
+        Ok(OwnedBatch {
+            engine: self.clone(),
             n,
             stride,
             inexact,
             counts: input.chunks_exact(stride).map(|s| s[1] as usize).collect(),
-            state,
+            state: Mutex::new(state),
             results,
             limited,
             timing: Timing {
@@ -379,7 +389,7 @@ pub struct Products<T> {
     pub results: Vec<Result<T, Error>>,
     pub timing: Timing,
 }
-impl Batch<'_> {
+impl OwnedBatch {
     fn products<T>(
         &self,
         count: usize,
@@ -405,7 +415,7 @@ impl Batch<'_> {
             errors.push(result.map(|mode| lane[0] = mode));
         }
         let device_seconds = self.engine.dispatch(
-            &self.state,
+            &*self.state.lock().map_err(|_| Error::Dispatch)?,
             1,
             [count as u32, n as u32, self.stride as u32, width as u32],
             &mut io,

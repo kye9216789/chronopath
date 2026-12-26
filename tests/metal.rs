@@ -417,3 +417,50 @@ fn inflated_curvature_overflow_is_lane_local() {
         assert!((j.x[1] / reference.x[1] - 1.).abs() < 1e-5);
     }
 }
+
+#[test]
+fn owned_batch_serializes_shared_scratch() {
+    use chronopath::barrier::implicit::{Parameters, Profile};
+    let batch = Metal::new()
+        .unwrap()
+        .solve(&[grid(16, 1.)], &[0.02])
+        .unwrap();
+    let product = |i: usize| {
+        let scale = (i + 1) as f64;
+        if i.is_multiple_of(2) {
+            let seed = Parameters {
+                rows: vec![[0., 0., 0., scale]; 16],
+                fixed: vec![0.; 17],
+            };
+            let p = batch.jvp(&[seed]).unwrap().results.remove(0).unwrap();
+            p.x.into_iter()
+                .chain(p.u)
+                .chain([p.seconds])
+                .map(f64::to_bits)
+                .collect::<Vec<_>>()
+        } else {
+            let loss = Profile {
+                x: vec![0.; 17],
+                u: vec![0.; 16],
+                seconds: scale,
+            };
+            let d = batch.vjp(&[loss]).unwrap().results.remove(0).unwrap();
+            d.rows
+                .into_iter()
+                .flatten()
+                .chain(d.fixed)
+                .map(f64::to_bits)
+                .collect()
+        }
+    };
+    let expected: Vec<_> = (0..8).map(product).collect();
+    std::thread::scope(|scope| {
+        for (i, reference) in expected.iter().enumerate() {
+            scope.spawn(move || {
+                for _ in 0..4 {
+                    assert_eq!(&product(i), reference);
+                }
+            });
+        }
+    });
+}

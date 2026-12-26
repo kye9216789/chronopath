@@ -22,7 +22,8 @@ class _Solve(torch.autograd.Function):
             raise TypeError("tensor dtype must match the selected backend")
         params = _host(p)
         params.setflags(write=False)
-        result = spec.solve(params)
+        prepared = spec.prepare(params)
+        result = prepared.result
         if strict:
             result.require()
         valid = np.array([s == "Converged" for s in result.status]).reshape(p.shape[:-1])
@@ -31,7 +32,8 @@ class _Solve(torch.autograd.Function):
         ctx.mark_non_differentiable(mask)
         ctx.save_for_backward(p)
         ctx.params = params if ctx.needs_input_grad[0] else None
-        ctx.spec, ctx.valid = spec, valid.copy()
+        ctx.state = prepared if ctx.needs_input_grad[0] else None
+        ctx.valid = valid.copy()
         return torch.from_numpy(values).to(p.device), mask
 
     @staticmethod
@@ -42,7 +44,7 @@ class _Solve(torch.autograd.Function):
         loss = _host(grad)
         if np.any((~ctx.valid[..., None]) & (loss != 0)):
             raise RuntimeError("nonzero cotangent on failed lane")
-        result = ctx.spec.vjp(ctx.params, loss)
+        result = ctx.state.vjp(loss)
         for i, (ok, status) in enumerate(zip(ctx.valid.flat, result.status)):
             if ok and status != "Ok":
                 raise RuntimeError(f"ChronoPath backward lane {i}: {status}")

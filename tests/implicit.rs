@@ -264,3 +264,37 @@ fn thin_and_ill_conditioned() {
         Err(Error::Forward(Failure::IllConditioned))
     ));
 }
+
+#[test]
+fn owned_products_outlive_solution() {
+    let linear = coupled(0.).prepare(options()).unwrap().linearize().unwrap();
+    let seed = direction(&linear);
+    let expected = coupled(0.)
+        .linearize(options())
+        .unwrap()
+        .jvp(&seed)
+        .unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let actual = linear.jvp(&seed).unwrap();
+                assert!(
+                    flat(&actual)
+                        .map(f64::to_bits)
+                        .eq(flat(&expected).map(f64::to_bits))
+                );
+            });
+        }
+    });
+    let loose = coupled(0.)
+        .prepare(Options {
+            tolerance: 0.2,
+            ..options()
+        })
+        .unwrap();
+    assert_eq!(loose.solution().status, Status::Converged);
+    assert!(matches!(
+        loose.linearize(),
+        Err(Error::InsufficientAccuracy)
+    ));
+}

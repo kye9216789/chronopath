@@ -1,5 +1,6 @@
 """First-order CPU JAX transforms with an explicit host callback."""
 
+from functools import lru_cache
 import math
 import numpy as np
 import jax
@@ -17,18 +18,37 @@ def _shape(p, *args, spec, mode):
     return p.shape[:-1] + (spec.inputs if mode == 2 else spec.outputs,)
 
 
+_CAPACITY = 16
+
+
+@lru_cache(maxsize=_CAPACITY)
+def _prepared(spec, count, packed):
+    """Exact primal bytes serve as a replayable token across callback boundaries."""
+    params = np.frombuffer(packed, dtype=spec.dtype).reshape(count, spec.inputs)
+    return spec.prepare(params)
+
+
 def _call(*args, spec, mode):
     shape = _shape(*args, spec=spec, mode=mode)
     count = math.prod(shape[:-1])
 
-    def host(*values):
-        arrays = [np.asarray(a).reshape((count, a.shape[-1])) for a in values]
-        result = (spec.solve, spec.jvp, spec.vjp)[mode](*arrays)
-        expected = "Converged" if mode == 0 else "Ok"
+    def host(p, *seeds):
+        params = np.asarray(p).reshape(count, spec.inputs)
+        if mode == 0:
+            result = spec.solve(params)
+        else:
+            state = _prepared(spec, count, params.tobytes())
+            if seeds:
+                seed = np.asarray(seeds[0]).reshape(count, seeds[0].shape[-1])
+                result = state.jvp(seed) if mode == 1 else state.vjp(seed)
+            else:
+                result = state.result
+        expected = "Ok" if seeds else "Converged"
+        values = result.values.copy() if mode == 3 else result.values
         for i, status in enumerate(result.status):
             if status != expected:
-                result.values[i] = np.nan
-        return result.values.reshape(shape)
+                values[i] = np.nan
+        return values.reshape(shape)
 
     return jax.pure_callback(
         host, jax.ShapeDtypeStruct(shape, spec.dtype), *args, vmap_method="sequential"
@@ -40,16 +60,23 @@ def _abstract(p, *args, spec, mode):
 
 
 def _batch(args, dims, *, spec, mode):
+    if dims[0] is None:
+        return jax.lax.map(
+            lambda seed: _product.bind(args[0], seed, spec=spec, mode=mode),
+            jnp.moveaxis(args[1], dims[1], 0),
+        ), 0
     size = next(a.shape[d] for a, d in zip(args, dims) if d is not None)
     inputs = [batching.bdim_at_front(a, d, size) for a, d in zip(args, dims)]
-    return (_op if mode == 0 else _product).bind(*inputs, spec=spec, mode=mode), 0
+    return (_op if mode in (0, 3) else _product).bind(*inputs, spec=spec, mode=mode), 0
 
 
 def _jvp(primals, tangents, *, spec, mode):
     (p,) = primals
     (t,) = tangents
+    if mode == 3:
+        _higher()
     return (
-        _op.bind(p, spec=spec, mode=0),
+        _op.bind(p, spec=spec, mode=3),
         _product.bind(p, ad.instantiate_zeros(t), spec=spec, mode=1),
     )
 
