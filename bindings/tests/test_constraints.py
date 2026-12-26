@@ -3,6 +3,7 @@ from importlib.util import find_spec
 import numpy as np
 import pytest
 
+import chronopath as cp
 from chronopath import Problem
 from chronopath.constraints import compile_constraints, velocity_rows
 from chronopath.kinematics import joint_constraints
@@ -214,6 +215,62 @@ def check_affine(a, xp, backend, solve, host):
         )
 
 
+@pytest.mark.parametrize("e, f, g", [(-120, -47, 15), (-126, -52, 10), (-120, -50, 12)])
+def test_opposite_bound_scale(e, f, g):
+    q = np.array([2.0**e, -(2.0**e)], dtype="f")
+
+    def rows(opposite):
+        lo = np.array([-opposite, -(2.0**f)], dtype="f")
+        return velocity_rows(q, lo, -lo[::-1], xp=np)
+
+    result = rows(2.0**g)
+    np.testing.assert_array_equal(result, rows(1.0))
+    assert (result[:, 1] >= np.finfo("f").tiny).all()
+    np.testing.assert_array_equal(
+        result[:, 3].astype(float) / result[:, 1], 2.0 ** (2 * (f - e))
+    )
+
+
+def underflow_case(dtype, at_end):
+    exponent, speed = (-90, 2.0**-60) if dtype == np.float32 else (-600, 2.0**-500)
+    k = -1 if at_end else 0
+    q = np.ones((6, 3, 1), dtype=dtype)
+    q[:, k, 0] = np.array([-1, 1, -1, 1, 0, 0]) * 2.0**exponent
+    lo = np.full_like(q, -5.0)
+    hi = np.full_like(q, 5.0)
+    lo[:, k, 0] = [0, -1, -1, 0, 0, -1]
+    hi[:, k, 0] = [1, 0, 0, 1, 1, 0]
+    return (q, lo, hi), {"end" if at_end else "start": speed}
+
+
+@pytest.mark.parametrize("at_end", [False, True])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_underflow_signed_endpoints(dtype, at_end):
+    (q, lo, hi), options = underflow_case(dtype, at_end)
+    spec, p = joint_constraints(
+        NODES, q, np.zeros_like(q), lo, hi, -10.0, 10.0, xp=np, **options
+    )
+    result = spec.solve(p.astype(float))
+    np.testing.assert_array_equal(
+        np.isfinite(result.values[:, -1]), [False, False, True, True, True, True]
+    )
+
+
+@pytest.mark.parametrize("dtype, exponent", [(np.float32, -60), (np.float64, -500)])
+def test_rounded_subnormal_product(dtype, exponent):
+    speed = 2.0**exponent
+    unit = float(np.finfo(dtype).smallest_subnormal)
+    q = np.ones((4, 3, 1), dtype=dtype)
+    q[:, 0, 0] = np.array([-1.25, -1.0, 1.0, 1.25]) * (unit / speed)
+    hi = np.ones_like(q)
+    hi[:, 0, 0] = unit
+    spec, p = compile_constraints(NODES, velocity=(q, -hi, hi), start=speed, xp=np)
+    result = spec.solve(p.astype(float))
+    np.testing.assert_array_equal(
+        np.isfinite(result.values[:, -1]), [False, True, True, False]
+    )
+
+
 def mixed_points():
     points = np.tile(POINT, (5, 1))
     points[1, 0] = 0
@@ -310,6 +367,114 @@ if find_spec("jax"):
 
             grad = jax.jit(jax.grad(lambda x: rows(x).sum()))(z)
             check_tiny(np.asarray(jax.jit(rows)(z)), np.asarray(grad))
+
+    def jax_backends():
+        if jax.default_backend() == "gpu":
+            return ["cuda"]
+        return ["cpu", "metal"] if cp.has_metal() else ["cpu"]
+
+    @pytest.mark.parametrize("backend", jax_backends())
+    def test_failed_pullbacks(backend):
+        with jax.enable_x64(True):
+            dtype = jnp.float64 if backend == "cpu" else jnp.float32
+            points = np.tile(POINT, (5, 1))
+            points[1, 4:6] = [50.0, 60.0]
+            points[2, 2:4] = [-10.0, -9.0]
+            points[3, 2:4] = [-0.4, -0.4]
+            points[4, 2:4] = [2.0, 1.0]
+            x = jnp.asarray(points, dtype=dtype)
+            spec, p = compile_joint(x, jnp, backend)
+            y, pullback = jax.vjp(lambda a: jax_solve(spec, a), p)
+            assert jnp.isfinite(y[0]).all() and jnp.isnan(y[1:]).all()
+            seed = jnp.zeros_like(y).at[0, -1].set(1.0)
+            (masked,) = pullback(seed)
+            np.testing.assert_array_equal(masked[1:], 0.0)
+            for weight in (1.0, np.nan):
+                (unmasked,) = pullback(seed.at[1:, 0].set(weight))
+                assert jnp.isnan(unmasked[1:]).all()
+                np.testing.assert_array_equal(unmasked[0], masked[0])
+
+            def times(z, shared):
+                return jax_solve(*compile_joint(z + shared, jnp, backend))[..., -1]
+
+            def loss(z, shared):
+                t = times(z, shared)
+                return jnp.where(jnp.isfinite(t), t, 0.0).sum()
+
+            shared = jnp.zeros_like(x[0])
+            grad = jax.jit(jax.grad(loss, (0, 1)))
+            per_lane, total = grad(x, shared)
+            _, expected = grad(x[:1], shared)
+            np.testing.assert_array_equal(per_lane[1:], 0.0)
+            np.testing.assert_allclose(total, expected, atol=2e-6)
+            unmasked = jax.jit(jax.vmap(jax.grad(times)))(x, jnp.zeros_like(x))
+            assert jnp.isnan(unmasked[1:, 0]).all()
+
+    @pytest.mark.parametrize("backend", jax_backends())
+    def test_conflicting_linear_rows(backend):
+        with jax.enable_x64(True):
+            dtype = jnp.float64 if backend == "cpu" else jnp.float32
+            a = jnp.ones((2, 3, 2), dtype=dtype)
+            lo = (-2.0 * a).at[1, 0, 0].set(1.0)
+            hi = (2.0 * a).at[1, 0, 1].set(-1.0)
+
+            def time(bound, count):
+                spec, p = compile_constraints(
+                    NODES,
+                    linear=(a[:count], 0.0, 0.0, lo[:count], hi[:count] + bound),
+                    discretization="collocation",
+                    xp=jnp,
+                    backend=backend,
+                )
+                return jax_solve(spec, p)[0, -1]
+
+            shared = jnp.zeros((3, 2), dtype=dtype)
+            single, mixed = (jax.value_and_grad(time)(shared, k) for k in (1, 2))
+            for actual, expected in zip(mixed, single):
+                np.testing.assert_allclose(actual, expected, atol=2e-6)
+                assert jnp.isfinite(actual).all()
+
+    @pytest.mark.parametrize("backend", jax_backends())
+    def test_jax_velocity_extremes(backend):
+        with jax.enable_x64(True):
+            dtype = np.float64 if backend == "cpu" else np.float32
+            for at_end in (False, True):
+                fields, options = underflow_case(dtype, at_end)
+                q, lo, hi = map(jnp.asarray, fields)
+                y = jax_solve(
+                    *joint_constraints(
+                        NODES,
+                        q,
+                        jnp.zeros_like(q),
+                        lo,
+                        hi,
+                        -10.0,
+                        10.0,
+                        backend=backend,
+                        xp=jnp,
+                        **options,
+                    )
+                )
+                np.testing.assert_array_equal(
+                    jnp.isfinite(y[:, -1]), [False, False, True, True, True, True]
+                )
+            t = jnp.array([[1.0, 2.0**-120]] * 3, dtype=dtype)
+            lo = jnp.array([-2.0, -(2.0**15)], dtype=dtype)
+            hi = jnp.array([2.0, 2.0**-47], dtype=dtype)
+            y = jax_solve(
+                *joint_constraints(
+                    NODES,
+                    t,
+                    jnp.zeros_like(t),
+                    lo,
+                    hi,
+                    -10.0,
+                    10.0,
+                    backend=backend,
+                    xp=jnp,
+                )
+            )
+            np.testing.assert_allclose(y[-1], 1.00099552, atol=2e-6)
 
     def test_jax():
         backend = "cuda" if jax.default_backend() == "gpu" else "cpu"

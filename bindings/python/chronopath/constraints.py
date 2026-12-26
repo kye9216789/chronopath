@@ -31,11 +31,9 @@ def velocity_rows(q_s, lo, hi, *, xp):
     upper = xp.where(forward, hi, -lo)
     finite = xp.isfinite(q_s) & xp.isfinite(lo) & xp.isfinite(hi)
     active = finite & (q_s != 0) & (lower <= upper) & (lo <= hi)
-    scale = xp.maximum(xp.abs(q_s), xp.maximum(xp.abs(lo), xp.abs(hi)))
-    effective = xp.maximum(xp.abs(q_s), upper)
+    scale = xp.maximum(xp.abs(q_s), upper)
     power = 63 if q_s.dtype == xp.float32 else 511
     tiny = 2.0**-power
-    scale = xp.where(effective < scale * tiny, effective, scale)
     scale = _stop_gradient(xp.where(active, scale, one), xp)
     tangent, low, high = (
         xp.where(active, x, zero) / scale for x in (q_s, lower, upper)
@@ -82,9 +80,23 @@ def _velocity_nodes(velocity, endpoints, xp):
     def boundary(i, kind, speed):
         if kind == "free":
             return limits[..., i, :, :]
-        value = q_s[..., i, :] * speed[..., None]
+        tangent = q_s[..., i, :]
+        value = tangent * speed[..., None]
         lower, upper = lo[..., i, :], hi[..., i, :]
         valid = xp.isfinite(value) & xp.isfinite(lower) & xp.isfinite(upper)
+        if kind == "fixed":
+            info = xp.finfo(q_s.dtype)
+            small = xp.abs(value) <= info.tiny
+            boost = 1.0 / float(info.eps)
+            scaled = xp.where(small, tangent, zero[..., i, :]) * boost
+            value = xp.where(small, scaled * speed[..., None], value)
+            lower, upper = (
+                xp.where(small, xp.clip(bound, -1.0, 1.0) * boost, bound)
+                for bound in (lower, upper)
+            )
+            valid = (
+                valid & ((tangent >= 0) | (lower < 0)) & ((tangent <= 0) | (upper > 0))
+            )
         return _constant_rows(
             valid & (lower <= value) & (value <= upper), zero[..., i, :], xp
         )
@@ -92,17 +104,6 @@ def _velocity_nodes(velocity, endpoints, xp):
     first = boundary(0, *endpoints[0])
     last = boundary(-1, *endpoints[1])
     return first, xp.concatenate((limits[..., 1:-1, :, :], last[..., None, :, :]), -3)
-
-
-def _isolate_invalid(parameters, fixed_count, xp):
-    fixed = parameters[..., :fixed_count]
-    rows = parameters[..., fixed_count:].reshape((*parameters.shape[:-1], -1, 4))
-    a, b, lo, hi = (rows[..., i] for i in range(4))
-    impossible = (lo > hi) | ((a == 0) & (b == 0) & ((lo > 0) | (hi < 0)))
-    invalid = xp.any(impossible, -1) | ~xp.all(xp.isfinite(parameters), -1)
-    if fixed_count:
-        invalid = invalid | xp.any(fixed <= 0, -1)
-    return xp.where(invalid[..., None], _stop_gradient(parameters, xp), parameters)
 
 
 def compile_constraints(
@@ -157,7 +158,4 @@ def compile_constraints(
     rows += tuple((i, right) for i in range(len(nodes) - 1) for right in sides)
     spec = Problem(nodes, kinds, rows, **options)
     body = xp.concatenate(stages, -2).reshape((*batch, -1))
-    parameters = xp.concatenate((*prefix, body), -1)
-    if xp.__name__ == "jax.numpy" and spec.backend == "cpu":
-        parameters = _isolate_invalid(parameters, kinds.count("fixed"), xp)
-    return spec, parameters
+    return spec, xp.concatenate((*prefix, body), -1)
