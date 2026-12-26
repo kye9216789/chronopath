@@ -251,3 +251,34 @@ def test_recycled_cuda_buffers(launcher, k):
                     grad[0].cpu(), ref.vjp(loss.astype(float)).require(), atol=1e-5
                 )
             assert baseline == got
+
+
+@cuda
+@pytest.mark.parametrize(
+    "spans,e,m,k,dv,dw,expected",
+    [
+        ((1, 1), 86, 80, -100, 0, 0, -4.993330252215962e-10),
+        ((1, 4), 84, 80, -100, 0, 0, -9.986660504431924e-9),
+        ((2**-49, 2**-49), 52, 50, 0, 50, 120, -0.002094354505019042),
+    ],
+)
+def test_free_time_edges(spans, e, m, k, dv, dw, expected):
+    def close(actual, reference):
+        np.testing.assert_allclose(float(actual), reference, rtol=1e-5, atol=2**-149)
+
+    spec = cp.Problem(
+        (0, spans[0] / 2, sum(spans) / 2),
+        ("stop", "free", "stop"),
+        ((0, True), (1, False)),
+        2.0**m,
+        "cuda",
+    )
+    x, scale = 2.0**e, 2.0**k
+    p = np.array([0, scale, x * scale / 2, 1.5 * x * scale, 0, 1, x / 2, 1.5 * x], "f")
+    v = np.eye(8, dtype="f")[3] * 2.0**dv
+    w = np.eye(6, dtype="f")[-1] * 2.0**dw
+    close(spec.jvp(p, v).require()[-1], expected * 2.0 ** (dv - dw))
+    close(spec.vjp(p, w).require()[3], expected)
+    if e == 86:
+        w[1], w[-1] = np.finfo("f").tiny, 16
+        close(spec.vjp(p, w).require()[3], -3.640549251906271e-9)

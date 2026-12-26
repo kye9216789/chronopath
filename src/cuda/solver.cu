@@ -48,6 +48,10 @@ struct Wide { float m; int e; };
 __device__ Wide wide(float x,int shift=0){
     if(!isfinite(x))return {NAN,0};
     if(x==0)return {0,0};
+    if(fabsf(x)<0x1p-126f){
+        x=__fmul_rn(x,0x1p24f);
+        shift-=24;
+    }
     uint bits=__float_as_uint(x);
     return {__uint_as_float((bits&0x807fffffu)|0x3f800000u),
             int((bits>>23)&255)-127+shift};
@@ -105,7 +109,7 @@ __device__ bool assemble(Node *v,Row *rows,uint n,uint m,float mu,float& time,bo
             Node &p=v[i+k];
             if(p.fixed)continue;
             float speed=k?b:a,g=0.5f*t/s/speed;
-            p.time=product && (g==0 || p.time>0) ? 1 : p.time-g;
+            p.time=product && (g<0x1p-126f || p.time>0) ? 1 : p.time-g;
             add_term(p,-g,g*(0.5f/p.x+1/speed/s));
             if(!k && !v[i+1].fixed)v[i].off=g/b/s;
         }

@@ -85,7 +85,7 @@ fn main() {
         let mut d = lin.zeros();
         d.fixed[0] = a[0];
         d.fixed[3] = a[1];
-        for (r, chunk) in d.rows.iter_mut().zip(a[2..].chunks_exact(4)) {
+        for (r, chunk) in d.rows.iter_mut().zip(a[2..].as_chunks::<4>().0) {
             r.copy_from_slice(chunk);
         }
         let p = lin.jvp(&d).unwrap();
