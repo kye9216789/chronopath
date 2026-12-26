@@ -109,8 +109,112 @@ impl Range {
     }
 }
 
-// Eliminate the neighboring coordinate using all lower/upper line pairs.
-// Equal parallel lines force a boundary even if the projected interval is wide.
+type Line = (Q, Q);
+
+struct Segment<'a> {
+    line: &'a Line,
+    start: Option<Q>,
+}
+
+fn crossing(left: &Line, right: &Line) -> Q {
+    let difference = |a: &Q, b: &Q| {
+        (
+            a.numer() * b.denom() - b.numer() * a.denom(),
+            a.denom() * b.denom(),
+        )
+    };
+    let (dc, dc_scale) = difference(&left.1, &right.1);
+    let (dm, dm_scale) = difference(&right.0, &left.0);
+    let (num, den) = (dc * dm_scale, dm * dc_scale);
+    if den < Zero::zero() {
+        Q::new_raw(-num, -den)
+    } else {
+        Q::new_raw(num, den)
+    }
+}
+
+fn before(a: &Q, b: &Q) -> bool {
+    a.numer() * b.denom() < b.numer() * a.denom()
+}
+
+fn envelope<'a>(lines: impl Iterator<Item = &'a Line>) -> Vec<Segment<'a>> {
+    let mut hull: Vec<Segment<'a>> = Vec::new();
+    for line in lines {
+        let start = loop {
+            let Some(last) = hull.last() else { break None };
+            let t = crossing(last.line, line);
+            if last.start.as_ref().is_none_or(|s| before(s, &t)) {
+                break Some(t);
+            }
+            hull.pop();
+        };
+        hull.push(Segment { line, start });
+    }
+    hull
+}
+
+pub(crate) fn eliminate<E>(
+    lower: &[Line],
+    upper: &[Line],
+    mut restrict: impl FnMut(Q, Q) -> Result<(), E>,
+) -> Result<bool, E> {
+    let offset = lower.len() - upper.len();
+    let mut tight = false;
+    if lower.len() * upper.len() <= 16 {
+        for (i, (m, c)) in lower.iter().enumerate() {
+            for (j, (n, d)) in upper.iter().enumerate() {
+                if i == j + offset {
+                    tight |= i != 0 && c == d;
+                } else {
+                    tight |= m == n && c == d;
+                    restrict(m - n, d - c)?;
+                }
+            }
+        }
+        return Ok(tight);
+    }
+    let mut order: Vec<_> = (0..lower.len()).collect();
+    order.sort_unstable_by(|&i, &j| lower[i].0.cmp(&lower[j].0));
+    let mut lows = Vec::new();
+    let mut highs = Vec::new();
+    for group in order.chunk_by(|&i, &j| lower[i].0 == lower[j].0) {
+        let i = *group.iter().max_by_key(|&&i| (&lower[i].1, i)).unwrap();
+        lows.push(&lower[i]);
+        if let Some(j) = group
+            .iter()
+            .filter_map(|i| i.checked_sub(offset))
+            .min_by_key(|&j| (&upper[j].1, std::cmp::Reverse(j)))
+        {
+            highs.push(&upper[j]);
+            if lower[i].1 > upper[j].1 {
+                restrict(Q::zero(), &upper[j].1 - &lower[i].1)?;
+            }
+            tight |= (i != 0 || j != 0 || offset != 0) && lower[i].1 == upper[j].1;
+        }
+    }
+    let bottom = envelope(lows.into_iter());
+    let top = envelope(highs.into_iter().rev());
+    let (mut i, mut j) = (0, 0);
+    loop {
+        let (m, c) = bottom[i].line;
+        let (n, d) = top[j].line;
+        restrict(m - n, d - c)?;
+        match (bottom.get(i + 1), top.get(j + 1)) {
+            (None, None) => break,
+            (Some(_), None) => i += 1,
+            (None, Some(_)) => j += 1,
+            (Some(l), Some(u)) => {
+                if before(l.start.as_ref().unwrap(), u.start.as_ref().unwrap()) {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+    }
+    Ok(tight)
+}
+
 fn project(
     here: &mut Range,
     neighbor: &Range,
@@ -122,7 +226,6 @@ fn project(
     if let Some(hi) = &neighbor.hi {
         upper.push((Q::zero(), hi.clone()));
     }
-    let mut tight = false;
     for r in rows {
         let (a, b) = (&r.c[side], &r.c[1 - side]);
         if b.is_zero() {
@@ -139,16 +242,7 @@ fn project(
             upper.push((slope, h / b));
         }
     }
-    for (i, (m, c)) in lower.iter().enumerate() {
-        for (j, (n, d)) in upper.iter().enumerate() {
-            // Only the first pair can be two fixed interval endpoints.
-            if (i != 0 || j != 0 || neighbor.hi.is_none()) && m == n && c == d {
-                tight = true;
-            }
-            here.restrict(m - n, d - c)?;
-        }
-    }
-    Ok(tight)
+    eliminate(&lower, &upper, |a, b| here.restrict(a, b))
 }
 
 impl<'a> Problem<'a> {
@@ -445,22 +539,209 @@ impl Projection {
 }
 
 impl Grid {
+    fn constant_row(&self, i: usize, row: Adjacent) -> bool {
+        if row.row.a == 0. {
+            let at = usize::from(matches!(row.at, Endpoint::Right));
+            row.row.b == 0. || self.fixed[i + at].is_some()
+        } else {
+            self.fixed[i].is_some() && self.fixed[i + 1].is_some()
+        }
+    }
+
+    fn verify_endpoint(
+        &self,
+        i: usize,
+        side: usize,
+        support: Option<usize>,
+        value: &Q,
+        other: f64,
+    ) -> Option<()> {
+        let mut bracket = Range {
+            lo: value.clone(),
+            hi: Some(value.clone()),
+        };
+        bracket.outward(&mut false).ok()?;
+        let ends = [
+            number(&bracket.lo).ok()?,
+            number(bracket.hi.as_ref()?).ok()?,
+        ];
+        for (j, &row) in self.stages[i].iter().enumerate() {
+            if Some(j) == support {
+                continue;
+            }
+            let bounds = row.bounds();
+            for end in ends {
+                let (l, r) = if side == 0 {
+                    (end, other)
+                } else {
+                    (other, end)
+                };
+                let (_, lo, hi) = row.row_enclosure(l, r, self.spans[i])?;
+                if !(lo >= bounds.lower && hi <= bounds.upper) {
+                    let strip = self.exact_strip(i, row).ok()?;
+                    if let Some(strip) = strip {
+                        let v = &strip.c[side] * value + &strip.c[1 - side] * q(other);
+                        if v < strip.lo || v > strip.hi {
+                            return None;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn supported_range(
+        &self,
+        i: usize,
+        side: usize,
+        domain: Projection,
+        neighbor: Projection,
+    ) -> Option<Range> {
+        let span = self.spans[i];
+        let rows = &self.stages[i];
+        let mut range = domain;
+        let mut supports = [None; 2];
+        for (j, &row) in rows.iter().enumerate() {
+            let prev = range;
+            range.restrict(neighbor, row, span, side)?;
+            if range.lo > prev.lo {
+                supports[0] = Some(j);
+            }
+            if range.hi < prev.hi {
+                supports[1] = Some(j);
+            }
+        }
+        let endpoint = |upper: bool| -> Option<Q> {
+            let support = supports[usize::from(upper)];
+            let mut other = neighbor.lo;
+            let mut selectable = neighbor.lo < neighbor.hi;
+            let value = if let Some(j) = support {
+                let row = rows[j];
+                let strip = self.exact_strip(i, row).ok()??;
+                let a = &strip.c[side];
+                let b = &strip.c[1 - side];
+                if a.is_zero() {
+                    return None;
+                }
+                selectable &= b.is_zero();
+                if !b.is_zero() && ((a > &Q::zero()) == (b > &Q::zero())) != upper {
+                    other = neighbor.hi;
+                }
+                let rhs = if (a > &Q::zero()) == upper {
+                    strip.hi
+                } else {
+                    strip.lo
+                };
+                if !other.is_finite() {
+                    return None;
+                }
+                (rhs - b * q(other)) / a
+            } else {
+                let limit = if upper { domain.hi } else { domain.lo };
+                if !limit.is_finite() {
+                    return None;
+                }
+                q(limit)
+            };
+
+            if value < q(domain.lo) || (domain.hi.is_finite() && value > q(domain.hi)) {
+                return None;
+            }
+            if selectable {
+                let mut feasible = neighbor;
+                let fixed = Projection::node(Some(number(&value).ok()?));
+                for &row in rows {
+                    feasible.restrict(fixed, row, span, 1 - side)?;
+                }
+                other = feasible.midpoint();
+                if !other.is_finite() || other < neighbor.lo || other > neighbor.hi {
+                    return None;
+                }
+            }
+            self.verify_endpoint(i, side, support, &value, other)?;
+            Some(value)
+        };
+        let lo = endpoint(false)?;
+        if range.hi.is_infinite()
+            && rows.iter().all(|r| {
+                r.row.a == 0.
+                    && (r.row.b == 0. || usize::from(matches!(r.at, Endpoint::Right)) != side)
+            })
+        {
+            return Some(Range { lo, hi: None });
+        }
+        let hi = endpoint(true)?;
+        (lo <= hi).then_some(Range { lo, hi: Some(hi) })
+    }
+
+    fn supported_seed(&self) -> Option<Vec<f64>> {
+        let mut left: Vec<_> = self.fixed.iter().copied().map(Projection::node).collect();
+        for i in (0..self.spans.len()).rev() {
+            let span = self.spans[i];
+            if span.to_bits() & ((1 << 52) - 1) != 0 {
+                for &row in &self.stages[i] {
+                    let at = usize::from(matches!(row.at, Endpoint::Right));
+                    if row.row.a != 0. && row.row.b != 0. && self.fixed[i + at].is_none() {
+                        let exact = self.exact_strip(i, row).ok()??;
+                        if row.fast_coefficients(span)?[at] != number(&exact.c[at]).ok()? {
+                            return None;
+                        }
+                    }
+                }
+            }
+            if self.fixed[i].is_some() {
+                continue;
+            }
+            let mut range = self.supported_range(i, 0, left[i], left[i + 1])?;
+            range.outward(&mut false).ok()?;
+            left[i].lo = number(&range.lo).ok()?;
+            left[i].hi = if let Some(hi) = range.hi {
+                number(&hi).ok()?
+            } else {
+                f64::INFINITY
+            };
+        }
+        let first = Range {
+            lo: q(left[0].lo),
+            hi: left[0].hi.is_finite().then(|| q(left[0].hi)),
+        };
+        let mut x = vec![first.midpoint().ok()?];
+        for i in 0..self.spans.len() {
+            x.push(if let Some(v) = self.fixed[i + 1] {
+                v
+            } else {
+                self.supported_range(i, 1, left[i + 1], Projection::node(Some(x[i])))?
+                    .midpoint()
+                    .ok()?
+            });
+        }
+        Some(x)
+    }
+
     pub(crate) fn fast_phase_one(&self) -> Option<(Interior, Vec<f64>)> {
         let mut left: Vec<_> = self.fixed.iter().copied().map(Projection::node).collect();
         let free = self.fixed.iter().filter(|x| x.is_none()).count();
         let mut m = free;
+        let mut has_constant = false;
         for (i, rows) in self.stages.iter().enumerate().rev() {
             let neighbor = left[i + 1];
             for &row in rows {
-                let c = row.fast_coefficients(self.spans[i])?;
-                if (0..2).all(|k| self.fixed[i + k].is_some() || c[k] == 0.) {
-                    return None;
+                row.fast_coefficients(self.spans[i])?;
+                if self.constant_row(i, row) {
+                    has_constant = true;
+                    continue;
                 }
                 m += 2;
                 left[i].restrict(neighbor, row, self.spans[i], 0)?;
             }
         }
-        let mut x = vec![left[0].midpoint()];
+        let mut x = if has_constant {
+            self.supported_seed()?
+        } else {
+            vec![left[0].midpoint()]
+        };
         let mut right = Projection::node(self.fixed[0]);
         let mut slacks = Vec::with_capacity(m);
         slacks.resize(free, 0.);
@@ -472,11 +753,15 @@ impl Grid {
             let mut next = Projection::node(self.fixed[i + 1]);
             for &row in rows {
                 next.restrict(right, row, self.spans[i], 1)?;
-                y.restrict(Projection::node(Some(x[i])), row, self.spans[i], 1)?;
+                if !has_constant {
+                    y.restrict(Projection::node(Some(x[i])), row, self.spans[i], 1)?;
+                }
             }
             right = next;
-            let v = y.midpoint();
-            x.push(v);
+            if !has_constant {
+                x.push(y.midpoint());
+            }
+            let v = x[i + 1];
             let d = v - x[i];
             if d != 0. && !(d / self.spans[i]).is_normal() {
                 return None;
@@ -488,6 +773,9 @@ impl Grid {
                     f64::EPSILON.sqrt() * value.abs().max(b.lower.abs().min(b.upper.abs()));
                 if !(lo - b.lower > margin && b.upper - hi > margin) {
                     return None;
+                }
+                if self.constant_row(i, row) {
+                    continue;
                 }
                 for slack in [value - b.lower, b.upper - value] {
                     if !slack.is_normal() || slack <= 0. {
@@ -607,6 +895,160 @@ mod tests {
                     .map_err(Failure::Phase);
                 assert_eq!(grid.budget_mu(1.), expected);
             }
+        }
+    }
+
+    fn all_pairs(
+        here: &mut Range,
+        neighbor: &Range,
+        rows: &[Strip],
+        side: usize,
+    ) -> Result<bool, PhaseFailure> {
+        let mut lower = vec![(Q::zero(), neighbor.lo.clone())];
+        let mut upper = Vec::new();
+        if let Some(hi) = &neighbor.hi {
+            upper.push((Q::zero(), hi.clone()));
+        }
+        for row in rows {
+            for (a, b, c) in [
+                (row.c[side].clone(), row.c[1 - side].clone(), row.hi.clone()),
+                (-&row.c[side], -&row.c[1 - side], -&row.lo),
+            ] {
+                if b.is_zero() {
+                    here.restrict(a, c)?;
+                } else {
+                    let lines = if b < Q::zero() {
+                        &mut lower
+                    } else {
+                        &mut upper
+                    };
+                    lines.push((-a / &b, c / b));
+                }
+            }
+        }
+        let mut tight = false;
+        for (i, (m, c)) in lower.iter().enumerate() {
+            for (j, (n, d)) in upper.iter().enumerate() {
+                tight |= (i != 0 || j != 0 || neighbor.hi.is_none()) && m == n && c == d;
+                here.restrict(m - n, d - c)?;
+            }
+        }
+        Ok(tight)
+    }
+
+    #[test]
+    fn hull_matches_all_pairs() {
+        let mut grid = Grid::new(&[0., 0.5], &[None, None]).unwrap();
+        grid.add(0, Endpoint::Left, band(-1., 1.)).unwrap();
+        let row = grid.stages[0][0];
+        let strip = |a, b, l, h| Strip {
+            row,
+            c: [q(a), q(b)],
+            lo: q(l),
+            hi: q(h),
+        };
+        let mut seed = 34_u64;
+        let mut draw = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 32) % 9) as f64 - 4.
+        };
+        for case in 0..2048 {
+            let side = case % 2;
+            let k = if case < 24 {
+                [18, 21, 32, 64][case % 4]
+            } else {
+                5 + case % 6
+            };
+            let mut rows: Vec<_> = (0..k)
+                .map(|_| {
+                    let (a, b) = (draw(), draw());
+                    let center = if case % 3 == 0 { draw() } else { a + b };
+                    let width = draw().abs() + if case % 5 == 0 { 0. } else { 1. };
+                    strip(a, b, center - width, center + width)
+                })
+                .collect();
+            match case % 8 {
+                0 => rows[1] = rows[0].clone(),
+                1 => {
+                    rows[0] = strip(1., 1., -10., 2.);
+                    rows[1] = strip(1f64.next_up(), 1., 2f64.next_up(), 10.);
+                }
+                2 => rows[0] = strip(0., 1., 1., 1f64.next_up()),
+                3 => rows[0] = strip(1., 0., 1., 1.),
+                4 => rows[0] = strip(1., 1., 2., 2.),
+                5 => {
+                    rows[0] = strip(1., 1., 0., 1.);
+                    rows[1] = strip(1., 1., 2., 3.);
+                }
+                6 => {
+                    for (j, r) in rows.iter_mut().enumerate() {
+                        *r = strip(j as f64, 1., j as f64 + 1., j as f64 + 3.);
+                    }
+                }
+                _ => {}
+            }
+            let neighbor = match case % 3 {
+                0 => Range::node(None),
+                1 => Range::node(Some(1.)),
+                _ => Range {
+                    lo: q(0.5),
+                    hi: Some(q(2.)),
+                },
+            };
+            let mut expected = Range::node((case % 7 == 0).then_some(1.));
+            let mut actual = expected.clone();
+            let reference = all_pairs(&mut expected, &neighbor, &rows, side)
+                .map(|t| (expected.lo, expected.hi, t));
+            let got =
+                project(&mut actual, &neighbor, &rows, side).map(|t| (actual.lo, actual.hi, t));
+            assert_eq!(got, reference, "case {case}");
+        }
+    }
+
+    #[test]
+    fn fixed_velocity_needs_strict_enclosure_but_no_barrier_slacks() {
+        for fixed in [0f64, 1.] {
+            for lower in [fixed - 1., fixed, fixed.next_up()] {
+                let mut grid =
+                    Grid::new(&[0., 0.5, 1.], &[Some(fixed), None, Some(fixed)]).unwrap();
+                grid.add(0, Endpoint::Right, band(-1., 2.)).unwrap();
+                grid.add(0, Endpoint::Left, band(lower, 2.)).unwrap();
+                grid.add(1, Endpoint::Right, band(lower, 2.)).unwrap();
+                let fast = grid.fast_phase_one();
+                assert_eq!(fast.is_some(), lower < fixed);
+                if let Some((seed, slacks)) = fast {
+                    assert_eq!(seed.inequalities, 3);
+                    assert_eq!(slacks.len(), Problem::new(&grid).unwrap().m);
+                    assert_eq!(grid.barrier(Options::default()).unwrap().inequalities, 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_stop_reproduces_outward_rounded_seed() {
+        for k in [18, 21, 32, 64] {
+            let mut grid = Grid::new(
+                &[0., 0.25, 0.5, 0.75, 1.],
+                &[Some(0.), None, None, None, Some(0.)],
+            )
+            .unwrap();
+            for i in 0..4 {
+                grid.add(i, Endpoint::Left, band(-1., 3.)).unwrap();
+                for j in 1..k {
+                    let row = Row::new(0.7 + j as f64 / 128., 0.1, Bounds::new(-1.3, 1.7).unwrap())
+                        .unwrap();
+                    grid.add(i, Endpoint::Left, row).unwrap();
+                }
+            }
+            let exact = Problem::new(&grid)
+                .unwrap()
+                .bounded_seed()
+                .unwrap()
+                .unwrap();
+            let (fast, slacks) = grid.fast_phase_one().unwrap();
+            assert_eq!(fast.x, exact.x);
+            assert_eq!(slacks.len(), exact.inequalities);
         }
     }
 }

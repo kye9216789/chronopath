@@ -1,5 +1,6 @@
 """Fixed-grid MPSStream dispatch for eager PyTorch."""
 
+from collections import Counter
 from functools import lru_cache
 
 import numpy as np
@@ -46,7 +47,8 @@ def _layout(spec):
         span = (head[i], tail[i], remainder[i]) if i < len(spans) else (0, 0, 0)
         data.extend((index if kind == "fixed" else -int(kind == "stop"), *span, begin))
     data.extend(2 * i + right for i, right in spec.rows)
-    return torch.tensor(data, dtype=torch.float32, device="mps")
+    counts = Counter(i for i, _ in spec.rows)
+    return torch.tensor(data, dtype=torch.float32, device="mps"), max(counts.values(), default=0)
 
 
 @lru_cache(maxsize=128)
@@ -68,14 +70,20 @@ class Solve(torch.autograd.Function):
         if not spec.inputs:
             raise ValueError("MPS requires at least one parameter")
         lib = _library()
-        layout = _layout(spec)
-        params = _params(batch, n, stride, n + 4)
+        layout, max_rows = _layout(spec)
+        result_width = max(n + 4, max_rows)
+        params = _params(batch, n, stride, result_width)
         snapshot = p.detach().resolve_neg().clone(memory_format=torch.contiguous_format)
         state = p.new_empty((batch, stride))
-        result = p.new_empty((batch, n + 4))
+        result = p.new_empty((batch, result_width))
         y = p.new_empty((*p.shape[:-1], 2 * n))
         mask = p.new_empty(p.shape[:-1], dtype=torch.bool)
-        lib.pack_and_phase_one(state, snapshot, layout, params, threads=batch)
+        if max_rows <= 1:
+            lib.pack_single(state, snapshot, layout, params, threads=batch)
+        elif max_rows <= 4:
+            lib.pack_small(state, snapshot, layout, params, threads=batch)
+        else:
+            lib.pack_and_phase_one(state, snapshot, layout, params, result, threads=batch)
         lib.forward(state, result, params, threads=batch)
         lib.unpack_forward(
             y, mask, result, snapshot, layout, params, state, threads=batch

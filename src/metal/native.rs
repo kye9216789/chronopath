@@ -114,6 +114,10 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32], inexact: &mut Vec<(usize, f64)>) ->
     }
     let m = fp(mu)?;
     let seed = if let Some((seed, _)) = g.fast_phase_one() {
+        let free = g.fixed.iter().filter(|v| v.is_none()).count();
+        if seed.inequalities != free + 2 * g.stages.iter().map(Vec::len).sum::<usize>() {
+            return Err(Error::Unsupported);
+        }
         seed
     } else {
         let model = Problem::new(g).map_err(|_| Error::Unsupported)?;

@@ -107,3 +107,63 @@ fn no_hidden_slack_at_fixed_pair() {
         Err(Error::Infeasible)
     );
 }
+
+#[test]
+fn multi_joint_projection_matches_integer_vertex_lp() {
+    let mut seed = 34u64;
+    let mut draw = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 32) % 17) as i64 - 8
+    };
+    for k in [18, 21, 32, 64] {
+        for case in 0..24 {
+            let mut grid = Grid::new(&[0., 0.5, 1.], &[None, None, Some(0.)]).unwrap();
+            grid.add(1, Left, row(0., 1., 0., 4.)).unwrap();
+            let mut planes = vec![(-1, 0, 0), (0, -1, 0), (0, 1, 4)];
+            for j in 0..k {
+                let (a, b, l, h) = match j {
+                    0 => (1, 0, 0, 5),
+                    1 if case % 4 == 0 => (1, 1, 10, 11),
+                    _ => {
+                        let (a, b) = (draw(), draw());
+                        let mid = a + 2 * b;
+                        (a, b, mid - draw().abs(), mid + draw().abs())
+                    }
+                };
+                grid.add(0, Left, row(b as f64, (a + b) as f64, l as f64, h as f64))
+                    .unwrap();
+                planes.extend([(a, b, h), (-a, -b, -l)]);
+            }
+            let mut vertices = Vec::new();
+            for (j, &(a, b, h)) in planes.iter().enumerate() {
+                for &(c, d, t) in &planes[..j] {
+                    let det = a * d - b * c;
+                    if det == 0 {
+                        continue;
+                    }
+                    let x = (d * h - b * t) * det.signum();
+                    let y = (a * t - c * h) * det.signum();
+                    if planes
+                        .iter()
+                        .all(|&(u, v, w)| u * x + v * y <= w * det.abs())
+                    {
+                        vertices.push(x as f64 / det.abs() as f64);
+                    }
+                }
+            }
+            if vertices.is_empty() {
+                assert_eq!(grid.controllable().unwrap_err(), Error::Infeasible);
+            } else {
+                let interval = grid.controllable().unwrap()[0];
+                assert_eq!(
+                    interval.lo,
+                    vertices.iter().copied().reduce(f64::min).unwrap()
+                );
+                assert_eq!(
+                    interval.hi,
+                    vertices.iter().copied().reduce(f64::max).unwrap()
+                );
+            }
+        }
+    }
+}

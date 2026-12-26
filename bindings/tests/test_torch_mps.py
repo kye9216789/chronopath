@@ -303,3 +303,26 @@ def test_recycled_mps_buffers(monkeypatch, n, batch):
             actual = run(sentinel, failed)
             for a, b in zip(actual, expected):
                 assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("k", [5, 18, 21, 32, 64, 129])
+def test_multi_joint_hull_and_row_order(k):
+    spec, _ = chain(3)
+    spec = replace(spec, mu=0.04, rows=((0, False),) + ((1, False),) * k + ((2, False),))
+    stage = [[1, 0, -1, 1], [1, 3, -1, 1]]
+    stage.extend([1, (i % 9) / 4, -2, 2] for i in range(k - 2))
+    rows = np.asarray([[1, 0, -4, 4], *stage, [1, 0, -4, 4]], dtype=np.float32)
+    invalid = rows.copy()
+    invalid[2] = [1, 0, 1, 2]
+    data = parameter(np.stack([rows, invalid, rows]).reshape(3, -1))
+    y, valid = solve_with_status(spec, data)
+    assert valid.tolist() == [True, False, True]
+    assert y[1].isnan().all()
+    (grad,) = torch.autograd.grad(y[[0, 2], -1].sum(), data)
+    assert torch.equal(grad[0], grad[2])
+    cpu = replace(spec, backend="cpu")
+    p = rows.ravel().astype(float)
+    w = np.zeros(spec.outputs)
+    w[-1] = 1
+    np.testing.assert_allclose(y[0].detach().cpu(), cpu.solve(p).require(), atol=3e-5)
+    np.testing.assert_allclose(grad[0].cpu(), cpu.vjp(p, w).require(), atol=1e-5)

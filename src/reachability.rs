@@ -76,12 +76,6 @@ fn terms(row: &Adjacent, span: &Q) -> (Q, Q) {
     }
 }
 
-// Bounds on u as a function of x.
-struct Line {
-    slope: Q,
-    intercept: Q,
-}
-
 fn project(
     rows: &[Adjacent],
     fixed: Option<f64>,
@@ -89,10 +83,7 @@ fn project(
     span: &Q,
 ) -> Result<Region, Error> {
     let mut x = Region::node(fixed);
-    let endpoint = |v: &Q| Line {
-        slope: q(-1.) / span,
-        intercept: v / span,
-    };
+    let endpoint = |v: &Q| (q(-1.) / span, v / span);
     let mut lower = vec![endpoint(&next.lo)];
     let mut upper = Vec::new();
     if let Some(hi) = &next.hi {
@@ -111,21 +102,11 @@ fn project(
             } else {
                 (bounds.upper, bounds.lower)
             };
-            lower.push(Line {
-                slope: slope.clone(),
-                intercept: q(lo) / &a,
-            });
-            upper.push(Line {
-                slope,
-                intercept: q(hi) / a,
-            });
+            lower.push((slope.clone(), q(lo) / &a));
+            upper.push((slope, q(hi) / a));
         }
     }
-    for l in &lower {
-        for r in &upper {
-            x.restrict(&l.slope - &r.slope, &r.intercept - &l.intercept)?;
-        }
-    }
+    crate::interior::eliminate(&lower, &upper, |a, b| x.restrict(a, b))?;
     Ok(x)
 }
 

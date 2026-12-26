@@ -752,7 +752,121 @@ bool restrict_range(thread float2& range,float a,float b){
     return range.x<=range.y;
 }
 
-bool project_range(thread float2& range,float2 neighbor,device Row *rows,uint count){
+float slope_of(device const Row& r){
+    return -r.left_d/r.right_d;
+}
+
+float2 line_of(device const Row& r,bool lower){
+    float b=r.right_d;
+    return float2(slope_of(r),((b>0)==lower?r.lo:r.hi)/b);
+}
+
+void sift_slopes(device ushort *indices,uint i,uint n,device const Row *rows){
+    ushort root=indices[i];
+    float slope=slope_of(rows[root]);
+    while(2*i+1<n){
+        uint child=2*i+1;
+        if(child+1<n && slope_of(rows[indices[child]])<slope_of(rows[indices[child+1]]))child++;
+        if(slope>=slope_of(rows[indices[child]]))break;
+        indices[i]=indices[child];
+        i=child;
+    }
+    indices[i]=root;
+}
+
+void accumulate_product(thread long *bins,float x,float y){
+    if(!x || !y)return;
+    uint a=as_type<uint>(x),b=as_type<uint>(y);
+    uint ea=(a>>23)&255,eb=(b>>23)&255;
+    ulong ma=(a&0x7fffff)|(ea?0x800000:0);
+    ulong mb=(b&0x7fffff)|(eb?0x800000:0);
+    ulong product=ma*mb;
+    uint bit=max(ea,1u)+max(eb,1u)-2;
+    uint i=bit/32,shift=bit%32;
+    long sign=((a^b)>>31)?-1:1;
+    bins[i]+=sign*long(uint(product<<shift));
+    ulong rest=product>>(32-shift);
+    bins[i+1]+=sign*long(uint(rest));
+    bins[i+2]+=sign*long(rest>>32);
+}
+
+bool earlier(float2 a,float2 b,float2 c,float2 d){
+    float lhs=(a.y-b.y)*(d.x-c.x),rhs=(c.y-d.y)*(b.x-a.x);
+    float scale=max(abs(lhs),abs(rhs));
+    if(isfinite(scale) && scale>=0x1p-96f && abs(lhs-rhs)>0x1p-19f*scale
+        && min(min(abs(a.y-b.y),abs(d.x-c.x)),min(abs(c.y-d.y),abs(b.x-a.x)))>=0x1p-126f)
+        return lhs<rhs;
+    long bins[18]={};
+    accumulate_product(bins,a.y,d.x);
+    accumulate_product(bins,-a.y,c.x);
+    accumulate_product(bins,-b.y,d.x);
+    accumulate_product(bins,b.y,c.x);
+    accumulate_product(bins,-c.y,b.x);
+    accumulate_product(bins,c.y,a.x);
+    accumulate_product(bins,d.y,b.x);
+    accumulate_product(bins,-d.y,a.x);
+    for(uint i=0;i<17;i++)bins[i+1]+=bins[i]>>32;
+    return bins[17]<0;
+}
+
+uint build_hull(device ushort *ids,uint n,device const Row *rows,bool lower){
+    uint size=0;
+    for(uint j=0;j<n;j++){
+        ushort id=ids[j];
+        float2 next=line_of(rows[id],lower);
+        if(size){
+            float2 last=line_of(rows[ids[size-1]],lower);
+            if(last.x==next.x){
+                if(lower?last.y>=next.y:last.y<=next.y)continue;
+                size--;
+            }
+        }
+        while(size>=2){
+            float2 a=line_of(rows[ids[size-2]],lower),b=line_of(rows[ids[size-1]],lower);
+            if(earlier(a,b,b,next))break;
+            size--;
+        }
+        ids[size++]=id;
+    }
+    return size;
+}
+
+bool sweep_range(thread float2& range,device const Row *rows,uint count,device ushort *low){
+    uint n=0;
+    for(uint j=0;j<count;j++)if(rows[j].right_d)low[n++]=ushort(j);
+    if(n<2)return true;
+    float2 bottom(-INFINITY),top(INFINITY);
+    for(uint j=0;j<n;j++){
+        device const Row& r=rows[low[j]];
+        float2 l=line_of(r,true),h=line_of(r,false);
+        if(!all(isfinite(l)) || !isfinite(h.y))return false;
+        bottom=max(bottom,fma(float2(l.x),range,float2(l.y)));
+        top=min(top,fma(float2(h.x),range,float2(h.y)));
+    }
+    if(isfinite(range.y) && all(bottom<top))return true;
+    for(uint i=n/2;i-->0;)sift_slopes(low,i,n,rows);
+    for(uint i=n-1;i>0;i--){
+        ushort last=low[0];
+        low[0]=low[i];
+        low[i]=last;
+        sift_slopes(low,0,i,rows);
+    }
+    device ushort *high=low+n;
+    for(uint i=0;i<n;i++)high[i]=low[n-1-i];
+    uint nl=build_hull(low,n,rows,true),nh=build_hull(high,n,rows,false);
+    uint i=0,j=0;
+    while(true){
+        float2 l=line_of(rows[low[i]],true),h=line_of(rows[high[j]],false);
+        if(!restrict_range(range,l.x-h.x,h.y-l.y))return false;
+        if(i+1==nl && j+1==nh)return true;
+        if(j+1==nh || (i+1<nl && earlier(l,line_of(rows[low[i+1]],true),
+                                         line_of(rows[high[j+1]],false),h)))i++;
+        else j++;
+    }
+}
+
+template<uint max_rows>
+bool project_range(thread float2& range,float2 neighbor,device Row *rows,uint count,device ushort *scratch){
     for(uint j=0;j<count;j++){
         device Row& r=rows[j];
         float a=r.left_d,b=r.right_d;
@@ -765,14 +879,16 @@ bool project_range(thread float2& range,float2 neighbor,device Row *rows,uint co
                            copysign(1.0f,b)*fma(-b,neighbor.x,high)))return false;
         if(isfinite(neighbor.y) && !restrict_range(range,-copysign(1.0f,b)*a,
                            copysign(1.0f,b)*fma(b,neighbor.y,-low)))return false;
-        for(uint k=0;k<count;k++){
-            if(k==j || !rows[k].right_d)continue;
+        if(max_rows==1 || (max_rows>4 && count>4))continue;
+        for(uint other=0;other+1<count;other++){
+            uint k=other+uint(other>=j);
+            if(!rows[k].right_d)continue;
             float c=rows[k].right_d;
             float upper=c>0?rows[k].hi:rows[k].lo;
             if(!restrict_range(range,rows[k].left_d/c-a/b,upper/c-low/b))return false;
         }
     }
-    return true;
+    return max_rows<=4 || count<=4 || sweep_range(range,rows,count,scratch);
 }
 
 float sum_error(float a,float b,float sum){
@@ -791,9 +907,9 @@ float2 physical_gaps(float x,float y,device const GridPoint& grid,
     return float2((head-lo)+tail,(hi-head)-tail);
 }
 
-kernel void pack_and_phase_one(device float *state [[buffer(0)]],
-        device const float *input [[buffer(1)]],device const Layout& layout [[buffer(2)]],
-        constant Params& p [[buffer(3)]],uint lane [[thread_position_in_grid]]){
+template<uint max_rows>
+void pack_chain(device float *state,device const float *input,device const Layout& layout,
+                constant Params& p,device ushort *scratch,uint lane){
     device float *s=state+lane*p.stride;
     s[0]=0;
     uint n=p.n,m=(p.stride-2-12*n)/8;
@@ -820,7 +936,7 @@ kernel void pack_and_phase_one(device float *state [[buffer(0)]],
         if(v[i].fixed)continue;
         uint start=uint(grid[i].begin),end=uint(grid[i+1].begin);
         float2 range(v[i].x,v[i].trial);
-        if(!project_range(range,float2(v[i+1].x,v[i+1].trial),rows+start,end-start))return;
+        if(!project_range<max_rows>(range,float2(v[i+1].x,v[i+1].trial),rows+start,end-start,max_rows<=4?nullptr:scratch+2*lane*p.width))return;
         v[i].x=range.x;v[i].trial=range.y;
     }
     for(uint i=0;i<n;i++){
@@ -844,6 +960,25 @@ kernel void pack_and_phase_one(device float *state [[buffer(0)]],
         if(!valid_slacks(gap.x,gap.y))return;
     }
     s[1]=float(m);s[0]=layout.mu;
+}
+
+kernel void pack_and_phase_one(device float *state [[buffer(0)]],
+        device const float *input [[buffer(1)]],device const Layout& layout [[buffer(2)]],
+        constant Params& p [[buffer(3)]],device ushort *scratch [[buffer(4)]],
+        uint lane [[thread_position_in_grid]]){
+    pack_chain<8192>(state,input,layout,p,scratch,lane);
+}
+
+kernel void pack_small(device float *state [[buffer(0)]],
+        device const float *input [[buffer(1)]],device const Layout& layout [[buffer(2)]],
+        constant Params& p [[buffer(3)]],uint lane [[thread_position_in_grid]]){
+    pack_chain<4>(state,input,layout,p,nullptr,lane);
+}
+
+kernel void pack_single(device float *state [[buffer(0)]],
+        device const float *input [[buffer(1)]],device const Layout& layout [[buffer(2)]],
+        constant Params& p [[buffer(3)]],uint lane [[thread_position_in_grid]]){
+    pack_chain<1>(state,input,layout,p,nullptr,lane);
 }
 
 kernel void unpack_forward(device float *output [[buffer(0)]],device bool *mask [[buffer(1)]],

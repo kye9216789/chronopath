@@ -122,6 +122,17 @@ impl Grid {
             let mut limit = self.fixed[i + side].unwrap_or(f64::INFINITY);
             if limit.is_infinite() {
                 for row in &self.stages[i] {
+                    if row.row.a == 0. {
+                        let at = usize::from(matches!(row.at, crate::grid::Endpoint::Right));
+                        if at == side && ordinary(row.row.b) {
+                            let bounds = row.bounds();
+                            let bound = (bounds.lower.abs().max(bounds.upper.abs())
+                                / row.row.b.abs())
+                            .next_up();
+                            limit = limit.min(bound);
+                        }
+                        continue;
+                    }
                     let mut c = [-row.row.a, row.row.a];
                     let at = usize::from(matches!(row.at, crate::grid::Endpoint::Right));
                     c[at] = row.row.b.mul_add(self.spans[i], c[at]);
@@ -219,13 +230,17 @@ impl Grid {
                 if ![l.lo, l.hi, h.lo, h.hi].into_iter().all(ordinary) || l.lo <= 0. || h.lo <= 0. {
                     return None;
                 }
-                let slope = point(row.row.a).divide(point(span))?;
+                let slope = if row.row.a == 0. {
+                    point(0.)
+                } else {
+                    point(row.row.a).divide(point(span))?
+                };
                 let mut c = [slope.neg(), slope];
                 let at = usize::from(matches!(row.at, crate::grid::Endpoint::Right));
                 c[at] = c[at].add(point(row.row.b))?;
                 let mut active = false;
                 for k in 0..2 {
-                    if self.fixed[i + k].is_some() {
+                    if self.fixed[i + k].is_some() || (row.row.a == 0. && k != at) {
                         continue;
                     }
                     if !ordinary(c[k].lo)
@@ -239,6 +254,9 @@ impl Grid {
                     grad[i + k] = g.add(c[k].divide(h)?.scale(mu)?)?;
                 }
                 if !active {
+                    if row.row.a == 0. {
+                        continue;
+                    }
                     return None;
                 }
                 m += 2;
@@ -548,5 +566,40 @@ mod tests {
             }
         }
         println!("max_gap_excess={worst:e}");
+    }
+    #[test]
+    fn velocity_and_fixed_stops_enclose_exact_gap() {
+        for case in 0..64 {
+            let mut grid =
+                Grid::new(&[0., 0.33, 0.7, 1.], &[Some(0.), None, None, Some(0.)]).unwrap();
+            for i in 0..3 {
+                for at in [Endpoint::Left, Endpoint::Right] {
+                    let b = if case % 2 == 0 { 1. } else { -1. } * 2f64.powi(case % 17 - 8);
+                    grid.add(
+                        i,
+                        at,
+                        Row::new(0., b, Bounds::new(-3. * b.abs(), 3. * b.abs()).unwrap()).unwrap(),
+                    )
+                    .unwrap();
+                }
+                grid.add(
+                    i,
+                    Endpoint::Left,
+                    Row::new(1., 0.1, Bounds::new(-4., 4.).unwrap()).unwrap(),
+                )
+                .unwrap();
+            }
+            let mu = 2f64.powi(-1 - case % 22);
+            let model = Problem::new(&grid).unwrap();
+            let x = [0., 0.5 + (case as f64 / 128.), 1f64.next_up(), 0.];
+            let exact = model.gap(&x, mu, 2.).unwrap();
+            let upper = grid.enclosed_gap(&x, 2., mu, Some(model.m), 1e30).unwrap();
+            assert!(
+                upper.total >= exact.total
+                    && upper.finite_iteration >= exact.finite_iteration
+                    && upper.roundoff >= exact.roundoff,
+                "{case}: {upper:?} {exact:?}"
+            );
+        }
     }
 }
