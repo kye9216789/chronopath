@@ -534,6 +534,7 @@ __device__ bool product(Chain c, double mu, double *d, double *loss, bool revers
                 if (!c.free_node(i+k)) continue;
                 Node &p = v[i+k];
                 if (reverse) {
+                    #pragma unroll
                     for (Index col=0; col<4; ++col) {
                         double basis[4] = {};
                         basis[col] = 1;
