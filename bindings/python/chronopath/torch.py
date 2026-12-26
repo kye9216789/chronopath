@@ -1,4 +1,4 @@
-"""Eager first-order PyTorch autograd with explicit host staging."""
+"""Eager first-order PyTorch autograd with immutable host input snapshots."""
 import numpy as np
 import torch
 
@@ -20,7 +20,9 @@ class _Solve(torch.autograd.Function):
             raise TypeError("MPS requires backend='metal'")
         if p.dtype != (torch.float64 if spec.backend == "cpu" else torch.float32):
             raise TypeError("tensor dtype must match the selected backend")
-        result = spec.solve(_host(p))
+        params = _host(p)
+        params.setflags(write=False)
+        result = spec.solve(params)
         if strict:
             result.require()
         valid = np.array([s == "Converged" for s in result.status]).reshape(p.shape[:-1])
@@ -28,6 +30,7 @@ class _Solve(torch.autograd.Function):
         mask = torch.from_numpy(valid).to(p.device)
         ctx.mark_non_differentiable(mask)
         ctx.save_for_backward(p)
+        ctx.params = params if ctx.needs_input_grad[0] else None
         ctx.spec, ctx.valid = spec, valid.copy()
         return torch.from_numpy(values).to(p.device), mask
 
@@ -39,7 +42,7 @@ class _Solve(torch.autograd.Function):
         loss = _host(grad)
         if np.any((~ctx.valid[..., None]) & (loss != 0)):
             raise RuntimeError("nonzero cotangent on failed lane")
-        result = ctx.spec.vjp(_host(p), loss)
+        result = ctx.spec.vjp(ctx.params, loss)
         for i, (ok, status) in enumerate(zip(ctx.valid.flat, result.status)):
             if ok and status != "Ok":
                 raise RuntimeError(f"ChronoPath backward lane {i}: {status}")

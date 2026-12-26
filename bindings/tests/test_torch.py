@@ -93,3 +93,253 @@ def test_mask_dtype(device):
     np.testing.assert_array_equal(y.detach().cpu().numpy(), masked)
     np.testing.assert_array_equal(x.grad.cpu().numpy(), grad)
     assert np.isfinite(grad).all() and not grad[1].any() and grad[0].any()
+
+
+def _central_diff(spec, point, output_index, step=1e-6):
+    cpu_spec = replace(spec, backend="cpu")
+    base = np.asarray(point, dtype=np.float64)
+    grad = np.zeros_like(base)
+    for i in range(len(base)):
+        delta = np.zeros_like(base)
+        delta[i] = step
+        plus = cpu_spec.solve(base + delta).require()[output_index]
+        minus = cpu_spec.solve(base - delta).require()[output_index]
+        grad[i] = (plus - minus) / (2.0 * step)
+    return grad
+
+
+def _require_backend(backend, device):
+    if backend == "metal" and (
+        not cp.has_metal() or (device == "mps" and not torch.backends.mps.is_available())
+    ):
+        pytest.skip("Metal or MPS unavailable")
+
+
+def _to_device(backing, device):
+    tensor = torch.from_numpy(backing)
+    return (tensor if device == "cpu" else tensor.to(device)).requires_grad_(True)
+
+
+def _metal_stop_spec():
+    return cp.Problem(
+        (0.0, 0.5, 1.0), ("stop", "free", "stop"), ((0, False), (1, False)), 0.02, "metal"
+    )
+
+
+@pytest.mark.parametrize(
+    ("backend", "device", "atol"),
+    [("cpu", "cpu", 1e-8), ("metal", "cpu", 1e-5), ("metal", "mps", 1e-5)],
+)
+def test_external_numpy_mutation_preserves_forward_grad(backend, device, atol):
+    _require_backend(backend, device)
+    spec = replace(_metal_stop_spec(), backend=backend)
+    orig = np.array([1.0, 0.0, -1.0, 1.0] * 2, dtype=spec.dtype)
+    backing = orig.copy()
+    p = _to_device(backing, device)
+    y = solve(spec, p)
+    backing[3] = 1.5
+    if device == "mps":
+        with torch.no_grad():
+            p.data[3] = 1.5
+    assert p._version == 0
+    y[-1].backward()
+    fd = _central_diff(spec, orig, -1)
+    grad = p.grad.detach().cpu().numpy()
+    np.testing.assert_allclose(grad, fd, atol=atol, rtol=atol)
+
+
+@pytest.mark.parametrize(
+    ("backend", "device", "atol"),
+    [("cpu", "cpu", 1e-7), ("metal", "cpu", 1e-5), ("metal", "mps", 1e-5)],
+)
+def test_external_mutation_all_differentiable_inputs(backend, device, atol):
+    _require_backend(backend, device)
+    spec = replace(SPEC, backend=backend, tolerance=1e-9 if backend == "metal" else SPEC.tolerance)
+    orig = P.astype(spec.dtype).copy()
+    backing = orig.copy()
+    p = _to_device(backing, device)
+    y = solve(spec, p)
+    deltas = np.linspace(0.03, 0.09, len(backing)).astype(spec.dtype)
+    for i in range(len(backing)):
+        backing[i] = orig[i] + deltas[i]
+    if device == "mps":
+        with torch.no_grad():
+            p.data.copy_(torch.from_numpy(backing).to(device))
+    assert p._version == 0
+    output_index = -1
+    y[output_index].backward()
+    fd = _central_diff(spec, orig, output_index)
+    grad = p.grad.detach().cpu().numpy()
+    np.testing.assert_allclose(grad, fd, atol=atol, rtol=atol)
+
+
+@pytest.mark.parametrize(
+    ("backend", "device"),
+    [("cpu", "cpu"), ("metal", "cpu"), ("metal", "mps")],
+)
+def test_direct_pytorch_inplace_still_raises(backend, device):
+    _require_backend(backend, device)
+    spec = replace(_metal_stop_spec(), backend=backend)
+    base = np.array([1.0, 0.0, -1.0, 1.0] * 2, dtype=spec.dtype)
+
+    for mutate in (
+        lambda t, v: t.__setitem__(3, 1.5),
+        lambda t, v: t.add_(0.1),
+        lambda t, v: v.__setitem__(0, 1.5),
+    ):
+        backing = base.copy()
+        p = _to_device(backing, device)
+        view = p[3:4]
+        y = solve(spec, p)
+        with torch.no_grad():
+            mutate(p, view)
+        with pytest.raises(RuntimeError, match="modified"):
+            y[-1].backward()
+
+
+@pytest.mark.parametrize("view_kind", ["slice", "strided", "transpose", "alias", "expand"])
+def test_external_mutation_views_and_storage_sharing(view_kind):
+    spec = replace(_metal_stop_spec(), backend="cpu")
+    orig = np.array([1.0, 0.0, -1.0, 1.0] * 2, dtype=np.float64)
+    if view_kind == "slice":
+        backing = np.concatenate([orig, np.zeros(4)])
+        leaf = torch.from_numpy(backing).requires_grad_(True)
+        p = leaf[:8]
+        target = backing
+        index = 3
+        grad_slice = np.s_[:8]
+    elif view_kind == "strided":
+        backing = np.zeros(16, dtype=np.float64)
+        backing[::2] = orig
+        leaf = torch.from_numpy(backing).requires_grad_(True)
+        p = leaf[::2]
+        target = backing
+        index = 6
+        grad_slice = np.s_[::2]
+    elif view_kind == "transpose":
+        backing = np.tile(orig, (2, 1)).T.copy()
+        leaf = torch.from_numpy(backing).requires_grad_(True)
+        p = leaf.T
+        assert not p.is_contiguous()
+        target = backing
+        index = (3, 0)
+        grad_slice = np.s_[:]
+    elif view_kind == "alias":
+        backing = orig.copy()
+        target = backing.view()
+        leaf = torch.from_numpy(backing).requires_grad_(True)
+        p = leaf
+        index = 3
+        grad_slice = np.s_[:]
+    else:
+        backing = orig.copy()
+        leaf = torch.from_numpy(backing).requires_grad_(True)
+        p = leaf.unsqueeze(0).expand(2, 8)
+        assert not p.is_contiguous()
+        target = backing
+        index = 3
+        grad_slice = np.s_[:]
+    assert np.shares_memory(backing, p.detach().numpy())
+    y = solve(spec, p)
+    target[index] = 1.5
+    assert leaf._version == 0 and p._version == 0
+    y[..., -1].sum().backward()
+    fd = _central_diff(spec, orig, -1)
+    grad = leaf.grad.numpy()[grad_slice]
+    if view_kind == "transpose":
+        grad = grad.T
+        expected = np.tile(fd, (2, 1))
+    elif view_kind == "expand":
+        expected = 2.0 * fd
+    else:
+        expected = fd
+    np.testing.assert_allclose(grad, expected, atol=1e-8, rtol=1e-8)
+
+
+@pytest.mark.parametrize(
+    ("backend", "device", "atol"),
+    [("cpu", "cpu", 1e-8), ("metal", "cpu", 1e-5), ("metal", "mps", 1e-5)],
+)
+def test_batched_external_mutation_and_failure_mask(backend, device, atol):
+    _require_backend(backend, device)
+    spec = replace(_metal_stop_spec(), backend=backend)
+    row = np.array([1.0, 0.0, -1.0, 1.0] * 2, dtype=spec.dtype)
+    orig = np.tile(row, (4, 1))
+    orig[1, 2] = np.nan
+    backing = orig.copy()
+    p = _to_device(backing, device)
+    y, valid = solve_with_status(spec, p)
+    assert valid.tolist() == [True, False, True, True]
+    assert torch.isnan(y[1]).all()
+
+    backing[0, 3] = 1.5
+    backing[1] = row
+    backing[2, 3] = np.nan
+    backing[3, 7] = 1.75
+    if device == "mps":
+        with torch.no_grad():
+            p.data.copy_(torch.from_numpy(backing).to(device))
+    assert p._version == 0
+    y[valid, -1].sum().backward()
+
+    fd = _central_diff(spec, row, -1)
+    grad = p.grad.detach().cpu().numpy()
+    assert not grad[1].any()
+    for lane in (0, 2, 3):
+        np.testing.assert_allclose(grad[lane], fd, atol=atol, rtol=atol)
+
+
+@pytest.mark.parametrize(
+    ("backend", "device", "atol"),
+    [("cpu", "cpu", 1e-8), ("metal", "cpu", 1e-5), ("metal", "mps", 1e-5)],
+)
+def test_repeated_retain_graph_with_external_mutations(backend, device, atol):
+    _require_backend(backend, device)
+    spec = replace(_metal_stop_spec(), backend=backend)
+    orig = np.array([1.0, 0.0, -1.0, 1.0] * 2, dtype=spec.dtype)
+    backing = orig.copy()
+    p = _to_device(backing, device)
+    y = solve(spec, p)
+    fd = _central_diff(spec, orig, -1)
+
+    backing[3] = 1.5
+    if device == "mps":
+        with torch.no_grad():
+            p.data[3] = 1.5
+    assert p._version == 0
+    y[-1].backward(retain_graph=True)
+    g1 = p.grad.detach().cpu().numpy().copy()
+    np.testing.assert_allclose(g1, fd, atol=atol, rtol=atol)
+
+    p.grad = None
+    backing[3] = 2.0
+    backing[7] = 1.8
+    if device == "mps":
+        with torch.no_grad():
+            p.data.copy_(torch.from_numpy(backing).to(device))
+    assert p._version == 0
+    y[-1].backward(retain_graph=True)
+    g2 = p.grad.detach().cpu().numpy().copy()
+    np.testing.assert_array_equal(g1, g2)
+
+    with torch.no_grad():
+        p[3] = 2.5
+    with pytest.raises(RuntimeError, match="modified"):
+        y[-1].backward()
+
+
+def test_snapshot_is_immutable_and_skipped_without_grad():
+    spec = replace(_metal_stop_spec(), backend="cpu")
+    backing = np.array([1.0, 0.0, -1.0, 1.0] * 2, dtype=np.float64)
+    p = torch.from_numpy(backing).requires_grad_(True)
+    y = solve(spec, p)
+    snapshot = y.grad_fn.params
+    assert isinstance(snapshot, np.ndarray)
+    assert snapshot.flags.owndata and not snapshot.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        snapshot[3] = 1.5
+    y[-1].backward()
+
+    no_grad_p = torch.from_numpy(backing.copy())
+    out = solve(spec, no_grad_p)
+    assert out.grad_fn is None and torch.isfinite(out).all()
