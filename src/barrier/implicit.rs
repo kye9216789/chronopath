@@ -4,6 +4,8 @@ mod wide;
 use crate::grid::q;
 use wide::{Wide, export};
 
+const CANCELLATION_BITS: i64 = 8;
+
 #[derive(Debug, PartialEq)]
 pub enum Error {
     Forward(Failure),
@@ -33,18 +35,63 @@ pub struct Profile {
     pub seconds: f64,
 }
 /// Two free stationarity equations against four row parameters.
-struct Block {
+struct Block<'a> {
+    row: &'a crate::physical::Row,
     i: usize,
     mixed: [[f64; 4]; 2],
     at: usize,
-    gap: Option<f64>,
+    opposite: Option<f64>,
 }
+
+impl Block<'_> {
+    fn scaled_tangent(&self, k: usize, da: f64, db: f64, scale: Wide) -> Option<Wide> {
+        let row = self.row;
+        if row.a == 0. {
+            return None;
+        }
+        let [_, b, low, high] = self.mixed[k];
+        let residual = Wide::difference_of_products(row.a, db, row.b, da) * b;
+        let lower = Wide::of(low) * row.bounds.lower * da;
+        let upper = Wide::of(high) * row.bounds.upper * da;
+        let limit = scale * row.a;
+        if limit.larger(residual) && limit.larger(lower) && limit.larger(upper) {
+            Some((residual - (lower + upper)) / row.a)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    fn endpoint_tangent(&self, k: usize, da: f64, db: f64, span: f64, x: &[f64]) -> Option<Wide> {
+        let signed_da = if self.at == 1 { da } else { -da };
+        let (slope, residual) = Wide::quotient(signed_da, span);
+        let endpoint = Wide::of(db) + slope + residual;
+        if !endpoint.loses_bits(Wide::of(db), CANCELLATION_BITS) {
+            return None;
+        }
+        let [_, b, low, high] = self.mixed[k];
+        let opposite = if k == self.at {
+            (Wide::of(low) + Wide::of(high)) * x[self.i + 1 - k]
+        } else {
+            Wide::of(self.opposite?)
+        };
+        let selected = endpoint * b;
+        let mixed = selected + opposite * signed_da / span;
+        if mixed.loses_bits(selected, CANCELLATION_BITS)
+            && let Some(scaled) = self.scaled_tangent(k, da, db, selected)
+        {
+            return Some(scaled);
+        }
+        Some(mixed)
+    }
+}
+
 /// Immutable pairing of the grid, final solution and final Hessian.
 pub struct Linearization<'a> {
     grid: &'a Grid,
     p: Solution,
     h: Equilibrated,
-    blocks: Vec<Block>,
+    blocks: Vec<Block<'a>>,
     // Entry k multiplies the fixed coordinate opposite free side k.
     cross: Vec<[f64; 2]>,
     time: Vec<f64>,
@@ -121,6 +168,7 @@ impl Grid {
                 let high = q(p.mu) / &t / &t;
                 let curvature = &low + &high;
                 let mut mixed = [[0.; 4]; 2];
+                let mut opposite = None;
                 for k in 0..2 {
                     if self.fixed[i + k].is_some() {
                         continue;
@@ -135,6 +183,14 @@ impl Grid {
                     for (out, value) in mixed[k].iter_mut().zip(entries) {
                         *out = number(&value).map_err(|_| Error::Range)?;
                     }
+                    if k != at {
+                        let signed_span = if at == 1 { span } else { -span };
+                        let state = Wide::of(mixed[k][1]);
+                        let difference = Wide::of(mixed[k][0]) * signed_span - state;
+                        if difference.loses_bits(state, CANCELLATION_BITS - 2) {
+                            opposite = number(&(-&a * q(x[k]) - &w)).ok();
+                        }
+                    }
                     if self.fixed[i + 1 - k].is_some_and(|z| z > 0.) {
                         cross[i][k] = checked(
                             cross[i][k] + number(&(&a * &c[1 - k])).map_err(|_| Error::Range)?,
@@ -142,10 +198,11 @@ impl Grid {
                     }
                 }
                 blocks.push(Block {
+                    row: &r.row,
                     i,
                     mixed,
                     at,
-                    gap: number(&w).ok(),
+                    opposite,
                 });
             }
         }
@@ -192,21 +249,13 @@ impl Linearization<'_> {
                 checked(v)?;
             }
             let span = self.grid.spans[block.i];
-            let signed_da = if block.at == 1 { da } else { -da };
             for (k, &[a, b, low, high]) in block.mixed.iter().enumerate() {
                 let state_term = Wide::of(db) * b;
                 let mut mixed = Wide::of(da) * a + state_term;
-                if mixed.loses_eight_bits(state_term)
-                    && signed_da.is_sign_negative() != db.is_sign_negative()
-                    && let Some(gap) = if k == block.at { Some(0.) } else { block.gap }
+                if mixed.loses_bits(state_term, CANCELLATION_BITS)
+                    && let Some(tangent) = block.endpoint_tangent(k, da, db, span, &self.p.x)
                 {
-                    let (slope, residual) = Wide::quotient(signed_da, span);
-                    let endpoint = Wide::of(db) + slope + residual;
-                    let state = self.p.x[block.i + 1 - block.at];
-                    let opposite = (Wide::of(low) + Wide::of(high)) * state - Wide::of(gap);
-                    if endpoint.loses_eight_bits(Wide::of(db)) {
-                        mixed = endpoint * b + opposite * signed_da / span;
-                    }
+                    mixed = tangent;
                 }
                 let r = &mut rhs[block.i + k];
                 *r = *r - mixed - Wide::of(dl) * low - Wide::of(du) * high;
@@ -268,7 +317,9 @@ impl Linearization<'_> {
             };
             let state = Wide::of(checked(v)?) + time * g;
             let mut total = state + incoming - outgoing;
-            if total.loses_eight_bits(incoming) || total.loses_eight_bits(outgoing) {
+            if total.loses_bits(incoming, CANCELLATION_BITS)
+                || total.loses_bits(outgoing, CANCELLATION_BITS)
+            {
                 total = self.loss_partial(loss, i);
             }
             rhs.push(total);

@@ -33,8 +33,19 @@ impl Wide {
             Self::new(x, 0)
         }
     }
-    pub(super) fn loses_eight_bits(self, term: Self) -> bool {
-        term.m != 0. && (self.m == 0. || self.e + 8 <= term.e)
+    pub(super) fn loses_bits(self, term: Self, bits: i64) -> bool {
+        term.m != 0. && (self.m == 0. || self.e + bits <= term.e)
+    }
+    pub(super) fn difference_of_products(a: f64, b: f64, c: f64, d: f64) -> Self {
+        let product = |x, y| {
+            let (x, y) = (Self::of(x), Self::of(y));
+            let p = x.m * y.m;
+            let e = x.e + y.e;
+            (Self::new(p, e), Self::new(x.m.mul_add(y.m, -p), e))
+        };
+        let (ab, ab_error) = product(a, b);
+        let (cd, cd_error) = product(c, d);
+        (ab - cd) + (ab_error - cd_error)
     }
     pub(super) fn quotient(numerator: f64, denominator: f64) -> (Self, Self) {
         let n = Self::of(numerator);
@@ -59,7 +70,7 @@ impl Wide {
             ..self
         }
     }
-    fn larger(self, b: Self) -> bool {
+    pub(super) fn larger(self, b: Self) -> bool {
         self.m != 0. && (b.m == 0. || self.e > b.e || (self.e == b.e && self.m.abs() > b.m.abs()))
     }
     fn round(self) -> Result<f64, Error> {

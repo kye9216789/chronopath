@@ -72,7 +72,7 @@ def decimal_products(spec, p, seeds):
             dx = [(b * l1 - c * l0) / det, (b * l0 - a * l1) / det]
             selected = dx[int(spec.rows[1][1])]
             loss = (dx[1] - dx[0]) / spans[1] + D(float(p[5] / p[4])) * selected
-            products.append([float(selected), float(loss)])
+            products.append([float(selected), float(loss), *map(float, dx)])
         return np.array(products)
 
 
@@ -132,3 +132,38 @@ def test_jax_loss_and_tangent():
     np.testing.assert_array_equal(grad, spec.vjp(p, weight).require())
     np.testing.assert_array_equal(tangent, spec.jvp(p, v).require())
     np.testing.assert_allclose(grad[8], 2.6339104066738162e-11, rtol=2e-9, atol=0)
+
+
+@pytest.mark.parametrize("right", [False, True])
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize(
+    "span,opposite,selected,bound",
+    [
+        (1.0, 1.0, 2**-12, 1e16),
+        (1.0, 1.0, 2**-20, 1e10),
+        (1.0, 2**-12, 2**15, 1e13),
+        (0.2, 2**-12, 2**15, 1e13),
+        (0.2, 2**-12, 2**15, 1e16),
+    ],
+)
+def test_one_sided_tangents(right, sign, span, opposite, selected, bound):
+    grid = (0, 0.1, 0.2, 0.3) if span == 0.2 else (0, 0.5, 1, 1.5)
+    outer = float(np.float32(span))
+    spec = cp.Problem(
+        grid,
+        ("stop", "free", "free", "stop"),
+        ((0, False), (1, right), (2, False)),
+        float(np.float32(0.02)) if span == 0.2 else 0.02,
+        tolerance=1e-12,
+        iterations=200,
+    )
+    u, v = (opposite, selected) if right else (selected, opposite)
+    a, b = (-sign if right else sign), sign / span
+    lo, hi = (0, bound) if sign > 0 else (-bound, 0)
+    p = np.array([outer, 0, -u, u, a, b, lo, hi, outer, 0, -v, v])
+    seeds = np.zeros((3, len(p)))
+    seeds[:, 4] = a
+    seeds[:, 5] = b, np.nextafter(b, -np.inf), np.nextafter(b, np.inf)
+    ref = decimal_products(spec, p, seeds)
+    actual = spec.jvp(np.tile(p, (len(seeds), 1)), seeds).require()
+    np.testing.assert_allclose(actual[:, 1:3], ref[:, 2:], rtol=2e-10, atol=0)
