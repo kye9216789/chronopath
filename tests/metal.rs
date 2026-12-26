@@ -354,3 +354,66 @@ fn long_chain_products() {
         }
     }
 }
+
+#[test]
+fn inflated_curvature_overflow_is_lane_local() {
+    use chronopath::budget::Budget;
+
+    let gpu = Metal::new().unwrap();
+    let mut grids = vec![grid(2, 1.)];
+    let mut mus = vec![0.02];
+    let d = Parameters {
+        fixed: vec![0.; 3],
+        rows: vec![[0., 0., 0., 1.], [0.; 4]],
+    };
+    for (e, h, m) in [
+        (-79, 0, None),
+        (-81, 0, None),
+        (-56, -14, Some(-25)),
+        (-58, -14, Some(-26)),
+    ] {
+        let span = 2f64.powi(e);
+        let hi = 2f64.powi(h);
+        let scale = (2. * span / hi).sqrt();
+        let mu = m.map_or(f64::from((0.02 * scale) as f32), |k| 2f64.powi(k));
+        let mut g = Grid::new(&[0., span, 2. * span], &[Some(0.), None, Some(0.)]).unwrap();
+        for i in 0..2 {
+            g.add(
+                i,
+                Left,
+                Row::new(1., 0., Bounds::new(-hi, hi).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        let target = scale * if h == 0 { 0.04 } else { 0.1 };
+        let (batch, audit) = gpu.solve_budget(std::slice::from_ref(&g), target).unwrap();
+        let products = batch.jvp(std::slice::from_ref(&d)).unwrap();
+        if e == -81 {
+            assert!(matches!(batch.results()[0], Err(Error::Numerical)));
+            assert!(matches!(products.results[0], Err(Error::Numerical)));
+            assert!(matches!(audit[0], Budget::Unverified));
+        } else {
+            assert_eq!(batch.results()[0].as_ref().unwrap().mu, target / 10.);
+            assert!(matches!(audit[0], Budget::Met(_)));
+            assert!(products.results[0].as_ref().unwrap().x[1] > 0.);
+        }
+        grids.push(g);
+        mus.push(mu);
+    }
+    let batch = gpu.solve(&grids, &mus).unwrap();
+    let products = batch.jvp(&vec![d.clone(); grids.len()]).unwrap();
+    for (i, g) in grids.iter().enumerate() {
+        let p = batch.results()[i].as_ref().unwrap();
+        assert_eq!(p.mu, mus[i]);
+        assert!(p.residual <= 1e-4);
+        let cpu = g
+            .linearize(Options {
+                mu: mus[i],
+                ..Options::default()
+            })
+            .unwrap();
+        let reference = cpu.jvp(&d).unwrap();
+        let j = products.results[i].as_ref().unwrap();
+        assert!((j.x[1] / reference.x[1] - 1.).abs() < 1e-5);
+    }
+}

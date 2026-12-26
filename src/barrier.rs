@@ -399,6 +399,12 @@ impl Grid {
             solver.mu = (options.mu * 16384.).min(0.02);
         }
         let mut s = solver.slacks(&x).ok_or(Failure::Numerical)?;
+        let restart_at_target = |solver: &mut Newton<'_>| -> Result<_, Failure> {
+            solver.mu = options.mu;
+            let seed = problem.seed()?.x;
+            let slacks = solver.slacks(&seed).ok_or(Failure::Numerical)?;
+            Ok((seed, slacks))
+        };
         let (mut max_condition, mut max_linear_residual) = (0f64, 0f64);
         let mut backtracks = 0;
         let mut iterations = 0;
@@ -406,7 +412,14 @@ impl Grid {
             if iterations == options.max_iterations {
                 solver.mu = options.mu;
             }
-            let h = solver.system(&x, &s)?;
+            let h = match solver.system(&x, &s) {
+                Ok(h) => h,
+                Err(_) if solver.mu > options.mu => {
+                    (x, s) = restart_at_target(&mut solver)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let (residual_inf, scaled_residual) = h.residual();
             if solver.mu > options.mu && scaled_residual <= options.tolerance.max(0.05) {
                 solver.mu = (solver.mu * 0.125).max(options.mu);
@@ -417,7 +430,14 @@ impl Grid {
             } else if iterations == options.max_iterations {
                 Status::IterationLimit
             } else {
-                let step = direction(&h)?;
+                let step = match direction(&h) {
+                    Ok(step) => step,
+                    Err(_) if solver.mu > options.mu => {
+                        (x, s) = restart_at_target(&mut solver)?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 max_condition = max_condition.max(step.condition);
                 max_linear_residual = max_linear_residual.max(step.residual);
                 let mut accepted = false;
@@ -452,7 +472,7 @@ impl Grid {
                     continue;
                 }
                 if solver.mu > options.mu {
-                    solver.mu = options.mu;
+                    (x, s) = restart_at_target(&mut solver)?;
                     continue;
                 }
                 Status::Stalled

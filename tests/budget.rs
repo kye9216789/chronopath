@@ -89,3 +89,46 @@ fn fine_grid_continuation_reaches_requested_mu() {
     assert_eq!(p.mu, 0.02 / (3 * n - 1) as f64);
     assert!(p.seconds - 2. <= gap.total && gap.total <= 0.04);
 }
+
+#[test]
+fn inflated_curvature_overflow_retries_requested_barrier() {
+    use chronopath::barrier::implicit::Parameters;
+
+    let span = 2f64.powi(-506);
+    let hi = 2f64.powi(-10);
+    let mu = 2f64.powi(-20);
+    let mut grid = Grid::new(&[0., span, 2. * span], &[Some(0.), None, Some(0.)]).unwrap();
+    for i in 0..2 {
+        grid.add(
+            i,
+            Left,
+            Row::new(1., 0., Bounds::new(-hi, hi).unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+    let options = Options {
+        mu,
+        ..Options::default()
+    };
+    let linear = grid.linearize(options).unwrap();
+    let p = linear.solution();
+    assert_eq!(p.mu, mu);
+    assert!(p.scaled_residual <= options.tolerance);
+    let (budgeted, audit) = grid.barrier_budget(10. * mu, 100).unwrap();
+    assert!(matches!(audit, Budget::Met(_)));
+    assert_eq!(p.x, budgeted.x);
+    let d = Parameters {
+        fixed: vec![0.; 3],
+        rows: vec![[0., 0., 0., 1.], [0.; 4]],
+    };
+    let j = linear.jvp(&d).unwrap();
+    assert!(j.x[1] > 0. && j.x[1].is_finite());
+    assert!((j.u[0] - j.x[1] / (2. * span)).abs() < 1e-14);
+    assert!(matches!(
+        grid.barrier(Options {
+            mu: 0.02,
+            ..options
+        }),
+        Err(Failure::Numerical)
+    ));
+}

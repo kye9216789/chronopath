@@ -91,3 +91,41 @@ def test_precision_limit_jax():
     _, tangent = jax.jvp(lambda t: solve(spec, t), (x,), (x,))
     grad = jax.grad(lambda t: solve(spec, t)[-1])(x)
     assert np.isnan(tangent).all() and np.isnan(grad).all()
+
+
+@pytest.mark.parametrize("backend,e,h,m", [
+    pytest.param("metal", -79, 0, None, marks=metal),
+    pytest.param("metal", -81, 0, None, marks=metal),
+    pytest.param("metal", -56, -14, -25, marks=metal),
+    pytest.param("metal", -58, -14, -26, marks=metal),
+    ("cpu", -506, -10, -20),
+])
+def test_continuation_overflow(backend, e, h, m):
+    span, hi = 2.**e, 2.**h
+    optimum = 2 * np.sqrt(2 * span / hi)
+    mu = 2.**m if m is not None else float(np.float32(.01 * optimum))
+    spec = cp.Problem((0., span, 2 * span), ("stop", "free", "stop"),
+                      ((0, False), (1, False)), mu, backend)
+    p = np.tile(np.array([1., 0., -hi, hi], spec.dtype), 2)
+    d = np.eye(8, dtype=spec.dtype)[3]
+    target = 10 * mu if backend == "cpu" else (.05 if h else .02) * optimum
+    for budget in (None, target, 2 * target):
+        requested = mu if budget is None else budget / 10
+        result = spec.solve(p) if budget is None else spec.solve_budget(p, target=budget)
+        product = replace(spec, mu=requested).jvp(p, d)
+        if e == -81 and budget == target:
+            assert result.status == product.status == ("Numerical",)
+            assert result.budget == ("Unverified",)
+            assert np.isnan(product.values).all()
+            continue
+        assert result.diagnostics[0]["mu_used"] == requested
+        if budget is not None:
+            assert result.budget == ("Met",)
+            assert result.diagnostics[0]["total"] <= budget
+        y = float(result.require()[1]) / (2 * span * hi)
+        assert 0 < y < 1
+        curvature = (.75 * optimum / y**2.5 + requested / y**2
+                     + 2 * requested * ((1-y)**-2 + (1+y)**-2))
+        dx = 2 * span * requested / ((1-y)**2 * curvature)
+        np.testing.assert_allclose(product.require()[1], dx, atol=0,
+                                   rtol=1e-5 if backend == "metal" else 1e-12)

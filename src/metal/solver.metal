@@ -227,6 +227,23 @@ bool local_step(device Node *v,uint n,float tolerance=0x1p-12f){
     return true;
 }
 
+bool newton_system(device Node *v,device Row *rows,uint n,uint m,float mu,
+                   thread float &t,thread float &res){
+    if(!assemble(v,rows,n,m,mu,t,false)||!factor(v,n))return false;
+    res=0;
+    for(uint i=0;i<n;i++){
+        if(!isfinite(v[i].g)||!isfinite(v[i].scale))return false;
+        if(!v[i].fixed)res=max(res,abs(v[i].g)/v[i].scale);
+        v[i].step=-v[i].g;
+    }
+    return true;
+}
+
+void restart_at_target(device Node *v,device float *seed,uint n,thread float &mu,float target){
+    mu=target;
+    for(uint i=0;i<n;i++)v[i].x=seed[i];
+}
+
 kernel void forward(device float *state [[buffer(0)]],device float *output [[buffer(1)]],
                     constant Params& p [[buffer(2)]],uint lane [[thread_position_in_grid]]){
     device float *s=state+lane*p.stride,*out=output+lane*p.width;
@@ -235,15 +252,15 @@ kernel void forward(device float *state [[buffer(0)]],device float *output [[buf
     uint n=p.n,m=uint(s[1]);float target=s[0],mu=target<1e-3f?min(target*16384,0.02f):target;
     device Node *v=(device Node *)(s+2);
     device Row *rows=(device Row *)(v+n);
+    device float *seed=out+4;
+    if(mu>target)for(uint i=0;i<n;i++)seed[i]=v[i].x;
     for(uint it=0;it<=80;){
         if(it==80)mu=target;
-        float t;
-        if(!assemble(v,rows,n,m,mu,t,false)||!factor(v,n)){out[0]=2;return;}
-        float res=0;
-        for(uint i=0;i<n;i++){
-            if(!isfinite(v[i].g)||!isfinite(v[i].scale)){out[0]=2;return;}
-            if(!v[i].fixed)res=max(res,abs(v[i].g)/v[i].scale);
-            v[i].step=-v[i].g;
+        float t,res;
+        if(!newton_system(v,rows,n,m,mu,t,res)){
+            if(mu==target){out[0]=2;return;}
+            restart_at_target(v,seed,n,mu,target);
+            continue;
         }
         if(mu>target && res<=0.05f){
             mu=max(target,mu*0.125f);
@@ -278,11 +295,12 @@ kernel void forward(device float *state [[buffer(0)]],device float *output [[buf
             if(k==1 && local_step(v,n,FLT_EPSILON))break;
         }
         if(!accepted){
-            if(mu>target){mu=target;continue;}
-            for(uint i=0;i<n;i++){
-                if(!isfinite(v[i].step)){out[0]=2;return;}
-                if(abs(v[i].step)>FLT_EPSILON*v[i].x){out[0]=3;return;}
+            if(mu>target){
+                restart_at_target(v,seed,n,mu,target);
+                continue;
             }
+            for(uint i=0;i<n;i++)if(!isfinite(v[i].step)){out[0]=2;return;}
+            if(!local_step(v,n,FLT_EPSILON)){out[0]=3;return;}
             out[0]=5;out[1]=t;out[2]=res;out[3]=float(it);
             for(uint i=0;i<n;i++)out[4+i]=v[i].x;
             return;
