@@ -28,10 +28,16 @@ def joint_parameters(q_s, q_ss, v_max, a_max, *, xp):
             "expected matching (..., nodes, joints) derivatives and (joints,) limits"
         )
     zero = xp.zeros_like(q_s)
+    tangent = q_s
+    if q_s.dtype == xp.float32:
+        tiny = (xp.abs(q_s) < 2.0**-63) & (q_s != 0)
+        scale = xp.where(tiny & (xp.abs(v_max) < 2.0**31), zero + 2.0**32, zero + 1)
+        tangent = q_s * scale
+        v_max = v_max * scale
     squared_speed_limit = zero + v_max * xp.abs(v_max)
     acceleration = zero + a_max
     velocity_rows = xp.stack(
-        (zero, q_s * q_s, -squared_speed_limit, squared_speed_limit), -1
+        (zero, tangent * tangent, -squared_speed_limit, squared_speed_limit), -1
     )
     acceleration_rows = xp.stack((q_s, q_ss, -acceleration, acceleration), -1)
     stages = xp.concatenate(

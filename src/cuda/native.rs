@@ -171,21 +171,9 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32], inexact: &mut Vec<(usize, f64)>) ->
     }
     let m = fp(mu)?;
     let seed = if let Some((seed, _)) = g.fast_phase_one() {
-        let free = g.fixed.iter().filter(|v| v.is_none()).count();
-        if seed.inequalities != free + 2 * g.stages.iter().map(Vec::len).sum::<usize>() {
-            return Err(Error::Unsupported);
-        }
         seed
     } else {
         let model = Problem::new(g).map_err(|_| Error::Unsupported)?;
-        if model
-            .stages
-            .iter()
-            .zip(&g.stages)
-            .any(|(active, rows)| active.len() != rows.len())
-        {
-            return Err(Error::Unsupported);
-        }
         model
             .bounded_seed()
             .map_err(|_| Error::Unsupported)?
@@ -223,20 +211,32 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32], inexact: &mut Vec<(usize, f64)>) ->
                 inexact.push((count, if right { span } else { -span }));
             }
 
+            let b = r.bounds();
             let selected = if right { h } else { l };
             let lift = if selected != 0. && (selected as f32).abs() < f32::MIN_POSITIVE {
                 let exponent = ((selected.to_bits() >> 52) & 2047) as i32 - 1023;
-                fp(2_f64.powi(-126 - exponent))?
+                let mut shift = -126 - exponent;
+                if r.row.a == 0. {
+                    shift = shift.max(-b.lower.abs().max(b.upper.abs()).log2().floor() as i32);
+                }
+                fp(2_f64.powi(shift))?
             } else {
                 1.
             };
-            let b = r.bounds();
+            if (g.fixed[i].is_some() || l == 0.) && (g.fixed[i + 1].is_some() || h == 0.) {
+                let value = r
+                    .value(seed.x[i], seed.x[i + 1])
+                    .map_err(|_| Error::Unsupported)?;
+                if !(b.lower < value && value < b.upper) {
+                    return Err(Error::Unsupported);
+                }
+            }
 
             let mut data = [
                 (2 * i + usize::from(right)) as f32,
                 lift,
                 fp(r.row.a)? * lift,
-                fp(r.row.b)? * lift,
+                fp(r.row.b * f64::from(lift))?,
                 fp(b.lower)? * lift,
                 fp(b.upper)? * lift,
                 fp(l * f64::from(lift))?,
@@ -723,7 +723,7 @@ mod tests {
     use crate::physical::{Bounds, Row};
 
     #[test]
-    fn eliminated_rows_are_unsupported_before_packing() {
+    fn strictly_interior_eliminated_rows_keep_their_slots() {
         let mut g = Grid::new(&[0., 0.5, 1.], &[Some(0.), None, Some(0.)]).unwrap();
         for (i, b) in [(0, 0.), (1, 1.)] {
             g.add(
@@ -733,9 +733,8 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(
-            prepare(&g, 0.02, &mut [0.; 128], &mut vec![]),
-            Err(Error::Unsupported)
-        );
+        let mut state = [0.; 128];
+        prepare(&g, 0.02, &mut state, &mut vec![]).unwrap();
+        assert_eq!(state[1], 2.);
     }
 }

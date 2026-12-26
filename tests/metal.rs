@@ -464,3 +464,70 @@ fn owned_batch_serializes_shared_scratch() {
         }
     });
 }
+
+#[test]
+fn constant_rows_keep_mixed_partials_and_reject_nonpositive_slack() {
+    let gpu = Metal::new().unwrap();
+    let problem = |a, b, lo, hi| {
+        let mut g = grid(4, 1.);
+        g.add(
+            1,
+            Right,
+            Row::new(a, b, Bounds::new(lo, hi).unwrap()).unwrap(),
+        )
+        .unwrap();
+        g
+    };
+    let opts = Options {
+        mu: 0.02,
+        ..Options::default()
+    };
+    for upper in [1., 5.] {
+        for exponent in [-99, 0, 80] {
+            let scale = 2_f64.powi(exponent);
+            let g = problem(0., 0., -scale, upper * scale);
+            let cpu = g.linearize(opts).unwrap();
+            let batch = gpu.solve(&[g], &[opts.mu]).unwrap();
+            let w = Profile {
+                x: vec![0., 0., 1., 0., 0.],
+                u: vec![0.; 4],
+                seconds: 0.,
+            };
+            let reference = cpu.vjp(&w).unwrap();
+            let pull = batch.vjp(&[w]).unwrap();
+            let row = pull.results[0].as_ref().unwrap().rows[2];
+            assert_eq!(row[2..], [0., 0.]);
+            for (k, &column) in row[..2].iter().enumerate() {
+                let mut d = cpu.zeros();
+                d.rows[2][k] = scale;
+                let value = |h: f64| {
+                    let [a, b, _, _] = d.rows[2].map(|v| v * h);
+                    problem(a, b, -scale, upper * scale)
+                        .barrier(opts)
+                        .unwrap()
+                        .x[2]
+                };
+                let fd = (value(1e-4) - value(-1e-4)) / 2e-4;
+                let expected = cpu.jvp(&d).unwrap().x[2];
+                let push = batch.jvp(&[d]).unwrap().results[0].as_ref().unwrap().x[2];
+                let pull = column * scale;
+                println!(
+                    "upper={upper} exponent={exponent} k={k} fd={fd:e} cpu={expected:e} jvp={push:e} vjp={pull:e}"
+                );
+                assert!((expected - fd).abs() < 1e-7);
+                assert!((reference.rows[2][k] * scale - expected).abs() < 1e-12);
+                assert!((push - expected).abs() < 1e-7 && (pull - expected).abs() < 1e-7);
+            }
+        }
+    }
+    for (lo, hi) in [(1., 2.), (-2., -1.)] {
+        assert_eq!(
+            Row::new(0., 0., Bounds::new(lo, hi).unwrap()).unwrap_err(),
+            chronopath::Error::Infeasible
+        );
+    }
+    for (lo, hi) in [(0., 1.), (-1., 0.)] {
+        let batch = gpu.solve(&[problem(0., 0., lo, hi)], &[opts.mu]).unwrap();
+        assert!(matches!(batch.results()[0], Err(Error::Unsupported)));
+    }
+}

@@ -146,3 +146,120 @@ def test_joint_parameters():
         joint_parameters(t, t[:-1], a, a, xp=np)
     with pytest.raises(ValueError):
         rest_to_rest([0, 1], 1)
+
+
+def planar_case(d):
+    case = curve_case(d, 1, 17)
+    case[1][:, :, 2:] = 0.5
+    return case
+
+
+def stationary_joints(backend):
+    spec = rest_to_rest([0, 0.25, 0.5, 1], 3, backend=backend)
+    t = np.ones((6, 4, 3), dtype="f")
+    t[0, 0, 0] = t[1, -1, 1] = t[2, 2, 0] = 0
+    t[3:, :, 2] = np.array([0, 1e-19, 1e-20], "f")[:, None]
+    c = np.zeros_like(t)
+    c[0, 1, 1] = -2
+    return spec, t, c, np.full(3, 4, "f")
+
+
+def check_stationary(case, y, grad):
+    spec, t, c, limits = case
+    cpu = replace(spec, backend="cpu", tolerance=1e-11)
+
+    def solve(tangent):
+        return cpu.solve(
+            joint_parameters(
+                tangent, c, limits.astype(float), limits.astype(float), xp=np
+            )
+        ).require()
+
+    t = t.astype(float)
+    reference_y = solve(t)
+    np.testing.assert_allclose(y, reference_y, atol=2e-5, rtol=2e-5)
+    fd = np.empty_like(t)
+    for i, j in np.ndindex(t.shape[1:]):
+        delta = np.zeros_like(t)
+        delta[:, i, j] = 1e-5
+        fd[:, i, j] = (solve(t + delta)[:, -1] - solve(t - delta)[:, -1]) / 2e-5
+    print("stationary", np.max(abs(y - reference_y)), np.max(abs(grad - fd)))
+    np.testing.assert_allclose(grad, fd, atol=1e-5, rtol=1e-5)
+
+
+def test_tiny_velocity_scaling():
+    t = np.array([[0], [1e-19], [1e-20], [1]], "f")
+    v = np.array([4], "f")
+    rows = joint_parameters(t, t, v, v, xp=np).reshape(-1, 4)[[2, 5]]
+    assert np.all(rows[:, 1] >= np.finfo("f").tiny)
+    np.testing.assert_allclose(
+        rows[:, 1].astype(float) / rows[:, 3],
+        (t[1:3, 0].astype(float) / 4) ** 2,
+        rtol=1e-7,
+    )
+
+
+@pytest.mark.parametrize("backend", ["metal", "cuda"])
+def test_stationary_torch(backend):
+    import chronopath as cp
+
+    if not getattr(cp, "has_" + backend)():
+        pytest.skip("requires native GPU")
+    torch = pytest.importorskip("torch")
+    from chronopath.torch import solve
+
+    device = "mps" if backend == "metal" else "cuda"
+    case = stationary_joints(backend)
+    spec = case[0]
+    t, c, limits = (torch.tensor(x, device=device) for x in case[1:])
+    t.requires_grad_()
+    y = solve(spec, joint_parameters(t, c, limits, limits, xp=torch))
+    (grad,) = torch.autograd.grad(y[:, -1].sum(), t)
+    check_stationary(case, y.detach().cpu().numpy(), grad.cpu().numpy())
+
+
+def raw_rows(backend):
+    import chronopath as cp
+
+    spec = cp.Problem(
+        (0, 0.5, 1),
+        ("stop", "free", "stop"),
+        ((0, False), (0, True), (1, False)),
+        0.02,
+        backend,
+    )
+    p = np.tile(np.array([1, 0, -4, 4, 0, 0, -1, 1, 1, 0, -4, 4], "f"), (7, 1))
+    p[1, 7] = 5
+    p[2, 5:8] = [2.0**-127, -(2.0**-126), 2.0**-126]
+    p[3:, 6:8] = [[0, 1], [-1, 0], [1, 2], [-2, -1]]
+    return spec, p
+
+
+def check_rows(spec, p, y, grad):
+    cpu = replace(spec, backend="cpu", tolerance=1e-11)
+    ref = cpu.prepare(p[:3].astype(float))
+    w = np.zeros((3, spec.outputs))
+    w[:, -1] = 1
+    np.testing.assert_allclose(y[:3], ref.result.require(), atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(grad[:3], ref.vjp(w).require(), atol=1e-6, rtol=2e-5)
+    assert np.isnan(y[3:]).all()
+
+
+@pytest.mark.parametrize("backend", ["metal", "cuda"])
+def test_raw_rows(backend):
+    import chronopath as cp
+
+    if not getattr(cp, "has_" + backend)():
+        pytest.skip("requires native GPU")
+    torch = pytest.importorskip("torch")
+    from chronopath.torch import solve
+
+    spec, p = raw_rows(backend)
+    device = "mps" if backend == "metal" else "cuda"
+    x = torch.tensor(p, device=device, requires_grad=True)
+    y = solve(spec, x)
+    (grad,) = torch.autograd.grad(y[:3, -1].sum(), x)
+    check_rows(spec, p, y.detach().cpu().numpy(), grad.cpu().numpy())
+    w = np.zeros_like(y.detach().cpu().numpy())
+    w[:3, -1] = 1
+    check_rows(spec, p, spec.solve(p).values, spec.vjp(p, w).values)

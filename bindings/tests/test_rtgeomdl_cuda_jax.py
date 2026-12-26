@@ -10,6 +10,11 @@ from test_kinematics import (
     check_gradients,
     check_training,
     curve_case,
+    planar_case,
+    stationary_joints,
+    check_stationary,
+    raw_rows,
+    check_rows,
 )
 
 if not cp.has_cuda():
@@ -37,7 +42,16 @@ def setup_curve(case):
 
 @pytest.mark.parametrize("d,b,n", CASES)
 def test_gradient(d, b, n):
-    case = curve_case(d, b, n)
+    check_curve(curve_case(d, b, n))
+
+
+@pytest.mark.parametrize("d", [3, 6])
+def test_planar(d):
+    check_curve(planar_case(d))
+
+
+def check_curve(case):
+    d, b, n = case[1].shape[-1], len(case[1]), len(case[0].nodes)
     p, w, layer, solve = setup_curve(case)
 
     def objective(p, w):
@@ -93,3 +107,28 @@ def test_training(d):
             history.append(times)
         trajectory = jax.jit(lambda p, w: solve(layer(p, w)))(p, w)
         check_training(case, *map(np.asarray, (p, w, trajectory, jnp.stack(history))))
+
+
+def test_stationary():
+    case = stationary_joints("cuda")
+    spec, t, c, limits = case
+
+    def objective(t, c, limits):
+        y = cj.solve(spec, joint_parameters(t, c, limits, limits, xp=jnp))
+        return y[:, -1].sum(), y
+
+    compiled = jax.jit(jax.value_and_grad(objective, has_aux=True)).lower(t, c, limits)
+    assert "callback" not in compiled.as_text().lower()
+    (_, y), grad = compiled.compile()(t, c, limits)
+    check_stationary(case, np.asarray(y), np.asarray(grad))
+
+
+def test_raw_rows_jax():
+    spec, p = raw_rows("cuda")
+
+    def loss(x):
+        y = cj.solve(spec, x)
+        return y[:3, -1].sum(), y
+
+    (_, y), grad = jax.jit(jax.value_and_grad(loss, has_aux=True))(p)
+    check_rows(spec, p, np.asarray(y), np.asarray(grad))

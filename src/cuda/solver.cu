@@ -670,15 +670,22 @@ __device__ Wide selected_derivative(float a,float b,const GridPoint& grid){
     float sum=fmaf(state.m,tail,head)+state.m*last;
     return wide(sum,shift)/wide(grid.span);
 }
+__device__ Wide velocity_coefficient(float b){
+    uint bits=__float_as_uint(b),fraction=bits&0x7fffffffu;
+    if(fraction>=0x00800000u)return wide(b);
+    return wide((bits>>31)?-float(fraction):float(fraction),-149);
+}
 __device__ bool pack_row(Row& r,const float *data,float endpoint,
-              const GridPoint& grid,Node *nodes){
+              const GridPoint& grid){
     bool right=uint(endpoint)&1;
     float a=data[0],b=data[1],lo=data[2],hi=data[3];
-    if(!(lo<hi))return false;
+    if(!(lo<hi) || !representable(a) || !representable(lo) || !representable(hi)
+       || (!representable(b) && (a || !isfinite(b))))return false;
     Wide slope=wide(a)/wide(grid.span);
-    Wide selected=selected_derivative(right?a:-a,b,grid);
+    Wide selected=a?selected_derivative(right?a:-a,b,grid):velocity_coefficient(b);
     if(!isfinite(selected.m) || (a && (slope.e < -126 || slope.e>127)))return false;
     int shift=selected.m?max(0,-126-selected.e):0;
+    if(shift && !a)shift=max(shift,-wide(max(abs(lo),abs(hi))).e);
     if(!shift){
         int largest=-126,smallest=127;
         for(uint i=0;i<6;i++){
@@ -698,8 +705,8 @@ __device__ bool pack_row(Row& r,const float *data,float endpoint,
     float l=right?-t:d,h=right?d:t;
     if(!isfinite(l)||!isfinite(h)||!isfinite(a*scale)||!isfinite(b*scale)
        || !isfinite(lo*scale)||!isfinite(hi*scale))return false;
-    if((nodes[0].fixed || !l) && (nodes[1].fixed || !h))return false;
-    r.endpoint=endpoint;r.scale=scale;r.a=a*scale;r.b=b*scale;
+    if(!l && !h && !(lo<0 && hi>0))return false;
+    r.endpoint=endpoint;r.scale=scale;r.a=a*scale;r.b=a?b*scale:d;
     r.lo=lo*scale;r.hi=hi*scale;r.left_d=l;r.right_d=h;
     return true;
 }
@@ -785,7 +792,7 @@ __device__ uint build_hull(ushort *ids,uint n,const Row *rows,bool lower){
 }
 __device__ bool sweep_range(Pair& range,const Row *rows,uint count,ushort *low){
     uint n=0;
-    for(uint j=0;j<count;j++)if(rows[j].right_d)low[n++]=ushort(j);
+    for(uint j=0;j<count;j++)if(rows[j].left_d && rows[j].right_d)low[n++]=ushort(j);
     if(n<2)return true;
     Pair bottom(-INFINITY),top(INFINITY);
     for(uint j=0;j<n;j++){
@@ -821,8 +828,14 @@ __device__ bool sweep_range(Pair& range,const Row *rows,uint count,ushort *low){
 template<uint max_rows>
 __device__ bool project_range(Pair& range,Pair neighbor,Row *rows,uint count,ushort *scratch){
     for(uint j=0;j<count;j++){
+        if(rows[j].left_d || !rows[j].right_d)continue;
+        if(!restrict_range(neighbor,rows[j].right_d,rows[j].hi)
+           || !restrict_range(neighbor,-rows[j].right_d,-rows[j].lo))return false;
+    }
+    for(uint j=0;j<count;j++){
         Row& r=rows[j];
         float a=r.left_d,b=r.right_d;
+        if(!a)continue;
         if(!b){
             if(!restrict_range(range,a,r.hi)||!restrict_range(range,-a,-r.lo))return false;
             continue;
@@ -836,7 +849,7 @@ __device__ bool project_range(Pair& range,Pair neighbor,Row *rows,uint count,ush
         if(max_rows>4 && count>4)continue;
         for(uint other=0;other+1<count;other++){
             uint k=other+uint(other>=j);
-            if(!rows[k].right_d)continue;
+            if(!rows[k].left_d || !rows[k].right_d)continue;
             float c=rows[k].right_d;
             float upper=c>0?rows[k].hi:rows[k].lo;
             if(!restrict_range(range,rows[k].left_d/c-a/b,upper/c-low/b))return false;
@@ -869,7 +882,7 @@ __device__ void pack_chain(float *state,const float *input,const Layout& layout,
     const GridPoint *grid=(const GridPoint *)(&layout+1);
     const float *ends=(const float *)(grid+n);
     const float *data=input+lane*uint(layout.inputs);
-    for(uint j=0;j<uint(layout.inputs);j++)if(!representable(data[j]))return;
+    for(uint j=0;j<uint(layout.fixed_count);j++)if(!representable(data[j]))return;
     for(uint i=0;i<n;i++){
         float kind=grid[i].kind;
         float x=kind>0?data[uint(kind)-1]:0;
@@ -881,7 +894,7 @@ __device__ void pack_chain(float *state,const float *input,const Layout& layout,
     }
     for(uint j=0;j<m;j++){
         uint i=uint(ends[j])>>1;
-        if(!pack_row(rows[j],data+uint(layout.fixed_count)+4*j,ends[j],grid[i],v+i))return;
+        if(!pack_row(rows[j],data+uint(layout.fixed_count)+4*j,ends[j],grid[i]))return;
     }
     for(uint i=n-1;i-->0;){
         if(v[i].fixed)continue;
@@ -975,7 +988,8 @@ extern "C" __global__ void unpack_forward(float *output,bool *mask,
             uint endpoint=uint(ends[j]),i=endpoint>>1;
             const float *r=data+uint(layout.fixed_count)+4*j;
             float scale=abs(rows[j].scale);
-            Pair gap=physical_gaps(x[i],x[i+1],grid[i],r[0]*scale,r[1]*scale,
+            Pair gap=physical_gaps(x[i],x[i+1],grid[i],r[0]*scale,
+                                     r[0]?r[1]*scale:rounded(velocity_coefficient(r[1])*wide(scale)),
                                      r[2]*scale,r[3]*scale,endpoint&1);
             ok=valid_slacks(gap.x,gap.y);
             for(uint k=0;k<2 && ok;k++)if(!v[i+k].fixed){

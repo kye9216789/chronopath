@@ -9,6 +9,7 @@ from test_kinematics import (
     check_gradients,
     check_training,
     curve_case,
+    planar_case,
 )
 
 if not cp.has_cuda():
@@ -37,7 +38,16 @@ def setup_curve(case):
 
 @pytest.mark.parametrize("d,b,n", CASES)
 def test_gradient(d, b, n):
-    case = curve_case(d, b, n)
+    check_curve(curve_case(d, b, n))
+
+
+@pytest.mark.parametrize("d", [3, 6])
+def test_planar(d):
+    check_curve(planar_case(d))
+
+
+def check_curve(case):
+    d, b, n = case[1].shape[-1], len(case[1]), len(case[0].nodes)
     p, w, layer, solve = setup_curve(case)
     jet = layer(p, w)
     assert not jet[..., 1, :].is_contiguous()
