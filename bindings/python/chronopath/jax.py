@@ -14,7 +14,7 @@ from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 
 from . import Problem, _native, has_cuda
-from ._torch_layout import layout_data
+from ._torch_layout import cuda_stride, layout_data
 
 _TARGET = "chronopath_solve_v1"
 jax.ffi.register_ffi_target(
@@ -118,21 +118,45 @@ def _device_call(seed, *residual, spec, mode):
         mode = 0
     n, m = len(spec.nodes), len(spec.rows)
     batch = prod(seed.shape[:-1])
-    stride = 2 + 12 * n + 8 * m
+    double = seed.dtype == np.float64
+    stride = cuda_stride(spec, double)
     if not spec.inputs or n > 1024 or m > 8192 or not 1 <= batch <= 65536:
         raise ValueError("invalid CUDA problem dimensions")
-    data, k = layout_data(spec)
-    width = max(n + 4, k) if not mode else 1 + 3 * n + (6 if mode == 1 else 4) * m
-    if batch * (stride + max(width, 1 + 3 * n + 4 * m)) > 1 << 26:
+    data, k = layout_data(spec, double)
+    width = (
+        max(n + 4, k)
+        if not mode
+        else 1 + 3 * n + (6 if mode == 1 and not double else 4) * m
+    )
+    if batch * (stride + max(width, 1 + 3 * n + 4 * m)) > 1 << (25 if double else 26):
         raise ValueError("CUDA allocation limit exceeded")
     result = spec.inputs if mode == 2 else spec.outputs
     shapes = [
-        jax.ShapeDtypeStruct((batch, size), spec.dtype)
+        jax.ShapeDtypeStruct((batch, size), seed.dtype)
         for size in (result, stride, width)
     ]
-    args = [seed.reshape(batch, -1), jnp.asarray(np.asarray(data, np.float32))]
     if mode:
         state, mask = residual
+    packed = double and mode == 1
+    leading = seed.shape[:-1]
+    seed = seed.reshape(batch, -1)
+    if packed:
+        shapes = shapes[1:]
+        fixed = [i for i, kind in enumerate(spec.kinds) if kind == "fixed"]
+        nodes = jnp.zeros((batch, n), seed.dtype)
+        if fixed:
+            nodes = nodes.at[:, np.array(fixed)].set(seed[:, : len(fixed)])
+        seed = jnp.concatenate(
+            (
+                mask.reshape(batch, 1).astype(seed.dtype),
+                nodes,
+                seed[:, len(fixed) :],
+                jnp.zeros((batch, 2 * n), seed.dtype),
+            ),
+            axis=1,
+        )
+    args = [seed, jnp.asarray(np.asarray(data, seed.dtype))]
+    if mode:
         args.extend((state.reshape(batch, stride), mask.reshape(batch)))
     else:
         shapes.append(jax.ShapeDtypeStruct((batch,), jnp.bool_))
@@ -140,7 +164,11 @@ def _device_call(seed, *residual, spec, mode):
     outputs = jax.ffi.ffi_call(_CUDA_TARGET, shapes, vmap_method="broadcast_all")(
         *args, settings=settings
     )
-    leading = seed.shape[:-1]
+    if packed:
+        io = outputs[1]
+        return jnp.where(io[:, :1] == 1, io[:, -2 * n :], jnp.nan).reshape(
+            *leading, result
+        )
     y = outputs[0].reshape(*leading, result)
     if mode:
         return y
@@ -156,7 +184,7 @@ def _cuda_abstract(seed, *args, spec, mode):
     y = _abstract(seed, spec=spec, mode=mode)
     if mode in (1, 2):
         return y
-    stride = 2 + 12 * len(spec.nodes) + 8 * len(spec.rows)
+    stride = cuda_stride(spec, seed.dtype == np.float64)
     return (
         y,
         seed.update(shape=seed.shape[:-1] + (stride,)),
@@ -221,9 +249,12 @@ def solve(spec, p):
     """Return x,u,T. Failed forward or product lanes return NaNs."""
     if not isinstance(spec, Problem) or not isinstance(p, (jax.Array, jax.core.Tracer)):
         raise TypeError("expected Problem and a JAX array")
-    if p.dtype != spec.dtype:
-        if spec.backend == "cuda":
-            raise TypeError("CUDA JAX requires float32")
+    if spec.backend == "cuda":
+        if p.dtype not in (np.float32, np.float64) or (
+            p.dtype == np.float64 and not jax.config.x64_enabled
+        ):
+            raise TypeError("CUDA JAX requires float32 or x64-enabled float64")
+    elif p.dtype != spec.dtype:
         raise TypeError("JAX dtype must match the backend, enable x64 for CPU")
     if p.ndim < 1 or p.shape[-1] != spec.inputs or 0 in p.shape[:-1]:
         raise ValueError("invalid parameter layout")

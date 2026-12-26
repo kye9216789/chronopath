@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import chronopath as cp
-from test_cuda import chain
+from test_cuda import chain, double_case
 
 torch = pytest.importorskip("torch")
 ct = pytest.importorskip("chronopath.torch")
@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def parameter(data):
-    return torch.tensor(data, dtype=torch.float32, device="cuda", requires_grad=True)
+    return torch.tensor(data, device="cuda", requires_grad=True)
 
 
 def fixed():
@@ -166,7 +166,7 @@ def test_contract():
     p = parameter(row)
     for audit in (True, False):
         for s, bad in [
-            (spec, p.double()),
+            (spec, p.half()),
             (spec, p.cpu()),
             (replace(spec, backend="cpu"), p),
             (replace(spec, backend="metal"), p),
@@ -238,12 +238,14 @@ def test_views(audit):
             y.sum().backward()
 
 
-def test_stream_and_graph():
+@pytest.mark.parametrize("dtype", ["f", "d"])
+def test_stream_and_graph(dtype):
     spec, row = chain(16, k=5)
+    row = row.astype(dtype)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         p = parameter(np.tile(row, (4, 1)))
-        seed = torch.ones((4, spec.outputs), device="cuda")
+        seed = p.new_ones((4, spec.outputs))
 
         def step():
             y = ct.solve(spec, p)
@@ -262,8 +264,10 @@ def test_stream_and_graph():
                 assert ref.isfinite().all() and torch.equal(got, ref)
 
 
-def test_device_loop(monkeypatch):
+@pytest.mark.parametrize("dtype", ["f", "d"])
+def test_device_loop(dtype, monkeypatch):
     spec, row = chain(16)
+    row = row.astype(dtype)
     p = parameter(np.tile(row, (32, 1)))
     opt = torch.optim.SGD([p], lr=1e-4)
     initial = p.detach().clone()
@@ -322,13 +326,15 @@ def _hooks_available():
     )
 
 
-def test_graph_layout_lifetime():
+@pytest.mark.parametrize("dtype", ["f", "d"])
+def test_graph_layout_lifetime(dtype):
     spec, row = chain(8)
+    row = row.astype(dtype)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream), torch.inference_mode():
         p = parameter(row)
         expected = ct.solve(spec, p)
-        ref = weakref.ref(ct._cuda._layout(spec, p.device)[0])
+        ref = weakref.ref(ct._cuda._layout(spec, p.device, p.dtype)[0])
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             actual = ct.solve(spec, p)
@@ -343,7 +349,8 @@ def test_graph_layout_lifetime():
             assert ref() is None
 
 
-def test_graph_fork_join_layout_lifetime():
+@pytest.mark.parametrize("dtype", ["f", "d"])
+def test_graph_fork_join_layout_lifetime(dtype):
     spec_old, row_old = chain(6)
     spec_active, row_active = chain(10, k=3)
     s1 = torch.cuda.Stream()
@@ -351,8 +358,9 @@ def test_graph_fork_join_layout_lifetime():
     ev_fork = torch.cuda.Event()
     ev_join = torch.cuda.Event()
     with torch.inference_mode():
-        p_old = parameter(row_old)
-        p_active = parameter(np.tile(row_active, (4, 1)))
+        p_old = parameter(row_old.astype(dtype))
+        p_active = parameter(np.tile(row_active.astype(dtype), (4, 1)))
+        s2.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s2):
             ct.solve(spec_old, p_old)
             ct.solve(spec_active, p_active)
@@ -363,7 +371,9 @@ def test_graph_fork_join_layout_lifetime():
             ct.solve(spec_old, p_old)
         assert not ct._cuda._active_graphs
         assert not ct._cuda._graph_capture_ids
-        ref = weakref.ref(ct._cuda._layout(spec_active, p_active.device)[0])
+        ref = weakref.ref(
+            ct._cuda._layout(spec_active, p_active.device, p_active.dtype)[0]
+        )
         g_active = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_active, stream=s1):
             ev_fork.record(s1)
@@ -380,6 +390,7 @@ def test_graph_fork_join_layout_lifetime():
         for scale in (0.9, 1.2, 1.05):
             p_active[:, 3::4].mul_(scale)
             g_active.replay()
+            s1.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(s1):
                 expected = ct.solve(spec_active, p_active)
             s1.synchronize()
@@ -403,7 +414,7 @@ def test_graph_managed_then_next_and_unmanaged_capture():
         g_old = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_old, stream=s2):
             ct.solve(spec_old, p_old)
-        ref_new = weakref.ref(ct._cuda._layout(spec_new, p_new.device)[0])
+        ref_new = weakref.ref(ct._cuda._layout(spec_new, p_new.device, p_new.dtype)[0])
         g_new = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_new, stream=s2):
             actual_new = ct.solve(spec_new, p_new)
@@ -441,7 +452,7 @@ def test_graph_managed_then_next_and_unmanaged_capture():
         g_prev = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_prev, stream=s2):
             ct.solve(spec_old, p_old)
-        layout_tensor = ct._cuda._layout(spec_new, p_new.device)[0]
+        layout_tensor = ct._cuda._layout(spec_new, p_new.device, p_new.dtype)[0]
         layout_ptr = layout_tensor.data_ptr()
         ref_unmanaged = weakref.ref(layout_tensor)
         del layout_tensor
@@ -491,9 +502,12 @@ def test_saved_tensors_hooks_noncontiguous_unpack():
     p = parameter(np.tile(row, (4, 1)))
     ref_p = p.detach().clone().requires_grad_()
     expected = ct.solve(spec, ref_p)
-    seed = torch.arange(expected.numel(), device="cuda", dtype=torch.float32).reshape(
-        expected.shape
-    ) / 100
+    seed = (
+        torch.arange(expected.numel(), device="cuda", dtype=torch.float32).reshape(
+            expected.shape
+        )
+        / 100
+    )
     (expected_grad,) = torch.autograd.grad(expected, ref_p, seed)
 
     def pack(tensor):
@@ -511,8 +525,10 @@ def test_saved_tensors_hooks_noncontiguous_unpack():
     assert torch.equal(actual_grad, expected_grad)
 
 
-def test_buffer_contract(monkeypatch):
+@pytest.mark.parametrize("dtype", ["f", "d"])
+def test_buffer_contract(dtype, monkeypatch):
     spec, row = chain(2)
+    row = row.astype(dtype)
     p = parameter(np.tile(row, (2, 1)))
     launch = cp._native.cuda_launch
     checked = []
@@ -552,7 +568,9 @@ def test_buffer_contract(monkeypatch):
             args[i] = tensor.cpu()
             with pytest.raises(TypeError):
                 launch(backward, dims, *args)
-            wrong_dtype = torch.float32 if i == 4 else torch.float64
+            wrong_dtype = (
+                torch.float64 if tensor.dtype == torch.float32 else torch.float32
+            )
             args[i] = tensor.to(dtype=wrong_dtype)
             with pytest.raises(TypeError):
                 launch(backward, dims, *args)
@@ -583,6 +601,9 @@ def test_buffer_contract(monkeypatch):
         launch(backward, dims, shadowed, *tensors[1:])
         return launch(backward, dims, *tensors)
 
+    for bad in (Sub(p), FakeWrapper(p), weakref.proxy(p)):
+        with pytest.raises(TypeError, match="exact torch.Tensor"):
+            ct.solve(spec, bad)
     monkeypatch.setattr(cp._native, "cuda_launch", check)
     ct.solve(spec, p).sum().backward()
     assert checked == [False, True]
@@ -598,3 +619,76 @@ def test_buffer_contract(monkeypatch):
     param_y.sum().backward()
     torch.testing.assert_close(param_y, actual, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(param.grad, p.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("mu", [0.004, 0.001, 1e-6])
+@pytest.mark.parametrize("graded", [False, True])
+def test_double(mu, graded):
+    spec, rows, d, w, ref = double_case(mu, graded)
+    rows = np.vstack((rows, rows[0]))
+    rows[-1, 4] = 2
+    p = parameter(rows)
+    seed = p.new_tensor(np.vstack((w, w[0])))
+    y, mask = ct.solve_with_status(spec, p)
+    assert mask.tolist() == [True, True, False]
+    v = torch.autograd.grad(y, p, seed, retain_graph=True)[0]
+    seed[-1].zero_()
+    assert not torch.autograd.grad(y, p, seed)[0][-1].any()
+    ad = torch.autograd.forward_ad
+    with ad.dual_level():
+        dual = ad.make_dual(p.detach(), p.new_tensor(np.vstack((d, d[0]))))
+        j = ad.unpack_dual(ct.solve(spec, dual)).tangent
+    for actual, expected in zip((y, j, v), ref):
+        assert actual.dtype == torch.float64 and actual[-1].isnan().all()
+        np.testing.assert_allclose(
+            actual[:2].detach().cpu(), expected, atol=1e-8, rtol=1e-8
+        )
+
+
+def test_alternating_precision():
+    spec, row = chain(8, graded=True)
+    seen = {}
+    for dtype in ("f", "d") * 3:
+        p = parameter(row.astype(dtype))
+        y = ct.solve(spec, p)
+        g = torch.autograd.grad(y[-1], p)[0]
+        assert y.dtype == g.dtype == p.dtype
+        assert y.isfinite().all() and g.isfinite().all()
+        bits = tuple(a.detach().cpu().numpy().tobytes() for a in (y, g))
+        assert seen.setdefault(dtype, bits) == bits
+
+
+@pytest.mark.parametrize("dtype", ["f", "d"])
+def test_jvp_is_first_order_only(dtype):
+    spec, rows, direction, _, ref = double_case(0.001, True)
+    p, t = (parameter(x.astype(dtype)) for x in (rows, direction))
+    ad = torch.autograd.forward_ad
+    with ad.dual_level():
+        j = ad.unpack_dual(ct.solve(spec, ad.make_dual(p, t))).tangent
+    assert j.requires_grad is False and j.grad_fn is None
+    with pytest.raises(RuntimeError, match="does not require grad"):
+        torch.autograd.grad(j.sum(), t)
+    tol = 1e-5 if dtype == "f" else 1e-9
+    np.testing.assert_allclose(j.cpu(), ref[1], atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_trajectory_gradients(dtype):
+    import test_trajectory_torch as cases
+
+    def evaluate(device, precision):
+        array = cases.factory(device, precision == torch.float32)
+        loss = cases.problem(torch, array, ct.solve, device)
+        args = [
+            array(a).requires_grad_()
+            for a in (cases.CONTROLS, cases.WEIGHTS, cases.TIMES)
+        ]
+        value = loss(*args)
+        return value, *torch.autograd.grad(value, args)
+
+    actual = evaluate("cuda", dtype)
+    reference = evaluate("cpu", torch.float64)
+    tol = 1e-5 if dtype == torch.float32 else 1e-9
+    for got, expected in zip(actual, reference):
+        assert got.is_cuda and got.dtype == dtype and got.isfinite().all()
+        torch.testing.assert_close(got.double().cpu(), expected, rtol=tol, atol=tol)

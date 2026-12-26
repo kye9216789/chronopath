@@ -4,17 +4,17 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 import torch
 
 from . import _native, has_cuda
-from ._torch_layout import layout_data
+from ._torch_layout import cuda_stride, layout_data
 
 
 @lru_cache(maxsize=64)
-def _layout(spec, device):
+def _layout(spec, device, dtype):
     if not has_cuda():
         raise RuntimeError("CUDA unavailable, check the driver, device and NVRTC")
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("warm up the CUDA problem before graph capture")
-    data, k = layout_data(spec)
-    return torch.tensor(data, dtype=torch.float32, device=device), k
+    data, k = layout_data(spec, dtype == torch.float64)
+    return torch.tensor(data, dtype=dtype, device=device), k
 
 
 _active_graphs = WeakValueDictionary()
@@ -48,12 +48,14 @@ if (
 
 
 def _plain(tensor):
-    return (
-        tensor if type(tensor) is torch.Tensor else tensor.as_subclass(torch.Tensor)
-    )
+    if type(tensor) is torch.nn.Parameter:
+        return torch.Tensor.as_subclass(tensor, torch.Tensor)
+    if type(tensor) is not torch.Tensor:
+        raise TypeError("expected an exact torch.Tensor")
+    return tensor
 
 
-def _launch(backward, dims, state, io, p, y, mask, layout):
+def _launch(backward, dims, state, io, p, y, mask, layout, **options):
     capture_id = _native.cuda_launch(
         backward,
         dims,
@@ -63,6 +65,7 @@ def _launch(backward, dims, state, io, p, y, mask, layout):
         _plain(y),
         _plain(mask),
         _plain(layout),
+        **options,
     )
     if capture_id is not None:
         graph = _active_graphs.get(capture_id)
@@ -81,15 +84,16 @@ class Solve(torch.autograd.Function):
         if not spec.inputs:
             raise ValueError("CUDA requires at least one parameter")
         n, m = len(spec.nodes), len(spec.rows)
-        stride = 2 + 12 * n + 8 * m
+        double = p.dtype == torch.float64
+        stride = cuda_stride(spec, double)
         if (
             batch > 65536
             or n > 1024
             or m > 8192
-            or batch * (stride + 1 + 3 * n + 4 * m) > 1 << 26
+            or batch * (stride + 1 + 3 * n + 4 * m) > 1 << (25 if double else 26)
         ):
             raise ValueError("CUDA problem exceeds shape or allocation limits")
-        layout, k = _layout(spec, p.device)
+        layout, k = _layout(spec, p.device, p.dtype)
         dims = batch, n, m, spec.kinds.count("fixed"), k
         base = _plain(p.detach())
         snapshot = base.resolve_neg().clone(memory_format=torch.contiguous_format)
@@ -99,10 +103,53 @@ class Solve(torch.autograd.Function):
         mask = base.new_empty(p.shape[:-1], dtype=torch.bool)
         _launch(False, dims, state, io, snapshot, y, mask, layout)
         ctx.mark_non_differentiable(mask)
-        ctx.save_for_backward(p, mask.clone(), state)
+        saved_mask = mask.clone()
+        ctx.save_for_backward(p, saved_mask, state)
+        ctx.save_for_forward(saved_mask, state)
+        ctx.kinds = spec.kinds
         ctx.layout = layout
         ctx.dims = dims
         return y, mask
+
+    @staticmethod
+    @torch.no_grad()
+    def jvp(ctx, tangent, _spec):
+        mask, state = ctx.saved_tensors
+        batch, n, m, fixed, _ = ctx.dims
+        double = state.dtype == torch.float64
+        seed = _plain(tangent).resolve_neg().contiguous()
+        if seed.device != state.device:
+            raise TypeError("CUDA tangent device must match the primal")
+        if seed.dtype != state.dtype:
+            raise TypeError("CUDA tangent dtype must match the primal")
+        with torch.cuda.device(state.device):
+            io = state.new_zeros((batch, 1 + 3 * n + (4 if double else 6) * m))
+            result = state.new_empty((*seed.shape[:-1], 2 * n))
+            if double:
+                rows = seed.reshape(batch, -1)
+                io[:, 0].copy_(mask.reshape(batch))
+                index = 0
+                for i, kind in enumerate(ctx.kinds):
+                    if kind == "fixed":
+                        io[:, 1 + i].copy_(rows[:, index])
+                        index += 1
+                io[:, 1 + n : 1 + n + 4 * m].copy_(rows[:, fixed:])
+            _launch(
+                False,
+                ctx.dims,
+                state.resolve_neg().clone(memory_format=torch.contiguous_format),
+                io,
+                seed,
+                result,
+                mask.contiguous(),
+                ctx.layout,
+                jvp=True,
+            )
+            if double:
+                result = torch.where(
+                    io[:, :1] == 1, io[:, -2 * n :], torch.nan
+                ).view_as(result)
+            return result, None
 
     @staticmethod
     def backward(ctx, grad, _mask):

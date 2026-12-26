@@ -174,12 +174,16 @@ fn unpack(bytes: &[u8], count: usize, metal: bool) -> Vec<Vec<f64>> {
         .chunks_exact(bytes.len() / count)
         .map(|lane| {
             if metal {
-                lane.chunks_exact(4)
-                    .map(|v| f32::from_ne_bytes([v[0], v[1], v[2], v[3]]) as f64)
+                lane.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&v| f32::from_ne_bytes(v) as f64)
                     .collect()
             } else {
-                lane.chunks_exact(8)
-                    .map(|v| f64::from_ne_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]))
+                lane.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&v| f64::from_ne_bytes(v))
                     .collect()
             }
         })
@@ -240,7 +244,9 @@ impl FramePrefix {
             return Err("invalid problem settings".into());
         }
         let stages = rows
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|r| match r {
                 [stage, right @ (0 | 1)] if *stage >= 0 => Ok((*stage as usize, *right == 1)),
                 _ => Err("invalid row"),
@@ -347,10 +353,16 @@ impl FramePrefix {
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 impl FramePrefix {
     fn execute_cuda(&self) -> Result<Ptr, String> {
-        use super::gpu;
+        use super::{Engine, gpu};
         let [mode, n, m, fixed, k] = *self.attribute::<u32>(0, b"settings", 8, 1)? else {
             return Err("invalid CUDA settings".into());
         };
+        let (seed, dims) = self
+            .buffer(&self.args, 0, F32)
+            .or_else(|_| self.buffer(&self.args, 0, F64))?;
+        let dtype = seed.dtype;
+        let double = dtype == F64;
+        let packed = double && mode == 1;
         if mode > 2
             || !(2..=1024).contains(&n)
             || m > 8192
@@ -359,31 +371,31 @@ impl FramePrefix {
             || k > m
             || k * (n - 1) < m
             || self.args.len != if mode == 0 { 2 } else { 4 }
-            || self.rets.len != if mode == 0 { 4 } else { 3 }
+            || self.rets.len
+                != if mode == 0 {
+                    4
+                } else if packed {
+                    2
+                } else {
+                    3
+                }
         {
             return Err("invalid CUDA dimensions or arity".into());
         }
-        let (_, dims) = self.buffer(&self.args, 0, F32)?;
+
         let &[batch, _] = dims else {
             return Err("expected a CUDA matrix".into());
         };
         if !(1..=65536).contains(&batch) {
             return Err("invalid CUDA batch".into());
         }
-        let stride = 2 + 12 * n + 8 * m;
-        let width = match mode {
-            0 => k.max(n + 4),
-            1 => 1 + 3 * n + 6 * m,
-            _ => 1 + 3 * n + 4 * m,
-        };
-        if batch * i64::from(stride + width.max(1 + 3 * n + 4 * m)) > 1 << 26 {
-            return Err("CUDA allocation limit exceeded".into());
-        }
+        let [stride, width, layout_size] = super::cuda_sizes(double, mode, batch as u32, n, m, k)?;
         let ptr = |list: &Buffers, i, dtype, shape: &[i64]| -> Checked<usize> {
             let (b, dims) = self.buffer(list, i, dtype)?;
             if dims != shape
                 || b.data.is_null()
                 || (dtype == F32 && !b.data.cast::<f32>().is_aligned())
+                || (dtype == F64 && !b.data.cast::<f64>().is_aligned())
             {
                 return Err("invalid CUDA buffer shape or pointer");
             }
@@ -396,12 +408,22 @@ impl FramePrefix {
         } else {
             (inputs, outputs)
         };
-        let src = ptr(&self.args, 0, F32, &[batch, input])?;
-        let layout = ptr(&self.args, 1, F32, &[i64::from(3 + 5 * n + m)])?;
-        let dst = ptr(&self.rets, 0, F32, &[batch, output])?;
+        let src = ptr(
+            &self.args,
+            0,
+            dtype,
+            &[batch, if packed { i64::from(width) } else { input }],
+        )?;
+        let layout = ptr(&self.args, 1, dtype, &[i64::from(layout_size)])?;
+        let dst = if packed {
+            0
+        } else {
+            ptr(&self.rets, 0, dtype, &[batch, output])?
+        };
         let state_shape = [batch, i64::from(stride)];
-        let state = ptr(&self.rets, 1, F32, &state_shape)?;
-        let io = ptr(&self.rets, 2, F32, &[batch, i64::from(width)])?;
+        let offset = usize::from(!packed);
+        let state = ptr(&self.rets, offset, dtype, &state_shape)?;
+        let io = ptr(&self.rets, offset + 1, dtype, &[batch, i64::from(width)])?;
         let mask = ptr(
             if mode == 0 { &self.rets } else { &self.args },
             3,
@@ -409,7 +431,7 @@ impl FramePrefix {
             &[batch],
         )?;
         let residual = if mode != 0 {
-            Some(ptr(&self.args, 2, F32, &state_shape)?)
+            Some(ptr(&self.args, 2, dtype, &state_shape)?)
         } else {
             None
         };
@@ -440,16 +462,27 @@ impl FramePrefix {
             return Ok(error);
         }
         let stream = stream.stream;
-        let engine = unsafe { gpu::Cuda::for_stream(stream, device.ordinal) }
-            .map_err(super::device_error)?;
+        let engine = unsafe {
+            if double {
+                gpu::CudaF64::for_stream(stream, device.ordinal).map(Engine::Double)
+            } else {
+                gpu::Cuda::for_stream(stream, device.ordinal).map(Engine::Single)
+            }
+        }
+        .map_err(super::device_error)?;
+        if packed && io == src {
+            return Err("aliased CUDA tangent".into());
+        }
         if let Some(saved) = residual {
             if saved == state {
                 return Err("aliased CUDA residual".into());
             }
-            unsafe {
-                engine.copy_async(state, saved, batch as usize * stride as usize * 4, stream)
-            }
-            .map_err(super::device_error)?;
+            unsafe { engine.copy(state, saved, batch as usize * stride as usize, stream) }
+                .map_err(super::device_error)?;
+        }
+        if packed {
+            unsafe { engine.copy(io, src, batch as usize * width as usize, stream) }
+                .map_err(super::device_error)?;
         }
         let (p, y) = if mode == 2 { (dst, src) } else { (src, dst) };
         super::launch_device(

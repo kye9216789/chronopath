@@ -128,7 +128,11 @@ impl Layout {
             fixed[i] = Some(x);
         }
         let mut g = Grid::new(&self.nodes, &fixed)?;
-        for (&(i, right), r) in self.rows.iter().zip(p[self.moving.len()..].chunks_exact(4)) {
+        for (&(i, right), r) in self
+            .rows
+            .iter()
+            .zip(p[self.moving.len()..].as_chunks::<4>().0)
+        {
             g.add(
                 i,
                 if right {
@@ -156,10 +160,7 @@ impl Layout {
         for (&i, &x) in self.moving.iter().zip(d) {
             fixed[i] = x
         }
-        let rows = d[self.moving.len()..]
-            .chunks_exact(4)
-            .map(|r| [r[0], r[1], r[2], r[3]])
-            .collect();
+        let rows = d[self.moving.len()..].as_chunks::<4>().0.to_vec();
         Parameters { fixed, rows }
     }
     fn loss(&self, w: &[f64]) -> Profile {
@@ -288,10 +289,10 @@ impl Prepared {
                 if backend == 1 && !cfg!(all(feature = "metal", target_os = "macos")) {
                     return Err("Metal not compiled".into());
                 }
-                if backend == 2 && !cfg!(all(feature = "cuda", target_os = "linux")) {
+                if matches!(backend, 2 | 3) && !cfg!(all(feature = "cuda", target_os = "linux")) {
                     return Err("CUDA not compiled".into());
                 }
-                if backend > 2 {
+                if backend > 3 {
                     return Err("unknown backend".into());
                 }
                 #[cfg(any(
@@ -299,7 +300,7 @@ impl Prepared {
                     all(feature = "cuda", target_os = "linux")
                 ))]
                 {
-                    device(&l, grids, op.mu, target, scale_mu)?
+                    device(&l, grids, op.mu, target, scale_mu, backend == 3)?
                 }
                 #[cfg(not(any(
                     all(feature = "metal", target_os = "macos"),
@@ -372,8 +373,54 @@ impl Prepared {
     all(feature = "metal", target_os = "macos"),
     all(feature = "cuda", target_os = "linux")
 ))]
+enum Retained {
+    Single(gpu::OwnedBatch),
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    Double(gpu::OwnedBatchF64),
+}
+
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", target_os = "linux")
+))]
+impl Retained {
+    fn results(&self) -> &[Result<gpu::Forward, gpu::Error>] {
+        match self {
+            Self::Single(b) => b.results(),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Double(b) => b.results(),
+        }
+    }
+    fn profile(&self, i: usize) -> Option<&gpu::Forward> {
+        match self {
+            Self::Single(b) => b.profile(i),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Double(b) => b.results()[i].as_ref().ok(),
+        }
+    }
+    fn diagnostics(&self, i: usize) -> BTreeMap<String, f64> {
+        let p = self.profile(i).unwrap();
+        let device_mu = match self {
+            Self::Single(_) => f64::from(p.mu as f32),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            Self::Double(_) => p.mu,
+        };
+        BTreeMap::from([
+            ("iterations".into(), p.iterations as f64),
+            ("mu_used".into(), p.mu),
+            ("device_mu".into(), device_mu),
+            ("scaled_residual".into(), p.residual),
+            ("device_residual".into(), p.device_residual),
+        ])
+    }
+}
+
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", target_os = "linux")
+))]
 struct DeviceBatch {
-    batch: Option<gpu::OwnedBatch>,
+    batch: Option<Retained>,
     valid: Vec<usize>,
     failures: Vec<Lane>,
 }
@@ -406,54 +453,41 @@ impl DeviceBatch {
         let valid = &self.valid;
         GPU_PRODUCTS.fetch_add(1, Relaxed);
         let products = if mode == 1 {
-            batch
-                .jvp(
-                    &valid
-                        .iter()
-                        .map(|&i| l.tangent(&args[i]))
-                        .collect::<Vec<_>>(),
-                )
-                .map_err(device_error)?
-                .results
-                .into_iter()
-                .map(|r| r.map(flat))
-                .collect::<Vec<_>>()
+            let d = valid
+                .iter()
+                .map(|&i| l.tangent(&args[i]))
+                .collect::<Vec<_>>();
+            match batch {
+                Retained::Single(b) => b.jvp(&d),
+                #[cfg(all(feature = "cuda", target_os = "linux"))]
+                Retained::Double(b) => b.jvp_f64(&d),
+            }
+            .map_err(device_error)?
+            .results
+            .into_iter()
+            .map(|r| r.map(flat))
+            .collect::<Vec<_>>()
         } else {
-            batch
-                .vjp(&valid.iter().map(|&i| l.loss(&args[i])).collect::<Vec<_>>())
-                .map_err(device_error)?
-                .results
-                .into_iter()
-                .map(|r| r.map(|p| l.pull(p)))
-                .collect()
+            let w = valid.iter().map(|&i| l.loss(&args[i])).collect::<Vec<_>>();
+            match batch {
+                Retained::Single(b) => b.vjp(&w),
+                #[cfg(all(feature = "cuda", target_os = "linux"))]
+                Retained::Double(b) => b.vjp_f64(&w),
+            }
+            .map_err(device_error)?
+            .results
+            .into_iter()
+            .map(|r| r.map(|p| l.pull(p)))
+            .collect()
         };
         for (k, (result, &i)) in products.into_iter().zip(valid).enumerate() {
             out[i] = match result {
-                Ok(v) => (
-                    "Ok".into(),
-                    v,
-                    diagnostics(batch.profile(k).unwrap()),
-                    "Unrequested".into(),
-                ),
+                Ok(v) => ("Ok".into(), v, batch.diagnostics(k), "Unrequested".into()),
                 Err(e) => failed(e),
             };
         }
         Ok(out)
     }
-}
-
-#[cfg(any(
-    all(feature = "metal", target_os = "macos"),
-    all(feature = "cuda", target_os = "linux")
-))]
-fn diagnostics(p: &gpu::Forward) -> BTreeMap<String, f64> {
-    BTreeMap::from([
-        ("iterations".into(), p.iterations as f64),
-        ("mu_used".into(), p.mu),
-        ("device_mu".into(), f64::from(p.mu as f32)),
-        ("scaled_residual".into(), p.residual),
-        ("device_residual".into(), p.device_residual),
-    ])
 }
 
 #[cfg(any(
@@ -466,21 +500,8 @@ fn device(
     mu: f64,
     target: Option<f64>,
     scale_mu: bool,
+    double: bool,
 ) -> Result<(Vec<Lane>, State), String> {
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
-    let gpu = gpu::Cuda::new().map_err(device_error)?;
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    let gpu = {
-        use gpu::Metal;
-        use std::sync::Mutex;
-        static ENGINE: Mutex<Option<Metal>> = Mutex::new(None);
-        let mut engine = ENGINE.lock().map_err(|_| "Metal init poisoned")?;
-        if engine.is_none() {
-            *engine = Some(Metal::new().map_err(device_error)?);
-            METAL_INITS.fetch_add(1, Relaxed);
-        }
-        engine.as_ref().unwrap().clone()
-    };
     let mut out: Vec<_> = grids
         .iter()
         .map(|g| g.as_ref().map_or_else(failed, |_| Lane::default()))
@@ -501,14 +522,43 @@ fn device(
     }
     let inputs: Vec<_> = grids.into_iter().flatten().collect();
     GPU_SOLVES.fetch_add(1, Relaxed);
-    let (batch, budgets) = if let Some(t) = target.filter(|_| scale_mu) {
-        let (b, audit) = gpu.solve_budget(&inputs, t).map_err(device_error)?;
-        (b, Some(audit))
+    let mus = if let Some(t) = target.filter(|_| scale_mu) {
+        inputs
+            .iter()
+            .map(|g| g.budget_mu(t).unwrap_or(0.))
+            .collect()
     } else {
-        (
-            gpu.solve(&inputs, &vec![mu; inputs.len()])
+        vec![mu; inputs.len()]
+    };
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let batch = {
+        debug_assert!(!double);
+        use gpu::Metal;
+        use std::sync::Mutex;
+        static ENGINE: Mutex<Option<Metal>> = Mutex::new(None);
+        let mut guard = ENGINE.lock().map_err(|_| "Metal init poisoned")?;
+        if guard.is_none() {
+            *guard = Some(Metal::new().map_err(device_error)?);
+            METAL_INITS.fetch_add(1, Relaxed);
+        }
+        let engine = guard.as_ref().unwrap().clone();
+        drop(guard);
+        Retained::Single(engine.solve(&inputs, &mus).map_err(device_error)?)
+    };
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    let batch = if double {
+        Retained::Double(
+            gpu::CudaF64::new()
+                .map_err(device_error)?
+                .solve_f64(&inputs, &mus)
                 .map_err(device_error)?,
-            None,
+        )
+    } else {
+        Retained::Single(
+            gpu::Cuda::new()
+                .map_err(device_error)?
+                .solve(&inputs, &mus)
+                .map_err(device_error)?,
         )
     };
     for (k, &i) in valid.iter().enumerate() {
@@ -516,12 +566,8 @@ fn device(
             out[i] = failed(batch.results()[k].as_ref().unwrap_err());
             continue;
         };
-        let mut diag = diagnostics(p);
-        let audit = target.map(|t| {
-            budgets
-                .as_ref()
-                .map_or_else(|| p.assess(&inputs[k], t), |b| b[k])
-        });
+        let mut diag = batch.diagnostics(k);
+        let audit = target.map(|t| p.assess(&inputs[k], t));
         let flag = budget_info(&mut diag, audit);
         let status = match &batch.results()[k] {
             Ok(_) => "Converged".into(),
@@ -534,8 +580,61 @@ fn device(
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
+fn cuda_sizes(
+    double: bool,
+    mode: u32,
+    batch: u32,
+    n: u32,
+    m: u32,
+    k: u32,
+) -> Result<[u32; 3], String> {
+    let stride = if double {
+        gpu::ParamsF64::products(batch as usize, n as usize, m as usize)
+            .map_err(device_error)?
+            .stride
+    } else {
+        2 + 12 * n + 8 * m
+    };
+    let width = match mode {
+        0 => k.max(n + 4),
+        1 if !double => 1 + 3 * n + 6 * m,
+        _ => 1 + 3 * n + 4 * m,
+    };
+    let limit = if double { 1 << 25 } else { 1 << 26 };
+    if u64::from(batch) * u64::from(stride + width.max(1 + 3 * n + 4 * m)) > limit {
+        return Err("CUDA allocation limit exceeded".into());
+    }
+    let node_width = if double { 3 } else { 5 };
+    Ok([stride, width, 3 + node_width * n + m])
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+enum Engine {
+    Single(gpu::Cuda),
+    Double(gpu::CudaF64),
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl Engine {
+    unsafe fn copy(
+        &self,
+        dst: usize,
+        src: usize,
+        count: usize,
+        stream: *mut std::ffi::c_void,
+    ) -> Result<(), gpu::Error> {
+        unsafe {
+            match self {
+                Self::Single(e) => e.copy_async(dst, src, count * 4, stream),
+                Self::Double(e) => e.copy_async(dst, src, count * 8, stream),
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
 fn launch_device(
-    engine: &gpu::Cuda,
+    engine: &Engine,
     stream: *mut std::ffi::c_void,
     mode: u32,
     [batch, n, stride, width]: [u32; 4],
@@ -549,9 +648,15 @@ fn launch_device(
     let [state_ptr, io_ptr, p_ptr, y_ptr, mask_ptr, layout_ptr] = addresses
         .each_mut()
         .map(|ptr| std::ptr::from_mut(ptr).cast::<c_void>());
-    let launch =
-        |kernel, args: &mut [*mut c_void]| unsafe { engine.launch(kernel, batch, stream, args) };
-    if mode == 1 {
+    let launch = |kernel, args: &mut [*mut c_void]| unsafe {
+        match engine {
+            Engine::Single(e) => e.launch(kernel, batch, stream, args),
+            Engine::Double(e) => e.launch(kernel, batch, stream, args),
+        }
+    };
+    if mode == 1 && matches!(engine, Engine::Double(_)) {
+        launch(Products, &mut [state_ptr, io_ptr, dims])?;
+    } else if mode == 1 {
         launch(PackJvp, &mut [io_ptr, p_ptr, mask_ptr, layout_ptr, dims])?;
         launch(Products, &mut [state_ptr, io_ptr, dims])?;
         launch(UnpackJvp, &mut [y_ptr, io_ptr, dims])?;
@@ -602,6 +707,7 @@ mod _native {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[pyfunction]
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(backward,dims,state,io,p,y,mask,layout,*,jvp=false))]
     fn cuda_launch(
         py: Python<'_>,
         backward: bool,
@@ -612,10 +718,14 @@ mod _native {
         y: &Bound<'_, PyAny>,
         mask: &Bound<'_, PyAny>,
         layout: &Bound<'_, PyAny>,
+        jvp: bool,
     ) -> PyResult<Option<u64>> {
         use pyo3::exceptions::PyTypeError;
         use std::ffi::c_void;
 
+        if backward && jvp {
+            return Err(PyValueError::new_err("conflicting CUDA product modes"));
+        }
         let (batch, n, m, fixed, k) = dims;
         if !(1..=65536).contains(&batch)
             || !(2..=1024).contains(&n)
@@ -627,38 +737,55 @@ mod _native {
         {
             return Err(PyValueError::new_err("invalid CUDA dimensions"));
         }
-        let stride = 2 + 12 * n + 8 * m;
-        let width = if backward {
-            1 + 3 * n + 4 * m
-        } else {
-            k.max(n + 4)
-        };
-        let lanes = |size: u32| u64::from(batch) * u64::from(size);
-        if lanes(stride + 1 + 3 * n + 4 * m) > 1 << 26 {
-            return Err(PyValueError::new_err("CUDA allocation limit exceeded"));
+        let torch = py.import(pyo3::intern!(py, "torch"))?;
+        let tensor_type = torch.getattr(pyo3::intern!(py, "Tensor"))?;
+        let tensors = [state, io, p, y, mask, layout];
+        for (i, tensor) in tensors.iter().enumerate() {
+            if !tensor.get_type().is(&tensor_type) {
+                return Err(PyTypeError::new_err(format!(
+                    "CUDA buffer {i} must be an exact torch.Tensor"
+                )));
+            }
         }
+        let dtype = p.getattr(pyo3::intern!(py, "dtype"))?;
+        let double = dtype.is(&torch.getattr(pyo3::intern!(py, "float64"))?);
+        if !double && !dtype.is(&torch.getattr(pyo3::intern!(py, "float32"))?) {
+            return Err(PyTypeError::new_err("expected float32 or float64"));
+        }
+        let bool_dtype = torch.getattr(pyo3::intern!(py, "bool"))?;
+        for (i, tensor) in tensors.iter().enumerate() {
+            if !tensor.getattr(pyo3::intern!(py, "dtype"))?.is(if i == 4 {
+                &bool_dtype
+            } else {
+                &dtype
+            }) {
+                return Err(PyTypeError::new_err(format!(
+                    "CUDA buffer {i} has wrong dtype"
+                )));
+            }
+        }
+        let mode = if jvp {
+            1
+        } else if backward {
+            2
+        } else {
+            0
+        };
+        let [stride, width, layout_size] =
+            cuda_sizes(double, mode, batch, n, m, k).map_err(PyValueError::new_err)?;
+        let lanes = |size: u32| u64::from(batch) * u64::from(size);
         let sizes = [
             lanes(stride),
             lanes(width),
             lanes(fixed + 4 * m),
             lanes(2 * n),
             lanes(1),
-            u64::from(3 + 5 * n + m),
+            u64::from(layout_size),
         ];
-        let torch = py.import(pyo3::intern!(py, "torch"))?;
-        let tensor_type = torch.getattr(pyo3::intern!(py, "Tensor"))?;
-        let f32_dtype = torch.getattr(pyo3::intern!(py, "float32"))?;
-        let bool_dtype = torch.getattr(pyo3::intern!(py, "bool"))?;
         let strided = torch.getattr(pyo3::intern!(py, "strided"))?;
-        let tensors = [state, io, p, y, mask, layout];
         let mut addresses = [0_usize; 6];
         let mut device_index: Option<i32> = None;
         for (i, (&tensor, expected)) in tensors.iter().zip(sizes).enumerate() {
-            if !tensor.get_type().is(&tensor_type) {
-                return Err(PyTypeError::new_err(format!(
-                    "CUDA buffer {i} must be an exact torch.Tensor"
-                )));
-            }
             if !tensor
                 .getattr(pyo3::intern!(py, "is_cuda"))?
                 .extract::<bool>()?
@@ -670,15 +797,6 @@ mod _native {
             if !tensor.getattr(pyo3::intern!(py, "layout"))?.eq(&strided)? {
                 return Err(PyTypeError::new_err(format!(
                     "CUDA buffer {i} must have strided layout"
-                )));
-            }
-            let expected_dtype = if i == 4 { &bool_dtype } else { &f32_dtype };
-            if !tensor
-                .getattr(pyo3::intern!(py, "dtype"))?
-                .eq(expected_dtype)?
-            {
-                return Err(PyTypeError::new_err(format!(
-                    "CUDA buffer {i} has wrong dtype"
                 )));
             }
             let index: i32 = tensor
@@ -724,8 +842,14 @@ mod _native {
             let ptr: usize = tensor_type
                 .call_method1(pyo3::intern!(py, "data_ptr"), (tensor,))?
                 .extract()?;
-            let alignment = if i == 4 { 1 } else { 4 };
-            if ptr == 0 || ptr % alignment != 0 {
+            let alignment = if i == 4 {
+                1
+            } else if double {
+                8
+            } else {
+                4
+            };
+            if ptr == 0 || !ptr.is_multiple_of(alignment) {
                 return Err(PyValueError::new_err(format!(
                     "CUDA buffer {i} has invalid pointer"
                 )));
@@ -747,11 +871,16 @@ mod _native {
         let (capturing, capture_id) =
             unsafe { gpu::stream_capture_info(stream_handle as *mut c_void) }
                 .map_err(|e| PyRuntimeError::new_err(device_error(e)))?;
-        let engine = gpu::Cuda::new().map_err(|e| PyRuntimeError::new_err(device_error(e)))?;
+        let engine = if double {
+            gpu::CudaF64::new().map(Engine::Double)
+        } else {
+            gpu::Cuda::new().map(Engine::Single)
+        }
+        .map_err(|e| PyRuntimeError::new_err(device_error(e)))?;
         launch_device(
             &engine,
             stream_handle as *mut c_void,
-            if backward { 2 } else { 0 },
+            mode,
             [batch, n, stride, width],
             k,
             addresses,
