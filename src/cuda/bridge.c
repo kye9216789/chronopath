@@ -57,7 +57,10 @@ static const char *names[] = {"forward", "products", "pack_and_phase_one", "pack
                               "pack_jvp", "unpack_jvp"};
 enum { KERNELS = sizeof(names) / sizeof(*names) };
 
+enum Program { FP32, FP64 };
+
 typedef struct Engine {
+    enum Program program;
     Handle ctx, module, functions[KERNELS];
     unsigned long long id;
     int device, retained, kernel_count;
@@ -158,7 +161,8 @@ static int compile(Engine *e, const char *src, int cc, int binary) {
     const char *opts[] = {arch, "--std=c++17", "--fmad=false", "--ftz=false",
                           "--prec-div=true", "--prec-sqrt=true"};
     Handle program;
-    if (nvrtcCreateProgram(&program, src, "solver.cu", 0, NULL, NULL)) return 0;
+    const char *file = e->program == FP64 ? "solver_f64.cu" : "solver.cu";
+    if (nvrtcCreateProgram(&program, src, file, 0, NULL, NULL)) return 0;
     int ok = 0;
     size_t n;
     char *data = NULL;
@@ -170,7 +174,8 @@ static int compile(Engine *e, const char *src, int cc, int binary) {
                && !cuModuleLoadData(&e->module, data)) {
         ok = 1;
         for (int i = 0; i < e->kernel_count; i++) {
-            if (cuModuleGetFunction(&e->functions[i], e->module, names[i])) {
+            const char *symbol = e->program == FP64 ? "phase_one_f64" : names[i];
+            if (cuModuleGetFunction(&e->functions[i], e->module, symbol)) {
                 cuModuleUnload(e->module);
                 ok = 0;
                 break;
@@ -182,8 +187,8 @@ static int compile(Engine *e, const char *src, int cc, int binary) {
     return ok;
 }
 
-Engine *cpc_open_stream(const char *src, char *name, size_t capacity, uint64_t *limit, int *created,
-                 Handle stream, int ordinal, int kernel_count) {
+static Engine *open_program(enum Program program, const char *src, char *name, size_t capacity,
+                            uint64_t *limit, int *created, Handle stream, int ordinal, int kernel_count) {
     if (kernel_count < 1 || kernel_count > KERNELS) return NULL;
     pthread_mutex_lock(&lock);
     Handle ctx = NULL, popped;
@@ -205,7 +210,8 @@ Engine *cpc_open_stream(const char *src, char *name, size_t capacity, uint64_t *
         || cuDeviceGetName(name, capacity, device) || cuDeviceTotalMem_v2(&memory, device)) goto pop;
     *limit = memory;
     for (Engine *e = cache; e; e = e->next) {
-        if (e->ctx == ctx && e->device == device && e->id == id && e->kernel_count == kernel_count) {
+        if (e->ctx == ctx && e->device == device && e->id == id
+            && e->program == program && e->kernel_count == kernel_count) {
             result = e;
             if (!e->retained && retained) {
                 e->retained = 1;
@@ -217,6 +223,7 @@ Engine *cpc_open_stream(const char *src, char *name, size_t capacity, uint64_t *
     if (cuDeviceGetAttribute(&major, 75, device) || cuDeviceGetAttribute(&minor, 76, device)) goto pop;
     Engine *e = calloc(1, sizeof *e);
     if (!e) goto pop;
+    e->program = program;
     e->ctx = ctx;
     e->kernel_count = kernel_count;
     e->device = device;
@@ -238,6 +245,16 @@ release:
 done:
     pthread_mutex_unlock(&lock);
     return result;
+}
+
+Engine *cpc_open_stream(const char *src, char *name, size_t capacity, uint64_t *limit, int *created,
+                        Handle stream, int ordinal, int kernel_count) {
+    return open_program(FP32, src, name, capacity, limit, created, stream, ordinal, kernel_count);
+}
+
+Engine *cpc_open_f64(const char *src, uint64_t *limit, int *created) {
+    char name[256];
+    return open_program(FP64, src, name, sizeof name, limit, created, NULL, -1, 1);
 }
 
 Engine *cpc_open(const char *src, char *name, size_t capacity, uint64_t *limit, int *created) {
@@ -273,7 +290,7 @@ int cpc_launch(Engine *e, unsigned kernel, unsigned batch, Handle stream, void *
 
 typedef struct { Engine *engine; Address data; } State;
 
-State *cpc_state(Engine *e, const float *input, size_t bytes) {
+State *cpc_state(Engine *e, const void *input, size_t bytes) {
     Handle popped;
     if (!enter(e)) return NULL;
     State *s = calloc(1, sizeof *s);
@@ -314,4 +331,15 @@ double cpc_run(Engine *e, State *state, unsigned mode, unsigned *dims, float *io
     if (output) cuMemFree_v2(output);
     cuCtxPopCurrent_v2(&popped);
     return ms / 1000.;
+}
+
+int cpc_phase_one_f64(State *state, const unsigned *dims, double *output, size_t bytes) {
+    Engine *e = state->engine;
+    Handle popped;
+    if (e->program != FP64 || !dims[0] || dims[0] > 65536 || !enter(e)) return -1;
+    void *args[] = {&state->data, (void *)dims};
+    int rc = launch(e, 0, dims[0], NULL, args);
+    if (!rc) rc = cuMemcpyDtoH_v2(output, state->data, bytes);
+    cuCtxPopCurrent_v2(&popped);
+    return rc;
 }
