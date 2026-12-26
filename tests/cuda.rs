@@ -1210,3 +1210,217 @@ fn fp64_cancelling_slacks_match_rational_gradient_and_decimal_differences() {
         }
     }
 }
+
+struct ScalarCase<'a> {
+    span: f64,
+    free: usize,
+    fixed: f64,
+    right: bool,
+    rows: &'a [[f64; 4]],
+    tangent: &'a [[f64; 4]],
+}
+
+impl ScalarCase<'_> {
+    fn check(&self, root: f64, derivative: f64, allow_limit: bool) {
+        let mut fixed = [Some(self.fixed); 2];
+        fixed[self.free] = None;
+        let mut grid = Grid::new(&[0., self.span / 2.], &fixed).unwrap();
+        for &[a, b, lo, hi] in self.rows {
+            grid.add(
+                0,
+                if self.right { Right } else { Left },
+                Row::new(a, b, Bounds::new(lo, hi).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        let batch = CudaF64::new().unwrap().solve_f64(&[grid], &[1e-3]).unwrap();
+        let jvp = batch
+            .jvp_f64(&[Parameters {
+                fixed: vec![0.; 2],
+                rows: self.tangent.to_vec(),
+            }])
+            .unwrap();
+        let stream = self.stream_result();
+        match &batch.results()[0] {
+            Ok(y) => {
+                let dx = jvp.results[0].as_ref().unwrap().x[self.free];
+                assert_eq!(stream, Some((y.x[self.free], dx)));
+                assert!((y.x[self.free] - root).abs() < 1e-14);
+                assert!((dx - derivative).abs() < 1e-13, "{dx} {derivative}");
+            }
+            Err(Error::PrecisionLimit) if allow_limit => {
+                assert_eq!(stream, None);
+                assert!(matches!(jvp.results[0], Err(Error::PrecisionLimit)));
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    fn stream_result(&self) -> Option<(f64, f64)> {
+        use std::ffi::{c_char, c_void};
+        use std::ptr::{from_mut, null_mut};
+        type Handle = *mut c_void;
+        #[link(name = "dl")]
+        unsafe extern "C" {
+            fn dlopen(name: *const c_char, flags: i32) -> Handle;
+            fn dlsym(lib: Handle, name: *const c_char) -> Handle;
+            fn dlclose(lib: Handle) -> i32;
+        }
+        let m = self.rows.len();
+        let mut dims = ParamsF64::forward(1, 2, m).unwrap();
+        let mut prod = ParamsF64::products(1, 2, m).unwrap();
+        let mut data = vec![f64::NAN; dims.stride as usize];
+        let input = data.len();
+        let mut kind = [-1.; 2];
+        kind[self.free] = 0.;
+        if self.fixed != 0. {
+            kind[1 - self.free] = 1.;
+            data.push(self.fixed);
+        }
+        let count = data.len() - input;
+        data.extend(self.rows.as_flattened());
+        let layout = data.len();
+        data.extend([
+            1e-3,
+            (layout - input) as f64,
+            count as f64,
+            kind[0],
+            self.span,
+            0.,
+            kind[1],
+            0.,
+            m as f64,
+        ]);
+        data.extend(std::iter::repeat_n(f64::from(self.right), m));
+        let result = data.len();
+        let jvp = result + dims.width as usize;
+        let profile = jvp + prod.width as usize;
+        let mask = profile + 4;
+        data.resize(mask + 1, 0.);
+        data[jvp] = 1.;
+        data[jvp + 3..jvp + 3 + 4 * m].copy_from_slice(self.tangent.as_flattened());
+        let bytes = std::mem::size_of_val(data.as_slice());
+        unsafe {
+            let lib = dlopen(c"libcuda.so.1".as_ptr(), 2);
+            assert!(!lib.is_null());
+            macro_rules! call {
+                ($name:ident, ($($ty:ty),+), $($arg:expr),+) => {{
+                    let name = concat!(stringify!($name), "\0");
+                    let symbol = dlsym(lib, name.as_ptr().cast());
+                    assert!(!symbol.is_null());
+                    let function = std::mem::transmute::<Handle, unsafe extern "C" fn($($ty),+) -> i32>(symbol);
+                    assert_eq!(function($($arg),+), 0, stringify!($name));
+                }};
+            }
+            let mut ctx = null_mut();
+            let mut stream = null_mut();
+            let mut base = 0usize;
+            call!(cuDevicePrimaryCtxRetain, (*mut Handle, i32), &mut ctx, 0);
+            call!(cuCtxPushCurrent_v2, (Handle), ctx);
+            call!(cuStreamCreate, (*mut Handle, u32), &mut stream, 1);
+            let gpu = CudaF64::for_stream(stream, 0).unwrap();
+            call!(cuMemAlloc_v2, (*mut usize, usize), &mut base, bytes);
+            call!(
+                cuMemcpyHtoD_v2,
+                (usize, *const c_void, usize),
+                base,
+                data.as_ptr().cast(),
+                bytes
+            );
+            call!(cuStreamSynchronize, (Handle), null_mut());
+            let mut ptrs =
+                [0, input, layout, result, jvp, profile, mask].map(|i| base + i * size_of::<f64>());
+            let [s, p, l, o, j, y, ok] = ptrs.each_mut().map(|x| from_mut(x).cast());
+            let f = from_mut(&mut dims).cast();
+            let launch = |kernel, args: &mut [Handle]| gpu.launch(kernel, 1, stream, args).unwrap();
+            launch(Kernel::PackSmall, &mut [s, p, l, f]);
+            launch(Kernel::Forward, &mut [s, o, f]);
+            launch(Kernel::UnpackForward, &mut [y, ok, o, p, l, f, s]);
+            launch(Kernel::Products, &mut [s, j, from_mut(&mut prod).cast()]);
+            call!(cuStreamSynchronize, (Handle), stream);
+            call!(
+                cuMemcpyDtoH_v2,
+                (Handle, usize, usize),
+                data.as_mut_ptr().cast(),
+                base,
+                bytes
+            );
+            call!(cuMemFree_v2, (usize), base);
+            call!(cuStreamDestroy_v2, (Handle), stream);
+            call!(cuCtxPopCurrent_v2, (*mut Handle), &mut ctx);
+            call!(cuDevicePrimaryCtxRelease_v2, (i32), 0);
+            assert_eq!(dlclose(lib), 0);
+        }
+        if data[mask].to_ne_bytes()[0] == 1 {
+            assert_eq!(data[jvp], 1.);
+            Some((data[profile + self.free], data[profile - 4 + self.free]))
+        } else {
+            assert_eq!(data[result], 5.);
+            assert!(
+                data[..input]
+                    .iter()
+                    .chain(&data[jvp..profile])
+                    .all(|&x| x == 0.)
+            );
+            assert!(data[profile..mask].iter().all(|x| x.is_nan()));
+            None
+        }
+    }
+}
+
+#[test]
+fn fp64_tiny_span_coefficients_match_decimal_roots_and_differences() {
+    for (base, root, dx) in [
+        (1., 0.05773502691896258, 0.6220084679281462),
+        (1.2, 0.05773344545531706, 0.6219619183911799),
+        (1.7, 0.05772753472101222, 0.6217879192611995),
+    ] {
+        for exponent in [-1019, -1018, -1010, -970] {
+            let span = base * 2f64.powi(exponent);
+            for right in [false, true] {
+                let a = if right { -0.3 * span } else { 0.3 * span };
+                ScalarCase {
+                    span,
+                    free: usize::from(right),
+                    fixed: 0.,
+                    right,
+                    rows: &[[0., 1., -0.1, 0.1], [a, 0.3, -1e-16, 1e-16]],
+                    tangent: &[[0., 0., 0., 1.], [0.; 4]],
+                }
+                .check(root, dx, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn fp64_rescaling_and_nearby_directions_match_decimal_differences() {
+    for exponent in [30, 42, 48, 50] {
+        for b in [1., 2f64.powi(exponent)] {
+            let radius = b * 2f64.powi(-exponent);
+            for right in [false, true] {
+                let a = if right { -radius } else { radius };
+                let row = [a, b, b - radius, b + radius];
+                let mut upper = row;
+                upper[3] += radius / 4.;
+                let mut slope = row;
+                slope[0] *= 1.125;
+                for (direction, dx) in [
+                    (row, 0.),
+                    (upper, 0.24782421122443193),
+                    (slope, -0.12390396876745953),
+                ] {
+                    ScalarCase {
+                        span: 1.,
+                        free: usize::from(!right),
+                        fixed: 1.,
+                        right,
+                        rows: &[row],
+                        tangent: &[direction],
+                    }
+                    .check(1.9839233324267953, dx, exponent >= 48);
+                }
+            }
+        }
+    }
+}

@@ -162,9 +162,22 @@ struct Chain {
 };
 
 __device__ double coefficient(double a, double b, double span, Index at, Index k) {
+    if (at != k) b = 0;
+    if (a == 0) return b;
     double signed_a = k ? a : -a;
-    if (at != k || b == 0) return signed_a/span;
-    return a == 0 ? b : __fma_rn(b,span,signed_a)/span;
+    if (b == 0) {
+        double ratio = signed_a/span;
+        return fabs(ratio) >= minimum ? ratio : nan("");
+    }
+    int exponent;
+    double h = frexp(span,&exponent);
+    double scaled = ldexp(signed_a,-exponent);
+    if (!(fabs(scaled) >= minimum && isfinite(scaled))
+        || (fabs(scaled) == minimum && ldexp(scaled,exponent) != signed_a)) return nan("");
+    double numerator = __fma_rn(b,h,scaled);
+    if (fabs(numerator) < minimum && (__fma_rd(b,h,scaled) != 0 || __fma_ru(b,h,scaled) != 0))
+        return nan("");
+    return numerator/h;
 }
 
 __device__ double sum_error(double a, double b, double sum) {
@@ -175,10 +188,13 @@ __device__ double sum_error(double a, double b, double sum) {
 struct RowValue {
     double center, tail, uncertainty;
 
-    __device__ RowValue(const double *r, double span, double x, double y) {
+    __device__ RowValue(const double *r, double span, double x, double y)
+        : RowValue(r,span,x,y,Index(r[4])) {}
+
+    __device__ RowValue(const double *r, double span, double x, double y, Index at) {
         double delta = y-x, u = delta/span;
         double remainder = (__fma_rn(-u,span,delta)+sum_error(y,-x,delta))/span;
-        double state = r[4] ? y : x;
+        double state = at ? y : x;
         double slope = r[0]*u, offset = r[1]*state;
         double sum = slope+offset;
         double correction = sum_error(slope,offset,sum)+__fma_rn(r[0],u,-slope)
@@ -245,10 +261,18 @@ __device__ bool assemble(Chain c, double mu, double &seconds, double &residual, 
                 failure = PrecisionLimit;
                 return false;
             }
+            double coeff[2];
+            for (Index k=0; k<2; ++k) {
+                coeff[k] = coefficient(r[0],r[1],c.span(i),Index(r[4]),k);
+                if (!isfinite(coeff[k])) {
+                    failure = PrecisionLimit;
+                    return false;
+                }
+            }
             for (Index side=0; side<2; ++side) {
                 double d[2];
                 for (Index k=0; k<2; ++k) {
-                    d[k] = coefficient(r[0],r[1],c.span(i),Index(r[4]),k)/(side ? slack.high : slack.low);
+                    d[k] = coeff[k]/(side ? slack.high : slack.low);
                     if (c.free_node(i+k)) v[i+k].add((side ? mu : -mu)*d[k],mu*d[k]*d[k]);
                 }
                 if (c.free_node(i) && c.free_node(i+1)) v[i].off += mu*d[0]*d[1];
@@ -453,12 +477,11 @@ extern "C" __global__ void forward(double *state, double *output, Params p) {
 }
 
 struct Mixed {
-    double u, state, gap, low, high, span, a, b, barrier;
+    double x, y, gap, low, high, span, a, b, barrier;
     Index at;
 
     __device__ Mixed(const double *r, double h, double x, double y, double mu)
-        : state(r[4] ? y : x), span(h), a(r[0]), b(r[1]), barrier(mu), at(Index(r[4])) {
-        u = (y-x)/h;
+        : x(x), y(y), span(h), a(r[0]), b(r[1]), barrier(mu), at(Index(r[4])) {
         RowValue value(r,h,x,y);
         Slacks slack(value,r);
         low = slack.low;
@@ -468,15 +491,15 @@ struct Mixed {
                 +sum_error(value.center,-r[3],dt)+2*value.tail))/low/high;
     }
 
-    __device__ double tangent(Index k, const double *d, double opposite) const {
+    __device__ double tangent(Index k, const double *d) const {
         double c = coefficient(a,b,span,at,k);
-        double selected = coefficient(d[0],d[1],span,at,at);
-        double other = coefficient(d[0],d[1],span,at,1-at);
-        double dy = fabs(selected) <= fabs(d[1]) ? __fma_rn(selected,state,other*opposite)
-                                                : __fma_rn(d[0],u,d[1]*state);
-        double dc = k == at ? selected : other;
-        double lower = barrier*(c/low)*((dy-d[2])/low);
-        double upper = barrier*(c/high)*((dy-d[3])/high);
+        double dc = coefficient(d[0],d[1],span,at,k);
+        RowValue direction(d,span,x,y,at);
+        double dl = direction.minus(d[2]), dt = direction.minus(d[3]);
+        if (direction.uncertainty > 0x1p-40*fmin(fmax(low,fabs(dl)),fmax(high,fabs(dt))))
+            return nan("");
+        double lower = barrier*(c/low)*(dl/low);
+        double upper = barrier*(c/high)*(dt/high);
         return __fma_rn(gap,dc,lower+upper);
     }
 };
@@ -510,14 +533,13 @@ __device__ bool product(Chain c, double mu, double *d, double *loss, bool revers
             for (Index k=0; k<2; ++k) {
                 if (!c.free_node(i+k)) continue;
                 Node &p = v[i+k];
-                double opposite = v[i+1-m.at].x;
                 if (reverse) {
                     for (Index col=0; col<4; ++col) {
                         double basis[4] = {};
                         basis[col] = 1;
-                        row[col] = __fma_rn(-p.step,m.tangent(k,basis,opposite),row[col]);
+                        row[col] = __fma_rn(-p.step,m.tangent(k,basis),row[col]);
                     }
-                } else p.rhs -= m.tangent(k,row,opposite);
+                } else p.rhs -= m.tangent(k,row);
             }
         }
     }
