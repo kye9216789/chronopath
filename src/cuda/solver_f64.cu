@@ -141,13 +141,31 @@ constexpr double minimum = 0x1p-1022;
 
 static_assert(sizeof(Node) == 12*sizeof(double));
 
+__device__ bool psd(double a,double b,double c) {
+    if (a<0 || c<0) return false;
+    if (!b) return true;
+    if (!a || !c) return false;
+    int ea,eb,ec;
+    a=frexp(a,&ea);
+    b=frexp(fabs(b),&eb);
+    c=frexp(c,&ec);
+    int shift=ea+ec-2*eb;
+    if (shift>1) return true;
+    if (shift< -1) return false;
+    a*=shift>0 ? 2. : shift<0 ? .5 : 1.;
+    double ac=a*c,bb=b*b;
+    return ac==bb ? __fma_rn(a,c,-ac)>=__fma_rn(b,b,-bb) : ac>bb;
+}
+
 struct Chain {
+    double *cost;
     Index n, capacity;
     double *data, *rows, *seed;
     Node *v;
 
     __device__ Chain(double *s, Params p)
-        : n(p.n), capacity((p.stride - 2 - 18*n)/11), data(s+2), rows(data+3*n),
+        : cost((p.stride-2-18*p.n)%11 ? s+p.stride-1-11*p.n : nullptr),
+          n(p.n), capacity((p.stride - 2 - 18*n)/11-(cost?n:0)), data(s+2), rows(data+3*n),
           seed(rows+5*capacity+2*n+6*capacity), v((Node *)(seed+n)) {}
 
     __device__ bool free_node(Index i) const { return data[3*i] < 0; }
@@ -244,12 +262,23 @@ __device__ bool assemble(Chain c, double mu, double &seconds, double &residual, 
             if (!(g >= minimum && isfinite(g))) return false;
             p.time -= g;
             if (!c.free_node(i+k)) continue;
+            if (c.cost) g*=c.cost[0];
             p.add(-g,g*(.5/p.x+1./speed[k]/sum));
             if (speed[1-k] > 0) {
                 double mixed = g/speed[1-k]/sum;
                 if (!c.free_node(i+1-k)) v[i].cross = mixed;
                 else if (!k) v[i].off = mixed;
             }
+        }
+        if (c.cost) {
+            const double *q=c.cost+1+5*i;
+            double h=c.span(i),x=v[i].x,u=(v[i+1].x-x)/h;
+            double g=(q[0]*u+q[1]*x+q[3])/h;
+            double a=q[0]/h/h,b=q[1]/h;
+            if (c.free_node(i)) v[i].add(q[1]*u+q[2]*x+q[4]-g,a-2*b+q[2]);
+            if (c.free_node(i+1)) v[i+1].add(g,a);
+            if (c.free_node(i) && c.free_node(i+1)) v[i].off+=b-a;
+            else v[i].cross+=b-a;
         }
     }
     for (Index i=0; i+1<c.n; ++i) {
@@ -386,7 +415,13 @@ __device__ bool search(Chain c, double mu, double alpha) {
             next += b;
             if (v[k].x != v[k].trial) delta += (v[k].trial-v[k].x)/(a+b);
         }
-        change -= c.span(i)/old*(delta/next);
+        change -= (c.cost?c.cost[0]:1.)*(c.span(i)/old*(delta/next));
+        if (c.cost) {
+            const double *q=c.cost+1+5*i;
+            double dx=v[i].trial-v[i].x,du=((v[i+1].trial-v[i+1].x)-dx)/c.span(i);
+            double x=v[i].x+.5*dx,u=(v[i+1].x-v[i].x)/c.span(i)+.5*du;
+            change+=du*(q[0]*u+q[1]*x+q[3])+dx*(q[1]*u+q[2]*x+q[4]);
+        }
     }
     for (Index i=0; i<c.n; ++i)
         if (c.free_node(i)) change -= mu*log_ratio((v[i].trial-v[i].x)/v[i].x);
@@ -544,6 +579,27 @@ __device__ bool product(Chain c, double mu, double *d, double *loss, bool revers
             }
         }
     }
+    if (c.cost) {
+        double *w=d+c.n+4*c.capacity;
+        if (reverse) w[0]=0;
+        for (Index i=0;i<c.n;++i) {
+            if (!c.free_node(i)) continue;
+            if (reverse) w[0]-=v[i].step*v[i].time;
+            else v[i].rhs-=w[0]*v[i].time;
+        }
+        for (Index i=0;i+1<c.n;++i) {
+            double *q=w+1+5*i;
+            double h=c.span(i),x=v[i].x,u=(v[i+1].x-x)/h;
+            if (reverse) {
+                double a=(v[i].step-v[i+1].step)/h,b=-v[i].step;
+                q[0]=a*u; q[1]=a*x+b*u; q[2]=b*x; q[3]=a; q[4]=b;
+            } else {
+                double g=(q[0]*u+q[1]*x+q[3])/h;
+                if (c.free_node(i)) v[i].rhs-=q[1]*u+q[2]*x+q[4]-g;
+                if (c.free_node(i+1)) v[i+1].rhs-=g;
+            }
+        }
+    }
     if (reverse) return true;
     if (!solve(v,c.n)) return false;
     double time = 0;
@@ -598,6 +654,16 @@ __device__ void pack_chain(double *state, const double *input, const DeviceLayou
         }
         if (!(row[2] < row[3])) { clear(s,p.stride); return; }
         row[4] = Index(ends[j])&1;
+    }
+    if (c.cost) {
+        const double *weights=src+Index(layout.fixed_count)+4*c.capacity;
+        for (Index j=0;j<1+5*(p.n-1);++j) {
+            if (!isfinite(weights[j])) return;
+            c.cost[j]=weights[j];
+        }
+        if (weights[0]<0) return;
+        for (Index j=1;j<1+5*(p.n-1);j+=5)
+            if (!psd(weights[j],weights[j+1],weights[j+2])) return;
     }
     if (c.initialize() == Feasible) {
         s[0] = layout.mu;

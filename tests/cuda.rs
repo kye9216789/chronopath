@@ -1601,3 +1601,42 @@ fn reachability_fp32_cruise_and_adjacent_caps() {
         );
     }
 }
+
+#[test]
+fn quadratic_cost_and_time_certificate() {
+    use chronopath::{barrier::QuadraticCost, budget::Budget};
+    let g = grid(4, 1.);
+    let cost = QuadraticCost {
+        time_weight: 0.,
+        stages: vec![[1., 0.5, 0.25, 0., -0.25]; 4],
+    };
+    let options = Options {
+        mu: 0.0625,
+        tolerance: 1e-13,
+        ..Options::default()
+    };
+    let cpu = g
+        .clone()
+        .prepare_with_cost(options, Some(cost.clone()))
+        .unwrap();
+    assert!(matches!(cpu.assess(10.), Budget::Unverified));
+    assert!(matches!(g.assess(cpu.solution(), 10.), Budget::Unverified));
+    let grids = [g];
+    let costs = [cost];
+    let single = Cuda::new()
+        .unwrap()
+        .solve_with_cost(&grids, &[options.mu], Some(&costs))
+        .unwrap();
+    let double = CudaF64::new()
+        .unwrap()
+        .solve_with_cost(&grids, &[options.mu], Some(&costs))
+        .unwrap();
+    for (batch, tol) in [(single.results(), 2e-5), (double.results(), 1e-12)] {
+        let y = batch[0].as_ref().unwrap();
+        assert!(matches!(y.assess(&grids[0], 10.), Budget::Unverified));
+        assert!((y.objective - cpu.solution().objective).abs() < tol);
+        for (a, b) in y.x.iter().zip(&cpu.solution().x) {
+            assert!((a - b).abs() < tol);
+        }
+    }
+}

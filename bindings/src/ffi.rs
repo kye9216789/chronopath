@@ -232,7 +232,7 @@ impl FramePrefix {
             return Err("invalid settings".into());
         };
         if mode > 3
-            || backend > 1
+            || backend > 3
             || rows.len() % 2 != 0
             || !mu.is_finite()
             || mu <= 0.
@@ -252,13 +252,15 @@ impl FramePrefix {
                 _ => Err("invalid row"),
             })
             .collect::<Checked<Vec<_>>>()?;
-        let layout = Layout::new(nodes.to_vec(), kinds.to_vec(), stages)?;
+        let mut layout = Layout::new(nodes.to_vec(), kinds.to_vec(), stages)?;
+        layout.quadratic = backend >= 2;
         let product = matches!(mode, 1 | 2);
         if self.args.len != 1 + i64::from(product) || self.rets.len != 1 {
             return Err("invalid arity".into());
         }
         let metal = backend == 1;
-        let dtype = if metal { F32 } else { F64 };
+        let single = metal || backend == 3;
+        let dtype = if single { F32 } else { F64 };
         let (params, shape) = self.buffer(&self.args, 0, dtype)?;
         let (out, output_shape) = self.buffer(&self.rets, 0, dtype)?;
         let batch = &shape[..shape.len() - 1];
@@ -276,13 +278,13 @@ impl FramePrefix {
             }
             count
                 .checked_mul(w)
-                .and_then(|n| n.checked_mul(if metal { 4 } else { 8 }))
+                .and_then(|n| n.checked_mul(if single { 4 } else { 8 }))
                 .filter(|&n| n <= isize::MAX as usize)
                 .ok_or("buffer size overflow")
         };
         let out_bytes = bytes(output_shape, width)?;
         if out_bytes != 0
-            && !(if metal {
+            && !(if single {
                 valid(out.data.cast::<f32>(), out_bytes / 4)
             } else {
                 valid(out.data.cast::<f64>(), out_bytes / 8)
@@ -326,7 +328,7 @@ impl FramePrefix {
             .get_or_init(|| {
                 Prepared::compute(
                     layout,
-                    &unpack(params, count, metal),
+                    &unpack(params, count, single),
                     options,
                     u8::from(metal),
                     None,
@@ -335,18 +337,9 @@ impl FramePrefix {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        let mut products;
+        let products;
         let lanes = if let Some(seed) = seed {
-            let seeds = unpack(seed, count, metal);
-            products = state.products(mode as u8, &seeds)?;
-            if mode == 2 {
-                for ((lane, primal), cotangent) in products.iter_mut().zip(forward).zip(&seeds) {
-                    if primal.0 != "Converged" && cotangent.iter().all(|&x| x == 0.) {
-                        lane.0 = "Ok".into();
-                        lane.1 = vec![0.; width];
-                    }
-                }
-            }
+            products = state.products(mode as u8, &unpack(seed, count, single))?;
             &products
         } else {
             forward
@@ -366,6 +359,8 @@ impl FramePrefix {
         let [mode, n, m, fixed, k] = *self.attribute::<u32>(0, b"settings", 8, 1)? else {
             return Err("invalid CUDA settings".into());
         };
+        let quadratic = k & super::QUADRATIC_LAYOUT != 0;
+        let k = k & !super::QUADRATIC_LAYOUT;
         let (seed, dims) = self
             .buffer(&self.args, 0, F32)
             .or_else(|_| self.buffer(&self.args, 0, F64))?;
@@ -398,7 +393,8 @@ impl FramePrefix {
         if !(1..=65536).contains(&batch) {
             return Err("invalid CUDA batch".into());
         }
-        let [stride, width, layout_size] = super::cuda_sizes(double, mode, batch as u32, n, m, k)?;
+        let [stride, width, layout_size] =
+            super::cuda_sizes(double, mode, batch as u32, n, m, k, quadratic)?;
         let ptr = |list: &Buffers, i, dtype, shape: &[i64]| -> Checked<usize> {
             let (b, dims) = self.buffer(list, i, dtype)?;
             if dims != shape
@@ -410,7 +406,7 @@ impl FramePrefix {
             }
             Ok(b.data as usize)
         };
-        let inputs = i64::from(fixed + 4 * m);
+        let inputs = i64::from(fixed + 4 * m + if quadratic { 1 + 5 * (n - 1) } else { 0 });
         let outputs = i64::from(2 * n);
         let (input, output) = if mode == 2 {
             (outputs, inputs)

@@ -4,7 +4,7 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 import torch
 
 from . import _native, has_cuda
-from ._torch_layout import cuda_stride, layout_data
+from ._torch_layout import cuda_row_settings, cuda_stride, layout_data
 
 
 @lru_cache(maxsize=64)
@@ -90,11 +90,11 @@ class Solve(torch.autograd.Function):
             batch > 65536
             or n > 1024
             or m > 8192
-            or batch * (stride + 1 + 3 * n + 4 * m) > 1 << (25 if double else 26)
+            or batch * (stride + 1 + 3 * n + 4 * m + spec.cost_inputs) > 1 << (25 if double else 26)
         ):
             raise ValueError("CUDA problem exceeds shape or allocation limits")
         layout, k = _layout(spec, p.device, p.dtype)
-        dims = batch, n, m, spec.kinds.count("fixed"), k
+        dims = batch, n, m, spec.kinds.count("fixed"), cuda_row_settings(spec, k)
         base = _plain(p.detach())
         snapshot = base.resolve_neg().clone(memory_format=torch.contiguous_format)
         state = base.new_empty((batch, stride)).zero_()
@@ -106,6 +106,7 @@ class Solve(torch.autograd.Function):
         saved_mask = mask.clone()
         ctx.save_for_backward(p, saved_mask, state)
         ctx.save_for_forward(saved_mask, state)
+        ctx.cost_inputs = spec.cost_inputs
         ctx.kinds = spec.kinds
         ctx.layout = layout
         ctx.dims = dims
@@ -123,7 +124,7 @@ class Solve(torch.autograd.Function):
         if seed.dtype != state.dtype:
             raise TypeError("CUDA tangent dtype must match the primal")
         with torch.cuda.device(state.device):
-            io = state.new_zeros((batch, 1 + 3 * n + (4 if double else 6) * m))
+            io = state.new_zeros((batch, 1 + 3 * n + (4 if double else 6) * m + ctx.cost_inputs))
             result = state.new_empty((*seed.shape[:-1], 2 * n))
             if double:
                 rows = seed.reshape(batch, -1)
@@ -133,7 +134,7 @@ class Solve(torch.autograd.Function):
                     if kind == "fixed":
                         io[:, 1 + i].copy_(rows[:, index])
                         index += 1
-                io[:, 1 + n : 1 + n + 4 * m].copy_(rows[:, fixed:])
+                io[:, 1 + n : 1 + n + 4 * m + ctx.cost_inputs].copy_(rows[:, fixed:])
             _launch(
                 False,
                 ctx.dims,
@@ -159,7 +160,7 @@ class Solve(torch.autograd.Function):
         batch, n, m, _, _ = ctx.dims
         with torch.cuda.device(p.device):
             base = _plain(p.detach())
-            io = base.new_empty((batch, 1 + 3 * n + 4 * m)).zero_()
+            io = base.new_empty((batch, 1 + 3 * n + 4 * m + ctx.cost_inputs)).zero_()
             result = base.new_empty(p.shape)
             _launch(
                 True,

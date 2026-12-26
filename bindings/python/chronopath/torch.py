@@ -36,9 +36,13 @@ class _Solve(torch.autograd.Function):
         ctx.mark_non_differentiable(mask)
         ctx.save_for_backward(p)
         ctx.params = params if ctx.needs_input_grad[0] else None
-        ctx.state = prepared if ctx.needs_input_grad[0] else None
+        ctx.state = prepared
         ctx.valid = valid.copy()
         return torch.from_numpy(values).to(p.device), mask
+
+    @staticmethod
+    def jvp(ctx, tangent, _spec, _strict):
+        return torch.from_numpy(ctx.state.jvp(_host(tangent)).values).to(tangent.device), None
 
     @staticmethod
     def backward(ctx, grad, _mask):
@@ -70,6 +74,9 @@ def _dispatch(spec, p, strict, audit):
     if spec.backend == "cuda":
         if p.dtype not in (torch.float32, torch.float64):
             raise TypeError("CUDA requires float32 or float64")
+    elif spec.quadratic and p.dtype == torch.float32:
+        y, mask = _Solve.apply(p.double(), spec, strict)
+        return y.float(), mask
     elif p.dtype != (torch.float64 if spec.backend == "cpu" else torch.float32):
         raise TypeError("tensor dtype must match the selected backend")
     if p.is_cuda:

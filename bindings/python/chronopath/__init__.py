@@ -52,7 +52,11 @@ def _positive(v):
 
 @dataclass(frozen=True)
 class Problem:
-    """Immutable topology. Kinds are free, stop or fixed. Rows are (stage, right)."""
+    """Immutable topology. Kinds are free, stop or fixed. Rows are (stage, right).
+
+    With quadratic=True append time_weight then (q_uu, q_ux, q_xx, c_u, c_x)
+    for each stage to the input. The last output remains physical time.
+    """
     nodes: tuple
     kinds: tuple
     rows: tuple
@@ -60,8 +64,11 @@ class Problem:
     backend: str = "cpu"
     tolerance: float = 1e-9
     iterations: int = 100
+    quadratic: bool = False
 
     def __post_init__(self):
+        if type(self.quadratic) is not bool or (self.quadratic and self.backend == "metal"):
+            raise ValueError("quadratic costs require CPU or CUDA")
         nodes, kinds = tuple(self.nodes), tuple(self.kinds)
         rows = tuple(tuple(r) for r in self.rows)
         if (len(nodes) < 2 or len(kinds) != len(nodes)
@@ -90,7 +97,11 @@ class Problem:
 
     @property
     def inputs(self):
-        return self.kinds.count("fixed") + 4*len(self.rows)
+        return self.kinds.count("fixed") + 4*len(self.rows) + self.cost_inputs
+
+    @property
+    def cost_inputs(self):
+        return 1 + 5*(len(self.nodes)-1) if self.quadratic else 0
 
     @property
     def outputs(self):
@@ -107,6 +118,8 @@ class Problem:
         return a[None, :] if a.ndim == 1 else a
 
     def _prepare(self, p, budget=None, scale_mu=False):
+        if self.quadratic and budget is not None:
+            raise ValueError("time budget requires the minimum-time objective")
         if budget is not None and not _positive(budget):
             raise ValueError("budget must be positive and finite")
         a = self._array(p, self.inputs)
@@ -115,6 +128,8 @@ class Problem:
         backend = ("cpu", "metal", "cuda").index(self.backend)
         if self.backend == "cuda" and a.dtype == np.float64:
             backend = 3
+        if self.quadratic:
+            backend += 4
         lanes, handle = _native.prepare(
             self.nodes, tuple(("free", "stop", "fixed").index(k) for k in self.kinds),
             self.rows, a.tolist(), (self.mu, self.tolerance, self.iterations),

@@ -18,7 +18,12 @@ struct Pair {
 };
 struct Node { float x, fixed, span, g, diag, off, scale, step, trial, pivot, lower, time; };
 struct Row { float endpoint, scale, a, b, lo, hi, left_d, right_d; };
-struct Params { uint batch, n, stride, width; };
+struct Params {
+    uint batch, n, stride, width;
+    __device__ uint cost_size() const {return (stride&1)?1+5*(n-1):0;}
+    __device__ uint rows() const {return (stride-2-12*n)/8-((stride&1)?n:0);}
+    __device__ float *cost(float *s) const {return (stride&1)?s+stride-1-8*n:nullptr;}
+};
 __device__ bool endpoints(Row& r){
     return abs((uint(r.endpoint)&1)?r.right_d:r.left_d)<=abs(r.b);
 }
@@ -94,7 +99,7 @@ __device__ float reciprocal_gap(Row &r,float y,float l,float h,float a,float b,N
     return z.m;
 }
 struct ProductRow { float endpoint, scale, slope, gap, l, h, left_d, right_d; };
-__device__ bool assemble(Node *v,Row *rows,uint n,uint m,float mu,float& time,bool product){
+__device__ bool assemble(Node *v,Row *rows,uint n,uint m,float mu,float& time,bool product,const float *cost){
     time=0;
     for(uint i=0;i<n;i++){
         Node &p=v[i];
@@ -110,8 +115,18 @@ __device__ bool assemble(Node *v,Row *rows,uint n,uint m,float mu,float& time,bo
             if(p.fixed)continue;
             float speed=k?b:a,g=0.5f*t/s/speed;
             p.time=product && (g<0x1p-126f || p.time>0) ? 1 : p.time-g;
+            if(cost)g*=cost[0];
             add_term(p,-g,g*(0.5f/p.x+1/speed/s));
             if(!k && !v[i+1].fixed)v[i].off=g/b/s;
+        }
+        if(cost){
+            const float *q=cost+1+5*i;
+            float h=v[i].span,x=v[i].x,u=(v[i+1].x-x)/h;
+            float g=(q[0]*u+q[1]*x+q[3])/h;
+            float right=q[0]/h/h,mixed=q[1]/h;
+            add_term(v[i],q[1]*u+q[2]*x+q[4]-g,right-2*mixed+q[2]);
+            add_term(v[i+1],g,right);
+            if(!v[i].fixed && !v[i+1].fixed)v[i].off+=mixed-right;
         }
     }
     for(uint j=0;j<m;j++){
@@ -164,7 +179,7 @@ __device__ float log_delta(float x){
     float y=1+x;
     return y==1 ? x : logf(y)*(x/(y-1));
 }
-__device__ bool search(Node *v,Row *rows,uint n,uint m,float mu,float alpha){
+__device__ bool search(Node *v,Row *rows,uint n,uint m,float mu,float alpha,const float *cost){
     float change=0,slope=0;
     for(uint i=0;i<n;i++){
         Node &p=v[i];
@@ -182,7 +197,13 @@ __device__ bool search(Node *v,Row *rows,uint n,uint m,float mu,float alpha){
             a+=x;b+=y;
             if(x+y>0)d+=(p.trial-p.x)/(x+y);
         }
-        change-=v[i].span/a*(d/b);
+        change-=(cost?cost[0]:1.0f)*(v[i].span/a*(d/b));
+        if(cost){
+            const float *q=cost+1+5*i;
+            float dx=v[i].trial-v[i].x,du=((v[i+1].trial-v[i+1].x)-dx)/v[i].span;
+            float x=v[i].x+0.5f*dx,u=(v[i+1].x-v[i].x)/v[i].span+0.5f*du;
+            change+=du*(q[0]*u+q[1]*x+q[3])+dx*(q[1]*u+q[2]*x+q[4]);
+        }
     }
     for(uint j=0;j<m;j++){
         Row &r=rows[j];
@@ -225,8 +246,8 @@ __device__ bool local_step(Node *v,uint n,float tolerance=0x1p-12f){
     return true;
 }
 __device__ bool newton_system(Node *v,Row *rows,uint n,uint m,float mu,
-                   float &t,float &res){
-    if(!assemble(v,rows,n,m,mu,t,false)||!factor(v,n))return false;
+                   float &t,float &res,const float *cost){
+    if(!assemble(v,rows,n,m,mu,t,false,cost)||!factor(v,n))return false;
     res=0;
     for(uint i=0;i<n;i++){
         if(!isfinite(v[i].g)||!isfinite(v[i].scale))return false;
@@ -249,12 +270,13 @@ extern "C" __global__ void forward(float *state,float *output,
     uint n=p.n,m=uint(s[1]);float target=s[0],mu=target<1e-3f?min(target*16384,0.02f):target;
     Node *v=(Node *)(s+2);
     Row *rows=(Row *)(v+n);
+    const float *cost=p.cost(s);
     float *seed=out+4;
     if(mu>target)for(uint i=0;i<n;i++)seed[i]=v[i].x;
     for(uint it=0;it<=80;){
         if(it==80)mu=target;
         float t,res;
-        if(!newton_system(v,rows,n,m,mu,t,res)){
+        if(!newton_system(v,rows,n,m,mu,t,res,cost)){
             if(mu==target){out[0]=2;return;}
             restart_at_target(v,seed,n,mu,target);
             continue;
@@ -268,9 +290,9 @@ extern "C" __global__ void forward(float *state,float *output,
             for(uint i=0;i<n;i++)out[4+i]=v[i].x;
             solve(v,n);
             bool local=local_step(v,n);
-            if(!local && search(v,rows,n,m,mu,1)){
+            if(!local && search(v,rows,n,m,mu,1,cost)){
                 for(uint i=0;i<n;i++)v[i].x=v[i].trial;
-                if(!assemble(v,rows,n,m,mu,t,false)||!factor(v,n)){out[0]=2;return;}
+                if(!assemble(v,rows,n,m,mu,t,false,cost)||!factor(v,n)){out[0]=2;return;}
                 for(uint i=0;i<n;i++)v[i].step=-v[i].g;
                 solve(v,n);
                 local=local_step(v,n);
@@ -280,7 +302,7 @@ extern "C" __global__ void forward(float *state,float *output,
                 if(!local)v[i].step=0;
                 v[i].x+=v[i].step;
             }
-            if(local && !local_step(v,n,FLT_EPSILON) && assemble(v,rows,n,m,mu,t,false)){
+            if(local && !local_step(v,n,FLT_EPSILON) && assemble(v,rows,n,m,mu,t,false,cost)){
                 float polished=0;
                 for(uint i=0;i<n;i++)if(!v[i].fixed){
                     float r=abs(v[i].g)/v[i].scale;
@@ -292,7 +314,7 @@ extern "C" __global__ void forward(float *state,float *output,
                     for(uint i=0;i<n;i++)out[4+i]=v[i].x;
                 }
             }
-            if(!assemble(v,rows,n,m,mu,t,true)||!factor(v,n))out[0]=2;
+            if(!assemble(v,rows,n,m,mu,t,true,cost)||!factor(v,n))out[0]=2;
             else if(!ordinary_factors(v,(ProductRow *)rows,n,m,mu))s[0]=-mu;
             return;
         }
@@ -300,7 +322,7 @@ extern "C" __global__ void forward(float *state,float *output,
         if(it==80)break;
         float alpha=1;bool accepted=false;
         for(uint k=0;k<28;k++,alpha*=0.5f){
-            if(search(v,rows,n,m,mu,alpha)){accepted=true;break;}
+            if(search(v,rows,n,m,mu,alpha,cost)){accepted=true;break;}
             if(k==1 && local_step(v,n,FLT_EPSILON))break;
         }
         if(!accepted){
@@ -497,11 +519,14 @@ template<typename T,bool extended> __device__ T time_column(Node *v,uint i,uint 
     }
     return sum/number<T>(speed)/number<T>(2);
 }
-template<typename T> __device__ T mixed_time(Node *v,uint i){
+template<typename T> __device__ T mixed_time(Node *v,uint i,const float *cost){
     float a=sqrtf(v[i].x),b=sqrtf(v[i+1].x),s=a+b;
     if(!a || !b)return number<T>(0);
-    return number<T>(v[i].span)/number<T>(2)/number<T>(s)/number<T>(s)/
+    T mixed=number<T>(v[i].span)/number<T>(2)/number<T>(s)/number<T>(s)/
            number<T>(s)/number<T>(a)/number<T>(b);
+    if(!cost)return mixed;
+    T h=number<T>(v[i].span);
+    return mixed*number<T>(cost[0])+(number<T>(cost[2+5*i])-number<T>(cost[1+5*i])/h)/h;
 }
 template<typename T> __device__ T gap(ProductRow &r);
 template<> __device__ float gap<float>(ProductRow &r){return r.gap;}
@@ -528,7 +553,7 @@ template<> __device__ float correction<float>(float *pair){return pair[0];}
 template<> __device__ Wide correction<Wide>(float *pair){return wide(pair[0],int(pair[1])-512);}
 template<typename T,bool extended>
 __device__ bool product(Node *v,ProductRow *rows,uint n,uint m,float barrier,float inverse_bound,
-             float *f,float *dr,float *x,float *u,bool reverse,uint corrected=0){
+             float *f,float *dr,float *x,float *u,const float *cost,bool reverse,uint corrected=0){
     T zero=number<T>(0),mu=number<T>(barrier);
     for(uint i=0;i<n;i++){
         T rhs=zero;
@@ -537,13 +562,40 @@ __device__ bool product(Node *v,ProductRow *rows,uint n,uint m,float barrier,flo
             if(i)rhs=rhs+number<T>(u[i-1])/number<T>(v[i-1].span);
             if(i+1<n)rhs=rhs-number<T>(u[i])/number<T>(v[i].span);
         }else if(!v[i].fixed){
-            if(i && f[i-1])rhs=rhs-mixed_time<T>(v,i-1)*number<T>(f[i-1]);
-            if(i+1<n && f[i+1])rhs=rhs-mixed_time<T>(v,i)*number<T>(f[i+1]);
+            if(i && f[i-1])rhs=rhs-mixed_time<T>(v,i-1,cost)*number<T>(f[i-1]);
+            if(i+1<n && f[i+1])rhs=rhs-mixed_time<T>(v,i,cost)*number<T>(f[i+1]);
         }
         save(v[i],v[i].fixed?zero:rhs);
     }
     for(uint pass=0;pass<2;pass++){
         if(bool(pass)==reverse){
+            if(cost){
+                float *w=dr+4*m;
+                T dt=zero;
+                for(uint i=0;i<n;i++)if(!v[i].fixed){
+                    T t=time_column<T,extended>(v,i,n);
+                    if(reverse)dt=dt-current<T>(v[i])*t;
+                    else save(v[i],current<T>(v[i])-number<T>(w[0])*t);
+                }
+                if(reverse)w[0]=rounded(dt);
+                for(uint i=0;i+1<n;i++){
+                    float *q=w+1+5*i;
+                    T h=number<T>(v[i].span),z=number<T>(v[i].x);
+                    T rate=(number<T>(v[i+1].x)-z)/h;
+                    if(reverse){
+                        T left=v[i].fixed?zero:current<T>(v[i]);
+                        T right=v[i+1].fixed?zero:current<T>(v[i+1]);
+                        T a=(left-right)/h,b=-left;
+                        q[0]=rounded(a*rate);q[1]=rounded(a*z+b*rate);q[2]=rounded(b*z);
+                        q[3]=rounded(a);q[4]=rounded(b);
+                    }else{
+                        T g=(number<T>(q[0])*rate+number<T>(q[1])*z+number<T>(q[3]))/h;
+                        if(!v[i].fixed)save(v[i],current<T>(v[i])-(number<T>(q[1])*rate+
+                            number<T>(q[2])*z+number<T>(q[4])-g));
+                        if(!v[i+1].fixed)save(v[i+1],current<T>(v[i+1])-g);
+                    }
+                }
+            }
             for(uint j=0;j<m;j++){
                 ProductRow &r=rows[j];
                 uint i=(uint(r.endpoint)&2047)>>1,right=uint(r.endpoint)&1;
@@ -574,21 +626,22 @@ __device__ bool product(Node *v,ProductRow *rows,uint n,uint m,float barrier,flo
                 }else{
                     da=number<T>(row[0]);db=number<T>(row[1]);
                     T rate=da/span;
-                    T dd[2]={-rate,rate};
-                    float *pairs=dr+4*m;
+                    T selected=right?rate:-rate;
+                    float *pairs=dr+4*m+(cost?1+5*(n-1):0);
                     if(extended && j<corrected && pairs[2*j+1]!=0)
-                        dd[right]=correction<T>(pairs+2*j);
-                    else dd[right]=selected_seed(right?da:-da,db,span,dd[right]+db);
-                    T dy=use_endpoint(dd[right],db)
-                        ? dd[0]*number<T>(v[i].x)+dd[1]*number<T>(v[i+1].x)
+                        selected=correction<T>(pairs+2*j);
+                    else selected=selected_seed(right?da:-da,db,span,selected+db);
+                    T dy=use_endpoint(selected,db)
+                        ? (right?-rate:selected)*number<T>(v[i].x)+(right?selected:rate)*number<T>(v[i+1].x)
                         : da*a+db*b;
                     lo=mu*(dy-number<T>(row[2]))/l/l;
                     hi=mu*(dy-number<T>(row[3]))/h/h;
+                    #pragma unroll
                     for(uint k=0;k<2;k++){
                         Node &p=v[i+k];
                         if(p.fixed)continue;
                         uint other=i+1-k;
-                        T rhs=current<T>(p)-scale*((lo+hi)*d[k]+z*dd[k]);
+                        T rhs=current<T>(p)-scale*((lo+hi)*d[k]+z*(k==right?selected:(k?rate:-rate)));
                         if(f[other]){
                             T cross=mu*d[0]*d[1]/l/l+mu*d[0]*d[1]/h/h;
                             rhs=rhs-cross*number<T>(f[other]);
@@ -612,11 +665,11 @@ __device__ bool product(Node *v,ProductRow *rows,uint n,uint m,float barrier,flo
             y=y+number<T>(x[i])+number<T>(u[n-1])*time_column<T,extended>(v,i,n);
             if(i){
                 y=y+number<T>(u[i-1])/number<T>(v[i-1].span);
-                if(!v[i-1].fixed)y=y-mixed_time<T>(v,i-1)*current<T>(v[i-1]);
+                if(!v[i-1].fixed)y=y-mixed_time<T>(v,i-1,cost)*current<T>(v[i-1]);
             }
             if(i+1<n){
                 y=y-number<T>(u[i])/number<T>(v[i].span);
-                if(!v[i+1].fixed)y=y-mixed_time<T>(v,i)*current<T>(v[i+1]);
+                if(!v[i+1].fixed)y=y-mixed_time<T>(v,i,cost)*current<T>(v[i+1]);
             }
             f[i]=rounded(y);
         }else{
@@ -648,11 +701,11 @@ extern "C" __global__ void products(float *state,float *output,
     if(!reverse)for(uint i=0;i<n;i++)
         if(f[i]!=0 && (!v[i].fixed || v[i].x==0))return;
     if(fast){
-        bool ok=reverse?product<float,false>(v,rows,n,m,mu,inverse_bound,f,dr,x,u,true)
-                       :product<float,false>(v,rows,n,m,mu,inverse_bound,f,dr,x,u,false);
+        bool ok=reverse?product<float,false>(v,rows,n,m,mu,inverse_bound,f,dr,x,u,p.cost(s),true)
+                       :product<float,false>(v,rows,n,m,mu,inverse_bound,f,dr,x,u,p.cost(s),false);
         if(ok){io[0]=1;return;}
     }
-    if(product<Wide,true>(v,rows,n,m,mu,inverse_bound,f,dr,x,u,reverse,corrected))io[0]=1;
+    if(product<Wide,true>(v,rows,n,m,mu,inverse_bound,f,dr,x,u,p.cost(s),reverse,corrected))io[0]=1;
 }
 struct GridPoint { float kind, span, tail, remainder, begin; };
 struct Layout { float mu, inputs, fixed_count; };
@@ -736,8 +789,8 @@ __device__ void sift_slopes(ushort *indices,uint i,uint n,const Row *rows){
     }
     indices[i]=root;
 }
-__device__ void accumulate_product(int64_t *bins,float x,float y){
-    if(!x || !y)return;
+__device__ int64_t product_word(uint word,float x,float y){
+    if(!x || !y)return 0;
     uint a=__float_as_uint(x),b=__float_as_uint(y);
     uint ea=(a>>23)&255,eb=(b>>23)&255;
     uint64_t ma=(a&0x7fffff)|(ea?0x800000:0);
@@ -746,10 +799,10 @@ __device__ void accumulate_product(int64_t *bins,float x,float y){
     uint bit=max(ea,1u)+max(eb,1u)-2;
     uint i=bit/32,shift=bit%32;
     int64_t sign=((a^b)>>31)?-1:1;
-    bins[i]+=sign*int64_t(uint(product<<shift));
+    if(word==i)return sign*int64_t(uint(product<<shift));
     uint64_t rest=product>>(32-shift);
-    bins[i+1]+=sign*int64_t(uint(rest));
-    bins[i+2]+=sign*int64_t(rest>>32);
+    if(word==i+1)return sign*int64_t(uint(rest));
+    return word==i+2?sign*int64_t(rest>>32):0;
 }
 __device__ bool earlier(Pair a,Pair b,Pair c,Pair d){
     float lhs=(a.y-b.y)*(d.x-c.x),rhs=(c.y-d.y)*(b.x-a.x);
@@ -757,17 +810,16 @@ __device__ bool earlier(Pair a,Pair b,Pair c,Pair d){
     if(isfinite(scale) && scale>=0x1p-96f && abs(lhs-rhs)>0x1p-19f*scale
         && min(min(abs(a.y-b.y),abs(d.x-c.x)),min(abs(c.y-d.y),abs(b.x-a.x)))>=0x1p-126f)
         return lhs<rhs;
-    int64_t bins[18]={};
-    accumulate_product(bins,a.y,d.x);
-    accumulate_product(bins,-a.y,c.x);
-    accumulate_product(bins,-b.y,d.x);
-    accumulate_product(bins,b.y,c.x);
-    accumulate_product(bins,-c.y,b.x);
-    accumulate_product(bins,c.y,a.x);
-    accumulate_product(bins,d.y,b.x);
-    accumulate_product(bins,-d.y,a.x);
-    for(uint i=0;i<17;i++)bins[i+1]+=bins[i]>>32;
-    return bins[17]<0;
+    int64_t carry=0;
+    #pragma unroll 1
+    for(uint i=0;i<18;i++){
+        carry+=product_word(i,a.y,d.x)+product_word(i,-a.y,c.x)
+              +product_word(i,-b.y,d.x)+product_word(i,b.y,c.x)
+              +product_word(i,-c.y,b.x)+product_word(i,c.y,a.x)
+              +product_word(i,d.y,b.x)+product_word(i,-d.y,a.x);
+        carry>>=32;
+    }
+    return carry<0;
 }
 __device__ uint build_hull(ushort *ids,uint n,const Row *rows,bool lower){
     uint size=0;
@@ -876,12 +928,24 @@ __device__ void pack_chain(float *state,const float *input,const Layout& layout,
                 Params p,ushort *scratch,uint lane){
     float *s=state+lane*p.stride;
     s[0]=0;
-    uint n=p.n,m=(p.stride-2-12*n)/8;
+    uint n=p.n,m=p.rows();
     Node *v=(Node *)(s+2);
     Row *rows=(Row *)(v+n);
     const GridPoint *grid=(const GridPoint *)(&layout+1);
     const float *ends=(const float *)(grid+n);
     const float *data=input+lane*uint(layout.inputs);
+    if(float *cost=p.cost(s)){
+        for(uint j=0;j<p.cost_size();j++){
+            float value=data[uint(layout.fixed_count)+4*m+j];
+            if(!isfinite(value))return;
+            cost[j]=value;
+        }
+        if(cost[0]<0)return;
+        for(uint j=1;j<p.cost_size();j+=5){
+            double a=cost[j],b=cost[j+1],c=cost[j+2];
+            if(a<0 || c<0 || a*c<b*b)return;
+        }
+    }
     for(uint j=0;j<uint(layout.fixed_count);j++)if(!representable(data[j]))return;
     for(uint i=0;i<n;i++){
         float kind=grid[i].kind;
@@ -960,6 +1024,7 @@ extern "C" __global__ void unpack_forward(float *output,bool *mask,
     float *y=output+lane*2*n;
     Node *v=(Node *)(state+lane*p.stride+2);
     ProductRow *rows=(ProductRow *)(v+n);
+    const float *cost=p.cost(state+lane*p.stride);
     bool ok=out[0]==0;
     if(ok){
         ok=isfinite(out[1]) && out[1]>0 && out[2]<=4e-5f;
@@ -979,12 +1044,20 @@ extern "C" __global__ void unpack_forward(float *output,bool *mask,
             time+=t;
             for(uint k=i;k<=i+1;k++)if(!v[k].fixed){
                 float g=0.5f*t/speed/sqrtf(x[k]);
+                if(cost)g*=cost[0];
                 v[k].g-=g;v[k].scale+=g;
+            }
+            if(cost){
+                const float *q=cost+1+5*i;
+                float g=(q[0]*u+q[1]*x[i]+q[3])/grid[i].span;
+                float left=q[1]*u+q[2]*x[i]+q[4]-g;
+                if(!v[i].fixed){v[i].g+=left;v[i].scale+=abs(left);}
+                if(!v[i+1].fixed){v[i+1].g+=g;v[i+1].scale+=abs(g);}
             }
         }
         ok=ok && isfinite(time) && abs(time-out[1])<=2*n*FLT_EPSILON*time;
         y[2*n-1]=out[1];
-        for(uint j=0;j<(p.stride-2-12*n)/8 && ok;j++){
+        for(uint j=0;j<p.rows() && ok;j++){
             uint endpoint=uint(ends[j]),i=endpoint>>1;
             const float *r=data+uint(layout.fixed_count)+4*j;
             float scale=abs(rows[j].scale);

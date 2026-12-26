@@ -107,6 +107,7 @@ fn checked(v: f64) -> Result<f64, Error> {
     }
 }
 pub struct Solved {
+    cost: Option<QuadraticCost>,
     grid: Grid,
     solution: Solution,
     system: System,
@@ -122,18 +123,27 @@ impl Solved {
     }
 
     pub fn linearize(&self) -> Result<OwnedLinearization, Error> {
-        self.grid.linearize_solution(self.solution.clone(), || {
-            self.factor
-                .get_or_init(|| Equilibrated::new(&self.system))
-                .clone()
-        })
+        self.grid
+            .linearize_solution(self.solution.clone(), self.cost.as_ref(), || {
+                self.factor
+                    .get_or_init(|| Equilibrated::new(&self.system))
+                    .clone()
+            })
     }
 }
 
 impl Grid {
     pub fn prepare(self, options: Options) -> Result<Solved, Failure> {
-        let (solution, system) = self.solve_system(options)?;
+        self.prepare_with_cost(options, None)
+    }
+    pub fn prepare_with_cost(
+        self,
+        options: Options,
+        cost: Option<QuadraticCost>,
+    ) -> Result<Solved, Failure> {
+        let (solution, system) = self.solve_cost(options, cost.as_ref())?;
         Ok(Solved {
+            cost,
             grid: self,
             solution,
             system,
@@ -143,12 +153,13 @@ impl Grid {
 
     pub fn linearize(&self, options: Options) -> Result<Linearization<'_>, Error> {
         let (solution, system) = self.solve_system(options)?;
-        self.linearize_solution(solution, || Equilibrated::new(&system))
+        self.linearize_solution(solution, None, || Equilibrated::new(&system))
     }
 
     fn linearize_solution(
         &self,
         p: Solution,
+        cost: Option<&QuadraticCost>,
         factor: impl FnOnce() -> Result<Equilibrated, Failure>,
     ) -> Result<OwnedLinearization, Error> {
         if p.scaled_residual > Options::default().tolerance && p.status == Status::Converged {
@@ -175,7 +186,11 @@ impl Grid {
                 }
                 time[i + k] = checked(time[i + k] - g)?;
                 if self.fixed[i + k].is_none() && v[1 - k] > 0. && self.fixed[i + 1 - k].is_some() {
-                    cross[i][k] = checked(g / v[1 - k] / sum)?;
+                    let mixed = g / v[1 - k] / sum;
+                    cross[i][k] = checked(cost.map_or(mixed, |c| {
+                        let [a, b, _, _, _] = c.stages[i];
+                        c.time_weight * mixed + (b - a / span) / span
+                    }))?;
                 }
             }
             for r in &self.stages[i] {
@@ -593,6 +608,13 @@ impl OwnedLinearization {
     /// Export each of x, u and time with at most one binary64 epsilon
     /// times its group peak in final conversion error.
     pub fn jvp(&self, d: &Parameters) -> Result<Profile, Error> {
+        self.jvp_with_cost(d, None)
+    }
+    pub fn jvp_with_cost(
+        &self,
+        d: &Parameters,
+        cost: Option<&QuadraticCost>,
+    ) -> Result<Profile, Error> {
         if d.fixed.len() != self.p.x.len() || d.rows.len() != self.blocks.len() {
             return Err(Error::Domain);
         }
@@ -624,6 +646,25 @@ impl OwnedLinearization {
         for (i, c) in self.cross.iter().enumerate() {
             for k in 0..2 {
                 rhs[i + k] = rhs[i + k] - Wide::of(d.fixed[i + 1 - k]) * c[k];
+            }
+        }
+        if let Some(c) = cost {
+            if c.stages.len() != self.spans.len() {
+                return Err(Error::Domain);
+            }
+            let weight = checked(c.time_weight)?;
+            for (i, &r) in c.stages.iter().enumerate() {
+                let g = stage_gradient(r, self.spans[i], self.p.x[i], self.p.x[i + 1]);
+                for k in 0..2 {
+                    if self.fixed[i + k].is_none() {
+                        rhs[i + k] = rhs[i + k] - Wide::of(checked(g[k])?);
+                    }
+                }
+            }
+            for (i, v) in rhs.iter_mut().enumerate() {
+                if self.fixed[i].is_none() {
+                    *v = *v - Wide::of(weight) * self.time[i];
+                }
             }
         }
         let mut x = self.h.sensitivity(&rhs)?;
@@ -663,6 +704,21 @@ impl OwnedLinearization {
     /// Final conversion is checked separately for each parameter column
     /// and the prescribed-node vector, as for JVP.
     pub fn vjp(&self, loss: &Profile) -> Result<Parameters, Error> {
+        self.pullback(loss, None)
+    }
+    pub fn vjp_with_cost(&self, loss: &Profile) -> Result<(Parameters, QuadraticCost), Error> {
+        let mut cost = QuadraticCost {
+            time_weight: 0.,
+            stages: Vec::with_capacity(self.spans.len()),
+        };
+        let rows = self.pullback(loss, Some(&mut cost))?;
+        Ok((rows, cost))
+    }
+    fn pullback(
+        &self,
+        loss: &Profile,
+        cost: Option<&mut QuadraticCost>,
+    ) -> Result<Parameters, Error> {
         let n = self.p.x.len();
         if loss.x.len() != n || loss.u.len() != n - 1 {
             return Err(Error::Domain);
@@ -695,6 +751,24 @@ impl OwnedLinearization {
             }
         }
         let lambda = self.h.sensitivity(&rhs)?;
+        if let Some(c) = cost {
+            let mut t = Wide::default();
+            for (i, &v) in lambda.iter().enumerate() {
+                t = t - v * self.time[i];
+            }
+            c.time_weight = export(&[t])?[0];
+            for (i, &h) in self.spans.iter().enumerate() {
+                let x = self.p.x[i];
+                let u = (self.p.x[i + 1] - x) / h;
+                let a = (lambda[i] - lambda[i + 1]) / h;
+                let b = Wide::default() - lambda[i];
+                let mut row = [0.; 5];
+                for (v, w) in row.iter_mut().zip([a * u, a * x + b * u, b * x, a, b]) {
+                    *v = export(&[w])?[0];
+                }
+                c.stages.push(row);
+            }
+        }
         let mut out = self.zeros();
         for j in 0..4 {
             let column: Vec<_> = self
