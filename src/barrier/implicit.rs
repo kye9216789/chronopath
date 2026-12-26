@@ -333,6 +333,33 @@ impl Compensated {
     }
 }
 
+impl Adjacent {
+    pub(crate) fn compensated_slacks(self, left: f64, right: f64, span: f64) -> Option<[f64; 2]> {
+        let state = match self.at {
+            Endpoint::Left => left,
+            Endpoint::Right => right,
+        };
+        let r = self.row;
+        if r.a == 0. && (r.b == 0. || r.b.abs() == 1.) {
+            let y = r.b * state;
+            return Some([y - r.bounds.lower, r.bounds.upper - y]);
+        }
+        let d = Compensated::of;
+        let u = d(right).add(d(-left)).div(d(span));
+        let y = d(r.a).mul(u).add(d(r.b).mul(d(state)));
+        let low = y.add(d(-r.bounds.lower));
+        let high = d(r.bounds.upper).add(y.neg());
+        if let (Some(l), Some(h)) = (low.certified(), high.certified()) {
+            return Some([l, h]);
+        }
+        let exact = q(r.a) * ((q(right) - q(left)) / q(span)) + q(r.b) * q(state);
+        Some([
+            number(&(&exact - q(r.bounds.lower))).ok()?,
+            number(&(q(r.bounds.upper) - exact)).ok()?,
+        ])
+    }
+}
+
 impl RowPoint {
     fn certified_slacks(self) -> Option<(f64, f64)> {
         let Self { r, x, span, .. } = self;
@@ -920,7 +947,7 @@ mod tests {
             if half == 2e-7 {
                 let mut d = lin.zeros();
                 d.rows[0] = [0., 0., 1., -1.];
-                let reference = 0.00599967592820888;
+                let reference = 0.005999676941717434;
                 assert!((lin.jvp(&d).unwrap().seconds / reference - 1.).abs() <= 8. * f64::EPSILON);
             }
         }
@@ -936,7 +963,7 @@ mod tests {
                 seconds: 1.,
             })
             .unwrap();
-        assert!((v.rows[0][0] / 0.00025420243672858854 - 1.).abs() <= 8. * f64::EPSILON);
+        assert!((v.rows[0][0] / 0.00025420243672783855 - 1.).abs() <= 8. * f64::EPSILON);
     }
 
     #[test]
@@ -953,7 +980,7 @@ mod tests {
         let mut d = lin.zeros();
         d.rows[5][1] = 1.;
         let j = lin.jvp(&d).unwrap();
-        assert!((j.x[4] / -8.949629733934345e-10 - 1.).abs() <= 8. * f64::EPSILON);
+        assert!((j.x[4] / -8.949629600957514e-10 - 1.).abs() <= 8. * f64::EPSILON);
     }
 
     #[test]
@@ -987,7 +1014,7 @@ mod tests {
         let mut d = lin.zeros();
         d.rows[0][0] = 1.;
         assert!(
-            (lin.jvp(&d).unwrap().x[1] / -9.278761791329206e-6 - 1.).abs() <= 8. * f64::EPSILON
+            (lin.jvp(&d).unwrap().x[1] / -9.278761892115402e-6 - 1.).abs() <= 8. * f64::EPSILON
         );
 
         let ds = 0.2;
@@ -1006,7 +1033,7 @@ mod tests {
         let lin = exact_active_block(&grid, 0.02, 0);
         let mut d = lin.zeros();
         d.rows.fill([0.1, 0.2, -0.3, 0.4]);
-        assert!((lin.jvp(&d).unwrap().x[1] / 0.3992884224745608 - 1.).abs() <= 8. * f64::EPSILON);
+        assert!((lin.jvp(&d).unwrap().x[1] / 0.3992884224746174 - 1.).abs() <= 8. * f64::EPSILON);
     }
     #[test]
     fn uncertain_zero_mixed_entry_retries_rationals() {

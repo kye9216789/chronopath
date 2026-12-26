@@ -1,6 +1,6 @@
 use super::{Error, ParamsF64};
 use crate::{
-    barrier::replay_gpu,
+    barrier::{replay_cuda_f64, replay_gpu},
     budget::Budget,
     grid::{Endpoint, Grid},
     interior::{PhaseFailure, Problem},
@@ -986,7 +986,8 @@ impl CudaF64 {
                     _ => return Err(Error::Numerical),
                 }
                 let x = y[4..].to_vec();
-                let (time, residual) = replay_gpu(&grids[i], &x, mus[i]).ok_or(Error::Audit)?;
+                let (time, residual) =
+                    replay_cuda_f64(&grids[i], &x, mus[i]).ok_or(Error::PrecisionLimit)?;
                 if residual > 1e-9
                     || !y[1].is_finite()
                     || !y[2].is_finite()

@@ -777,7 +777,7 @@ impl Grid {
                 if self.constant_row(i, row) {
                     continue;
                 }
-                for slack in [value - b.lower, b.upper - value] {
+                for slack in row.compensated_slacks(x[i], v, self.spans[i])? {
                     if !slack.is_normal() || slack <= 0. {
                         return None;
                     }

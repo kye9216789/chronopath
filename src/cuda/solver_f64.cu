@@ -167,12 +167,46 @@ __device__ double coefficient(double a, double b, double span, Index at, Index k
     return a == 0 ? b : __fma_rn(b,span,signed_a)/span;
 }
 
-__device__ double value(const double *r, double h, double x, double y) {
-    double state = r[1]*(r[4] ? y : x);
-    return r[0] == 0 ? state : __fma_rn(r[0],(y-x)/h,state);
+__device__ double sum_error(double a, double b, double sum) {
+    double t = sum-a;
+    return (a-(sum-t))+(b-t);
 }
 
-__device__ bool assemble(Chain c, double mu, double &seconds, double &residual) {
+struct RowValue {
+    double center, tail, uncertainty;
+
+    __device__ RowValue(const double *r, double span, double x, double y) {
+        double delta = y-x, u = delta/span;
+        double remainder = (__fma_rn(-u,span,delta)+sum_error(y,-x,delta))/span;
+        double state = r[4] ? y : x;
+        double slope = r[0]*u, offset = r[1]*state;
+        double sum = slope+offset;
+        double correction = sum_error(slope,offset,sum)+__fma_rn(r[0],u,-slope)
+                          + __fma_rn(r[1],state,-offset)+r[0]*remainder;
+        center = sum+correction;
+        tail = sum_error(sum,correction,center);
+        uncertainty = 0x1p-99*fmax(fabs(slope),fabs(offset))
+                    + 0x1p-1070*(1+fabs(r[0])+fabs(r[0]/span));
+    }
+
+    __device__ double minus(double bound) const {
+        double d = center-bound;
+        return d+(sum_error(center,-bound,d)+tail);
+    }
+};
+
+struct Slacks {
+    double low, high;
+    __device__ Slacks(const RowValue &v, const double *r)
+        : low(v.minus(r[2])), high(-v.minus(r[3])) {}
+
+    __device__ bool resolved(double uncertainty) const {
+        return low >= minimum && high >= minimum && isfinite(low) && isfinite(high)
+            && uncertainty <= 0x1p-40*fmin(low,high);
+    }
+};
+
+__device__ bool assemble(Chain c, double mu, double &seconds, double &residual, Result &failure) {
     Node *v = c.v;
     seconds = residual = 0;
     for (Index i=0; i<c.n; ++i) {
@@ -205,13 +239,16 @@ __device__ bool assemble(Chain c, double mu, double &seconds, double &residual) 
     for (Index i=0; i+1<c.n; ++i) {
         for (Index j=c.begin(i); j<c.begin(i+1); ++j) {
             const double *r = c.rows+5*j;
-            double y = value(r,c.span(i),v[i].x,v[i+1].x);
-            double l = y-r[2], h = r[3]-y;
-            if (!(l >= minimum && h >= minimum && isfinite(l) && isfinite(h))) return false;
+            RowValue value(r,c.span(i),v[i].x,v[i+1].x);
+            Slacks slack(value,r);
+            if (!slack.resolved(value.uncertainty)) {
+                failure = PrecisionLimit;
+                return false;
+            }
             for (Index side=0; side<2; ++side) {
                 double d[2];
                 for (Index k=0; k<2; ++k) {
-                    d[k] = coefficient(r[0],r[1],c.span(i),Index(r[4]),k)/(side ? h : l);
+                    d[k] = coefficient(r[0],r[1],c.span(i),Index(r[4]),k)/(side ? slack.high : slack.low);
                     if (c.free_node(i+k)) v[i+k].add((side ? mu : -mu)*d[k],mu*d[k]*d[k]);
                 }
                 if (c.free_node(i) && c.free_node(i+1)) v[i].off += mu*d[0]*d[1];
@@ -334,9 +371,9 @@ __device__ bool search(Chain c, double mu, double alpha) {
             const double *r = c.rows+5*j;
             bool strict = true;
             if (!certify(r,c.span(i),v[i].trial,v[i+1].trial,strict) || !strict) return false;
-            double y = value(r,c.span(i),v[i].x,v[i+1].x);
-            double ds = value(r,c.span(i),v[i].trial-v[i].x,v[i+1].trial-v[i+1].x);
-            change -= mu*(log_ratio(ds/(y-r[2]))+log_ratio(-ds/(r[3]-y)));
+            Slacks slack(RowValue(r,c.span(i),v[i].x,v[i+1].x),r);
+            RowValue step(r,c.span(i),v[i].trial-v[i].x,v[i+1].trial-v[i+1].x);
+            change -= mu*(log_ratio(step.center/slack.low)+log_ratio(-step.center/slack.high));
         }
     }
     return isfinite(change) && change <= 1e-4*slope;
@@ -350,7 +387,7 @@ __device__ Result newton(Chain c, double target, double *out) {
         if (iter == 100) mu = target;
         double time, residual;
         Result failure = Numerical;
-        if (assemble(c,mu,time,residual)) {
+        if (assemble(c,mu,time,residual,failure)) {
             if (mu > target && residual <= .05) {
                 mu = fmax(target,.125*mu);
                 continue;
@@ -415,28 +452,20 @@ extern "C" __global__ void forward(double *state, double *output, Params p) {
     }
 }
 
-__device__ double sum_error(double a, double b, double sum) {
-    double t = sum-a;
-    return (a-(sum-t))+(b-t);
-}
-
 struct Mixed {
     double u, state, gap, low, high, span, a, b, barrier;
     Index at;
 
     __device__ Mixed(const double *r, double h, double x, double y, double mu)
         : state(r[4] ? y : x), span(h), a(r[0]), b(r[1]), barrier(mu), at(Index(r[4])) {
-        double delta = y-x;
-        u = delta/h;
-        double remainder = (__fma_rn(-u,h,delta)+sum_error(y,-x,delta))/h;
-        double slope = a*u, offset = b*state, center = slope+offset;
-        double tail = sum_error(slope,offset,center)+__fma_rn(a,u,-slope)
-                    + __fma_rn(b,state,-offset)+a*remainder;
-        double l = (center-r[2])+tail, t = (r[3]-center)-tail;
-        low = l;
-        high = t;
-        double dl = center-r[2], dt = center-r[3];
-        gap = mu*((dl+dt)+(sum_error(center,-r[2],dl)+sum_error(center,-r[3],dt)+2*tail))/l/t;
+        u = (y-x)/h;
+        RowValue value(r,h,x,y);
+        Slacks slack(value,r);
+        low = slack.low;
+        high = slack.high;
+        double dl = value.center-r[2], dt = value.center-r[3];
+        gap = mu*((dl+dt)+(sum_error(value.center,-r[2],dl)
+                +sum_error(value.center,-r[3],dt)+2*value.tail))/low/high;
     }
 
     __device__ double tangent(Index k, const double *d, double opposite) const {

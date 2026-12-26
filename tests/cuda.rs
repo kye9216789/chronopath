@@ -1115,3 +1115,98 @@ fn fp64_equivalent_row_scaling() {
         assert!((v.results[i].as_ref().unwrap().rows[0][3] * scale - reference).abs() < 1e-11);
     }
 }
+
+fn cancellation_residual(x: f64, width: f64, mu: f64) -> f64 {
+    use num_traits::{Signed, ToPrimitive};
+    let mut speed = rational(x.sqrt());
+    let x = rational(x);
+    speed = (&speed + &x / &speed) / rational(2.);
+    let span = rational(0.2);
+    let c = rational(5.) - rational(1.) / &span;
+    let value = &c * &x;
+    let mu = rational(mu);
+    let terms = [
+        -span / (rational(2.) * &x * speed),
+        -&mu / &x,
+        -&mu / (rational(1.) + &x),
+        &mu / (rational(1.) - &x),
+        -&mu * &c / (rational(width) + &value),
+        &mu * &c / (rational(width) - &value),
+    ];
+    let sum: num_rational::BigRational = terms.iter().sum();
+    let scale: num_rational::BigRational = terms.iter().map(Signed::abs).sum();
+    (sum.abs() / scale).to_f64().unwrap()
+}
+
+#[test]
+fn fp64_cancelling_slacks_match_rational_gradient_and_decimal_differences() {
+    let gpu = CudaF64::new().unwrap();
+    let widths = [10., 37., 99., 300.].map(|i| i * 1e-16);
+    let grids = widths.map(|w| {
+        let mut g = Grid::new(&[0., 0.1, 0.6], &[None, Some(0.), Some(1.)]).unwrap();
+        for (a, b, limit) in [(0., 1., 1.), (1., 5., w)] {
+            g.add(
+                0,
+                Left,
+                Row::new(a, b, Bounds::new(-limit, limit).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        g
+    });
+    let direction = Parameters {
+        fixed: vec![0.; 3],
+        rows: vec![[0.; 4], [0., 1., 0., 0.]],
+    };
+    let loss = Profile {
+        x: vec![1., 0., 0.],
+        u: vec![0.; 2],
+        seconds: 0.,
+    };
+    for (mu, decimal_fd) in [
+        (
+            4e-3,
+            [
+                -1522844624004.915,
+                -96005217299.5606,
+                -13281745366.45166,
+                -1444378320.828882,
+            ],
+        ),
+        (
+            1e-3,
+            [
+                -119916478305.2128,
+                -7547534176.945327,
+                -1044054333.120476,
+                -113538420.48148428,
+            ],
+        ),
+        (
+            1e-6,
+            [
+                -130318.15392349307,
+                -8201.087549201136,
+                -1134.4514581353747,
+                -123.36874814968478,
+            ],
+        ),
+    ] {
+        let batch = gpu.solve_f64(&grids, &[mu; 4]).unwrap();
+        let j = batch.jvp_f64(&vec![direction.clone(); 4]).unwrap();
+        let v = batch.vjp_f64(&vec![loss.clone(); 4]).unwrap();
+        for (i, &w) in widths.iter().enumerate() {
+            let p = batch.results()[i].as_ref().unwrap();
+            let residual = cancellation_residual(p.x[0], w, mu);
+            assert!(residual <= 1e-9, "{mu} {w} {residual}");
+            assert!((p.residual - residual).abs() < 1e-14);
+            assert!((p.device_residual - residual).abs() < 1e-14);
+            for d in [
+                j.results[i].as_ref().unwrap().x[0],
+                v.results[i].as_ref().unwrap().rows[1][1],
+            ] {
+                assert!((d / decimal_fd[i] - 1.).abs() < 5e-11, "{mu} {w} {d}");
+            }
+        }
+    }
+}
