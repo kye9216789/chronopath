@@ -1,14 +1,23 @@
-"""First-order CPU JAX transforms with an explicit host callback."""
+"""First-order JAX transforms on CPU PJRT via native XLA FFI.
 
-from functools import lru_cache
-import math
+On macOS with JAX 0.12.2, backend="metal" dispatches the native Metal
+solver from CPU FFI. JAX arrays remain on CPU and require no Metal plugin.
+"""
+
+from types import SimpleNamespace
 import numpy as np
 import jax
 import jax.numpy as jnp
 from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 
-from . import Problem
+from . import Problem, _native
+
+_TARGET = "chronopath_solve_v1"
+jax.ffi.register_ffi_target(
+    _TARGET, _native.ffi_handler(), platform="cpu", api_version=1
+)
+_lower_ffi = jax.ffi.ffi_lowering(_TARGET)
 
 _op = core.Primitive("chronopath_solve")
 _product = core.Primitive("chronopath_product")
@@ -21,38 +30,31 @@ def _shape(p, *args, spec, mode):
 _CAPACITY = 16
 
 
-@lru_cache(maxsize=_CAPACITY)
-def _prepared(spec, count, packed):
-    """Exact primal bytes serve as a replayable token across callback boundaries."""
-    params = np.frombuffer(packed, dtype=spec.dtype).reshape(count, spec.inputs)
-    return spec.prepare(params)
+_prepared = SimpleNamespace(cache_clear=_native.clear_jax_cache)
+
+
+def _attributes(spec, mode):
+    return dict(
+        nodes=np.asarray(spec.nodes, dtype=np.float64),
+        kinds=np.asarray(
+            [("free", "stop", "fixed").index(k) for k in spec.kinds], dtype=np.uint8
+        ),
+        rows=np.asarray(spec.rows, dtype=np.int64).ravel(),
+        options=np.asarray([spec.mu, spec.tolerance], dtype=np.float64),
+        settings=np.asarray(
+            [mode, spec.backend == "metal", spec.iterations], dtype=np.uint64
+        ),
+    )
 
 
 def _call(*args, spec, mode):
     shape = _shape(*args, spec=spec, mode=mode)
-    count = math.prod(shape[:-1])
+    call = jax.ffi.ffi_call(_TARGET, jax.ShapeDtypeStruct(shape, spec.dtype))
+    return call(*args, **_attributes(spec, mode))
 
-    def host(p, *seeds):
-        params = np.asarray(p).reshape(count, spec.inputs)
-        if mode == 0:
-            result = spec.solve(params)
-        else:
-            state = _prepared(spec, count, params.tobytes())
-            if seeds:
-                seed = np.asarray(seeds[0]).reshape(count, seeds[0].shape[-1])
-                result = state.jvp(seed) if mode == 1 else state.vjp(seed)
-            else:
-                result = state.result
-        expected = "Ok" if seeds else "Converged"
-        values = result.values.copy() if mode == 3 else result.values
-        for i, status in enumerate(result.status):
-            if status != expected:
-                values[i] = np.nan
-        return values.reshape(shape)
 
-    return jax.pure_callback(
-        host, jax.ShapeDtypeStruct(shape, spec.dtype), *args, vmap_method="sequential"
-    )
+def _lower(ctx, *args, spec, mode):
+    return _lower_ffi(ctx, *args, **_attributes(spec, mode))
 
 
 def _abstract(p, *args, spec, mode):
@@ -94,9 +96,7 @@ def _higher(*args, **kwargs):
 for primitive in (_op, _product):
     primitive.def_impl(_call)
     primitive.def_abstract_eval(_abstract)
-    mlir.register_lowering(
-        primitive, mlir.lower_fun(_call, multiple_results=False), platform="cpu"
-    )
+    mlir.register_lowering(primitive, _lower, platform="cpu")
     batching.primitive_batchers[primitive] = _batch
 ad.primitive_jvps[_op] = _jvp
 ad.primitive_jvps[_product] = _higher
@@ -109,11 +109,7 @@ def solve(spec, p):
         raise TypeError("expected Problem and a JAX array")
     if p.dtype != spec.dtype:
         raise TypeError("JAX dtype must match the backend, enable x64 for CPU")
-    if (
-        p.ndim not in (1, 2)
-        or p.shape[-1] != spec.inputs
-        or (p.ndim == 2 and not len(p))
-    ):
+    if p.ndim < 1 or p.shape[-1] != spec.inputs or 0 in p.shape[:-1]:
         raise ValueError("invalid parameter layout")
     if jax.default_backend() != "cpu" or (
         not isinstance(p, jax.core.Tracer)

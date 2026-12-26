@@ -1,15 +1,21 @@
+from importlib import import_module
 from dataclasses import replace
 import numpy as np
 import pytest
 
-jax = pytest.importorskip("jax")
-import jax.numpy as jnp
-from chronopath.jax import solve, solve_with_status
 import chronopath as cp
 from test_binding import P, W, SPEC
 
+jax = pytest.importorskip("jax")
+cj = import_module("chronopath.jax")
+jnp = jax.numpy
+solve, solve_with_status = cj.solve, cj.solve_with_status
+
 jax.config.update("jax_enable_x64", True)
-f = lambda p: solve(SPEC, p)
+
+
+def f(p):
+    return solve(SPEC, p)
 
 
 def test_compositions():
@@ -18,7 +24,10 @@ def test_compositions():
     jref = SPEC.jvp(P, np.array(v)).require()
     gref = SPEC.vjp(P, W).require()
     yref = SPEC.solve(P).require()
-    loss = lambda p: f(p) @ w
+
+    def loss(p):
+        return f(p) @ w
+
     for fn in [f, jax.jit(f)]:
         y, j = jax.jvp(fn, (p,), (v,))
         np.testing.assert_array_equal(y, yref)
@@ -33,7 +42,10 @@ def test_compositions():
         jax.jit(jax.grad(lambda x: (jax.vmap(f)(x) @ w).sum())),
     ]:
         np.testing.assert_array_equal(fn(batch), ref)
-    jvp = lambda a: jax.jvp(f, (a,), (v,))[1]
+
+    def jvp(a):
+        return jax.jvp(f, (a,), (v,))[1]
+
     np.testing.assert_array_equal(
         jax.jit(jax.vmap(jvp))(batch),
         SPEC.jvp(np.asarray(batch), np.tile(v, (3, 1))).require(),
@@ -82,7 +94,10 @@ def test_invalid():
     assert np.isnan(g[1]).all() and np.isfinite(g[0]).all()
     np.testing.assert_array_equal(g[0], g[2])
     assert np.isnan(solve(replace(SPEC, iterations=0), p)).all()
-    loose = lambda a: solve(replace(SPEC, tolerance=0.2), a)
+
+    def loose(a):
+        return solve(replace(SPEC, tolerance=0.2), a)
+
     assert (
         np.isfinite(loose(p)).all()
         and np.isnan(jax.grad(lambda a: loose(a)[-1])(p)).all()
@@ -90,7 +105,7 @@ def test_invalid():
 
 
 @pytest.mark.skipif(not cp.has_metal(), reason="CPU wheel")
-def test_metal_callback():
+def test_metal_gradient():
     s = cp.Problem(
         (0.0, 0.5, 1.0),
         ("stop", "free", "stop"),
@@ -133,10 +148,120 @@ def test_independent_scalar_and_nested_batch():
 def test_mask_before_batch_reduction():
     p = jnp.asarray(P)
     batch = jnp.stack([p, p.at[3].set(jnp.nan), p])
-    loss = lambda a: solve(SPEC, a)[-1]
+
+    def loss(a):
+        return solve(SPEC, a)[-1]
+
     values, grads = jax.jit(jax.vmap(jax.value_and_grad(loss)))(batch)
     valid = jnp.isfinite(values) & jnp.isfinite(grads).all(axis=-1)
     assert valid.tolist() == [True, False, True]
     assert jnp.isnan(grads.sum(axis=0)).all()
     safe = jnp.where(valid[:, None], grads, 0).sum(axis=0)
     np.testing.assert_array_equal(safe, 2 * SPEC.vjp(P, np.eye(8)[-1]).require())
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "cpu",
+        pytest.param(
+            "metal", marks=pytest.mark.skipif(not cp.has_metal(), reason="CPU wheel")
+        ),
+    ],
+)
+def test_native_lowering_and_layout(backend):
+    spec = cp.Problem(
+        (0, 0.5, 1), ("stop", "free", "stop"), ((0, False), (1, False)), 0.02, backend
+    )
+    x = jnp.asarray([1.0, 0.0, -1.0, 1.0] * 2, dtype=spec.dtype)
+
+    def forward(p):
+        return solve(spec, p)
+
+    def loss(p):
+        return forward(p)[-1]
+
+    vg = jax.value_and_grad(loss)
+    batch = jnp.tile(x, (6, 1)).at[:, 3].add(jnp.arange(6, dtype=x.dtype) / 128)
+    for fn, arg in [
+        (forward, x),
+        (vg, x),
+        (jax.vmap(vg), batch),
+        (lambda p: jax.jvp(forward, (p,), (p,)), x),
+        (lambda p: jax.vjp(forward, p)[1](jnp.ones(spec.outputs, dtype=x.dtype)), x),
+        (jax.jacfwd(forward), x),
+        (jax.jacrev(forward), x),
+    ]:
+        hlo = jax.jit(fn).lower(arg).as_text()
+        assert "stablehlo.custom_call @chronopath_solve_v1" in hlo
+        assert "callback" not in hlo.lower()
+    nested = batch.reshape(2, 3, -1)
+    got = jax.jit(lambda a: forward(jnp.moveaxis(a, 0, -1)))(
+        jnp.moveaxis(nested, -1, 0)
+    )
+    np.testing.assert_array_equal(
+        got, spec.solve(np.asarray(batch)).require().reshape(2, 3, -1)
+    )
+
+
+def test_exact_cache_keys():
+    cj._prepared.cache_clear()
+    try:
+        variants = [
+            SPEC,
+            replace(SPEC, nodes=(0.0, 0.32, 0.85, 1.5)),
+            replace(SPEC, mu=0.04),
+            replace(SPEC, tolerance=1e-11),
+            replace(SPEC, iterations=99),
+            replace(SPEC, rows=((0, True), (1, True), (2, False))),
+        ]
+        inputs = [(spec, P) for spec in variants]
+        for bits in (0x8000000000000000, 0x7FF8000000000001, 0x7FF8000000000002):
+            p = P.copy()
+            p.view(np.uint64)[3] = bits
+            inputs.append((SPEC, p))
+        inputs.append((SPEC, P[None, :]))
+        for i, (spec, p) in enumerate(inputs, 1):
+            for _ in range(2):
+                y, _ = jax.vjp(lambda a: solve(spec, a), jnp.asarray(p))
+                y.block_until_ready()
+                assert cp._native.stats()["live"] == i
+    finally:
+        cj._prepared.cache_clear()
+    assert cp._native.stats()["live"] == 0
+
+
+def test_reject_invalid_ffi_buffers():
+    call = jax.ffi.ffi_call(
+        cj._TARGET, jax.ShapeDtypeStruct((SPEC.outputs,), SPEC.dtype)
+    )
+    for p, message in [
+        (P[:-1], "shape"),
+        (P.astype("f"), "dtype"),
+        (np.array(1.0), "rank"),
+    ]:
+        with pytest.raises(jax.errors.JaxRuntimeError, match=message):
+            call(jnp.asarray(p), **cj._attributes(SPEC, 0)).block_until_ready()
+    with pytest.raises(jax.errors.JaxRuntimeError, match="attributes"):
+        call(jnp.asarray(P)).block_until_ready()
+
+
+@pytest.mark.skipif(not cp.has_metal(), reason="CPU wheel")
+def test_metal_forward_range_preserves_representable_product():
+    spec = cp.Problem(
+        (0, 2.0**-101, 0.5),
+        ("stop", "free", "stop"),
+        ((0, True), (1, False)),
+        float(np.float32(0.02)),
+        "metal",
+    )
+    p = np.array([[0, 1, -b, b, 1, 0, -b, b] for b in (2**29, 2**30, 2**29)], dtype="f")
+    ref = spec.prepare(p)
+    assert ref.result.status == ("Converged", "Range", "Converged")
+
+    def push(x):
+        return jax.jvp(lambda a: solve(spec, a), (x,), (x,))
+
+    y, tangent = jax.jit(push)(jnp.asarray(p))
+    np.testing.assert_array_equal(y, ref.result.values)
+    np.testing.assert_array_equal(tangent, ref.jvp(p).require())

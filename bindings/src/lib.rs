@@ -1,3 +1,5 @@
+mod ffi;
+
 use chronopath::{
     barrier::{
         Options,
@@ -62,6 +64,36 @@ struct Layout {
     moving: Vec<usize>,
 }
 impl Layout {
+    fn new(
+        nodes: Vec<f64>,
+        kinds: Vec<u8>,
+        rows: Vec<(usize, bool)>,
+    ) -> Result<Self, &'static str> {
+        let moving: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &k)| (k == 2).then_some(i))
+            .collect();
+        let n = nodes.len();
+        if n < 2
+            || kinds.len() != n
+            || kinds.iter().any(|&k| k > 2)
+            || rows.iter().any(|r| r.0 >= n - 1)
+            || rows.windows(2).any(|w| w[0].0 > w[1].0)
+        {
+            return Err("invalid batch layout");
+        }
+        Ok(Self {
+            nodes,
+            kinds,
+            rows,
+            moving,
+        })
+    }
+    fn inputs(&self) -> usize {
+        self.moving.len() + 4 * self.rows.len()
+    }
+
     fn build(&self, p: &[f64]) -> Result<Grid, chronopath::Error> {
         let mut fixed: Vec<_> = self
             .kinds
@@ -204,25 +236,93 @@ impl Prepared {
     fn product(&self, py: Python<'_>, mode: u8, args: Vec<Vec<f64>>) -> PyResult<Vec<Lane>> {
         let l = &self.layout;
         let width = match mode {
-            1 => l.moving.len() + 4 * l.rows.len(),
+            1 => l.inputs(),
             2 => 2 * l.nodes.len(),
             _ => return Err(PyValueError::new_err("invalid product")),
         };
         if args.len() != self.count || args.iter().any(|v| v.len() != width) {
             return Err(PyValueError::new_err("invalid batch layout"));
         }
-        py.detach(|| match &self.state {
+        py.detach(|| self.products(mode, &args))
+            .map_err(PyRuntimeError::new_err)
+    }
+}
+
+impl Prepared {
+    fn compute(
+        l: Layout,
+        params: &[Vec<f64>],
+        op: Options,
+        metal: bool,
+        target: Option<f64>,
+        scale_mu: bool,
+    ) -> Result<(Vec<Lane>, Self), String> {
+        let count = params.len();
+        let (lanes, state) = {
+            let grids: Vec<_> = params.iter().map(|p| l.build(p)).collect();
+            if metal {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                {
+                    device(&l, grids, op.mu, target, scale_mu)?
+                }
+                #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                return Err("Metal not compiled".into());
+            } else {
+                let (lanes, states) = grids
+                    .into_iter()
+                    .map(|grid| {
+                        let result = grid.map_err(failed).and_then(|g| {
+                            let mut options = op;
+                            if let Some(t) = target.filter(|_| scale_mu) {
+                                options.mu = g.budget_mu(t).map_err(failed)?;
+                            }
+                            CPU_SOLVES.fetch_add(1, Relaxed);
+                            Ok(g.prepare(options))
+                        });
+                        match result {
+                            Ok(Ok(solved)) => {
+                                let audit = target.map(|t| solved.assess(t));
+                                (
+                                    l.cpu_forward(solved.solution(), audit),
+                                    Ok(CpuLane {
+                                        solved,
+                                        linear: OnceLock::new(),
+                                    }),
+                                )
+                            }
+                            Ok(Err(e)) => (failed(e), Err(failed(implicit::Error::Forward(e)))),
+                            Err(error) => (error.clone(), Err(error)),
+                        }
+                    })
+                    .unzip();
+                (lanes, State::Cpu(states))
+            }
+        };
+        LIVE.fetch_add(1, Relaxed);
+        Ok((
+            lanes,
+            Prepared {
+                layout: l,
+                count,
+                state,
+            },
+        ))
+    }
+
+    fn products(&self, mode: u8, args: &[Vec<f64>]) -> Result<Vec<Lane>, String> {
+        let l = &self.layout;
+        match &self.state {
             State::Cpu(lanes) => Ok(lanes
                 .iter()
-                .zip(&args)
+                .zip(args)
                 .map(|(lane, arg)| match lane {
                     Ok(cpu) => l.product(cpu, mode, arg),
                     Err(e) => e.clone(),
                 })
                 .collect()),
             #[cfg(all(feature = "metal", target_os = "macos"))]
-            State::Metal(device) => device.product(l, mode, &args),
-        })
+            State::Metal(device) => device.product(l, mode, args),
+        }
     }
 }
 
@@ -234,13 +334,13 @@ struct DeviceBatch {
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-fn metal_error(e: chronopath::metal::Error) -> PyErr {
-    PyRuntimeError::new_err(format!("Metal {e:?}"))
+fn metal_error(e: chronopath::metal::Error) -> String {
+    format!("Metal {e:?}")
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 impl DeviceBatch {
-    fn product(&self, l: &Layout, mode: u8, args: &[Vec<f64>]) -> PyResult<Vec<Lane>> {
+    fn product(&self, l: &Layout, mode: u8, args: &[Vec<f64>]) -> Result<Vec<Lane>, String> {
         let mut out = self.failures.clone();
         let Some(batch) = &self.batch else {
             return Ok(out);
@@ -302,14 +402,12 @@ fn device(
     mu: f64,
     target: Option<f64>,
     scale_mu: bool,
-) -> PyResult<(Vec<Lane>, State)> {
+) -> Result<(Vec<Lane>, State), String> {
     use chronopath::metal::Metal;
     use std::sync::Mutex;
     static ENGINE: Mutex<Option<Metal>> = Mutex::new(None);
     let gpu = {
-        let mut engine = ENGINE
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("Metal init poisoned"))?;
+        let mut engine = ENGINE.lock().map_err(|_| "Metal init poisoned")?;
         if engine.is_none() {
             *engine = Some(Metal::new().map_err(metal_error)?);
             METAL_INITS.fetch_add(1, Relaxed);
@@ -392,29 +490,13 @@ mod _native {
         target: Option<f64>,
         scale_mu: bool,
     ) -> PyResult<(Vec<Lane>, Prepared)> {
-        let moving: Vec<_> = kinds
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &k)| (k == 2).then_some(i))
-            .collect();
-        let n = nodes.len();
-        let width = moving.len() + 4 * rows.len();
-        if n < 2
-            || kinds.len() != n
-            || kinds.iter().any(|&k| k > 2)
-            || rows.iter().any(|r| r.0 >= n - 1)
-            || rows.windows(2).any(|w| w[0].0 > w[1].0)
-            || params.is_empty()
-            || params.iter().any(|p| p.len() != width)
-        {
+        let l = Layout::new(nodes, kinds, rows).map_err(PyValueError::new_err)?;
+        if params.is_empty() || params.iter().any(|p| p.len() != l.inputs()) {
             return Err(PyValueError::new_err("invalid batch layout"));
         }
-        let l = Layout {
-            nodes,
-            kinds,
-            rows,
-            moving,
-        };
+        if metal && (options.1 != 1e-9 || options.2 != 100) {
+            return Err(PyValueError::new_err("Metal uses fixed solver settings"));
+        }
         let op = Options {
             mu: options.0,
             tolerance: options.1,
@@ -426,56 +508,23 @@ mod _native {
         {
             return Err(PyValueError::new_err("invalid solve budget"));
         }
-        let count = params.len();
-        let (lanes, state) = py.detach(|| {
-            let grids: Vec<_> = params.iter().map(|p| l.build(p)).collect();
-            if metal {
-                if options.1 != 1e-9 || options.2 != 100 {
-                    return Err(PyValueError::new_err("Metal uses fixed solver settings"));
-                }
-                #[cfg(all(feature = "metal", target_os = "macos"))]
-                return device(&l, grids, op.mu, target, scale_mu);
-                #[cfg(not(all(feature = "metal", target_os = "macos")))]
-                return Err(PyRuntimeError::new_err("Metal not compiled"));
-            }
-            let (lanes, states) = grids
-                .into_iter()
-                .map(|grid| {
-                    let result = grid.map_err(failed).and_then(|g| {
-                        let mut options = op;
-                        if let Some(t) = target.filter(|_| scale_mu) {
-                            options.mu = g.budget_mu(t).map_err(failed)?;
-                        }
-                        CPU_SOLVES.fetch_add(1, Relaxed);
-                        Ok(g.prepare(options))
-                    });
-                    match result {
-                        Ok(Ok(solved)) => {
-                            let audit = target.map(|t| solved.assess(t));
-                            (
-                                l.cpu_forward(solved.solution(), audit),
-                                Ok(CpuLane {
-                                    solved,
-                                    linear: OnceLock::new(),
-                                }),
-                            )
-                        }
-                        Ok(Err(e)) => (failed(e), Err(failed(implicit::Error::Forward(e)))),
-                        Err(error) => (error.clone(), Err(error)),
-                    }
-                })
-                .unzip();
-            Ok((lanes, State::Cpu(states)))
-        })?;
-        LIVE.fetch_add(1, Relaxed);
-        Ok((
-            lanes,
-            Prepared {
-                layout: l,
-                count,
-                state,
-            },
-        ))
+        py.detach(|| Prepared::compute(l, &params, op, metal, target, scale_mu))
+            .map_err(PyRuntimeError::new_err)
+    }
+
+    #[pyfunction]
+    fn ffi_handler(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        unsafe {
+            Bound::from_owned_ptr_or_err(
+                py,
+                pyo3::ffi::PyCapsule_New(ffi::handler as *mut _, std::ptr::null(), None),
+            )
+        }
+    }
+
+    #[pyfunction]
+    fn clear_jax_cache() {
+        ffi::clear_cache();
     }
 
     #[pyfunction]
