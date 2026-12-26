@@ -188,8 +188,8 @@ impl Grid {
                 if self.fixed[i + k].is_none() && v[1 - k] > 0. && self.fixed[i + 1 - k].is_some() {
                     let mixed = g / v[1 - k] / sum;
                     cross[i][k] = checked(cost.map_or(mixed, |c| {
-                        let [a, b, _, _, _] = c.stages[i];
-                        c.time_weight * mixed + (b - a / span) / span
+                        let (_, [_, cross, _]) = stage_terms(c.stages[i], span, x[0], x[1]);
+                        c.time_weight.mul_add(mixed, cross)
                     }))?;
                 }
             }
@@ -346,6 +346,80 @@ impl Compensated {
         (self.hi.is_normal() && self.lo.abs() + self.error <= 4. * f64::EPSILON * self.hi.abs())
             .then_some(self.hi)
     }
+}
+
+impl QuadraticCost {
+    pub(crate) fn objective(&self, x: &[f64], spans: &[f64], seconds: f64) -> f64 {
+        let f = Compensated::of;
+        let mut sum = f(self.time_weight).mul(f(seconds));
+        for (i, r) in self.stages.iter().enumerate() {
+            let [a, b, c, d, e] = r.map(f);
+            let z = f(x[i]);
+            let u = f(x[i + 1]).add(z.neg()).div(f(spans[i]));
+            let quadratic = a
+                .mul(u)
+                .add(b.mul(z))
+                .mul(u)
+                .add(b.mul(u).add(c.mul(z)).mul(z));
+            sum = sum.add(quadratic.mul(f(0.5))).add(d.mul(u)).add(e.mul(z));
+        }
+        sum.certified().unwrap_or_else(|| {
+            let mut exact = q(self.time_weight) * q(seconds);
+            for (i, r) in self.stages.iter().enumerate() {
+                let [a, b, c, d, e] = r.map(q);
+                let z = q(x[i]);
+                let u = (q(x[i + 1]) - &z) / q(spans[i]);
+                exact += (&a * &u * &u + &c * &z * &z) * q(0.5) + b * &u * &z + d * u + e * z;
+            }
+            number(&exact).unwrap_or(f64::NAN)
+        })
+    }
+}
+
+pub(super) fn stage_terms(r: [f64; 5], h: f64, x: f64, y: f64) -> ([f64; 2], [f64; 3]) {
+    if r == [0.; 5] {
+        return ([0.; 2], [0.; 3]);
+    }
+    let f = Compensated::of;
+    let [a, b, c, d, e] = r.map(f);
+    let span = f(h);
+    let delta = f(y).add(f(x).neg());
+    let bx = b.mul(span).add(a.neg());
+    let cx = c.mul(span).add(b.neg());
+    let linear = e.mul(span).add(d.neg());
+    let scale = |v: Compensated| v.div(span).div(span);
+    let left = scale(
+        bx.mul(delta)
+            .add(cx.mul(f(x)).mul(span))
+            .add(linear.mul(span)),
+    );
+    let right = scale(a.mul(delta).add(b.mul(f(x)).add(d).mul(span)));
+    let diag = scale(cx.mul(span).add(bx.neg()));
+    let values = [left, right, diag, scale(bx), scale(a)];
+    let mut result = [0.; 5];
+    for (i, v) in values.into_iter().enumerate() {
+        if let Some(rounded) = v.certified() {
+            result[i] = rounded;
+        } else {
+            return exact_stage_terms(r, h, x, y);
+        }
+    }
+    let [l, r, ll, lr, rr] = result;
+    ([l, r], [ll, lr, rr])
+}
+
+#[cold]
+fn exact_stage_terms(r: [f64; 5], h: f64, x: f64, y: f64) -> ([f64; 2], [f64; 3]) {
+    let [a, b, c, d, e] = r.map(q);
+    let (h, x) = (q(h), q(x));
+    let u = (q(y) - &x) / &h;
+    let right = (&a * &u + &b * &x + d) / &h;
+    let left = &b * u + &c * x + e - &right;
+    let rr = a / &h / &h;
+    let lr = b / &h - &rr;
+    let ll = c - &lr - &lr - &rr;
+    let rounded = |v| number(&v).unwrap_or(f64::NAN);
+    ([left, right].map(rounded), [ll, lr, rr].map(rounded))
 }
 
 impl Adjacent {
@@ -653,8 +727,11 @@ impl OwnedLinearization {
                 return Err(Error::Domain);
             }
             let weight = checked(c.time_weight)?;
+            for &value in c.stages.as_flattened() {
+                checked(value)?;
+            }
             for (i, &r) in c.stages.iter().enumerate() {
-                let g = stage_gradient(r, self.spans[i], self.p.x[i], self.p.x[i + 1]);
+                let (g, _) = stage_terms(r, self.spans[i], self.p.x[i], self.p.x[i + 1]);
                 for k in 0..2 {
                     if self.fixed[i + k].is_none() {
                         rhs[i + k] = rhs[i + k] - Wide::of(checked(g[k])?);
@@ -762,8 +839,16 @@ impl OwnedLinearization {
                 let u = (self.p.x[i + 1] - x) / h;
                 let a = (lambda[i] - lambda[i + 1]) / h;
                 let b = Wide::default() - lambda[i];
+                let mut mixed = a * x + b * u;
+                if mixed.loses_bits(a * x, CANCELLATION_BITS) {
+                    let left = q(export(&[lambda[i]])?[0]);
+                    let right = q(export(&[lambda[i + 1]])?[0]);
+                    let exact =
+                        ((&left - right) * q(x) - left * (q(self.p.x[i + 1]) - q(x))) / q(h);
+                    mixed = Wide::of(number(&exact).map_err(|_| Error::Range)?);
+                }
                 let mut row = [0.; 5];
-                for (v, w) in row.iter_mut().zip([a * u, a * x + b * u, b * x, a, b]) {
+                for (v, w) in row.iter_mut().zip([a * u, mixed, b * x, a, b]) {
                     *v = export(&[w])?[0];
                 }
                 c.stages.push(row);

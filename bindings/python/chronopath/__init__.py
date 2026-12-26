@@ -118,11 +118,14 @@ class Problem:
         return a[None, :] if a.ndim == 1 else a
 
     def _prepare(self, p, budget=None, scale_mu=False):
-        if self.quadratic and budget is not None:
-            raise ValueError("time budget requires the minimum-time objective")
         if budget is not None and not _positive(budget):
             raise ValueError("budget must be positive and finite")
         a = self._array(p, self.inputs)
+        if self.quadratic and budget is not None:
+            costs = a[:, -self.cost_inputs:]
+            identity = (costs[:, 0] == 1) & (costs[:, 1:] == 0).all(axis=1)
+            if not identity.any():
+                raise ValueError("time budget requires the minimum-time objective")
         if self.backend == "cuda" and not has_cuda():
             raise RuntimeError("CUDA unavailable, check the driver, device and NVRTC")
         backend = ("cpu", "metal", "cuda").index(self.backend)

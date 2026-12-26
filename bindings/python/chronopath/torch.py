@@ -21,20 +21,36 @@ def _host(tensor):
     return tensor.detach().resolve_neg().cpu().numpy().copy()
 
 
+def _checked_cast(values, dtype, valid, strict):
+    if values.dtype == dtype:
+        return values, valid
+    with np.errstate(over="ignore"):
+        values = values.astype(dtype)
+    overflow = valid & ~np.isfinite(values).all(axis=-1)
+    if strict and overflow.any():
+        raise RuntimeError("ChronoPath output exceeds float32 range")
+    return values, np.asarray(valid & ~overflow)
+
+
 class _Solve(torch.autograd.Function):
     @staticmethod
     def forward(ctx, p, spec, strict):
-        params = _host(p)
+        source = _host(p)
+        params = source.astype(np.float64, copy=False) if spec.backend == "cpu" else source
         params.setflags(write=False)
         prepared = spec.prepare(params)
         result = prepared.result
         if strict:
             result.require()
         valid = np.array([s == "Converged" for s in result.status]).reshape(p.shape[:-1])
-        values = np.where(valid[..., None], result.values, np.nan)
+        values, valid = _checked_cast(result.values, source.dtype, valid, strict)
+        values = np.where(valid[..., None], values, np.nan)
         mask = torch.from_numpy(valid).to(p.device)
         ctx.mark_non_differentiable(mask)
         ctx.save_for_backward(p)
+        ctx.save_for_forward(p)
+        ctx.dtype = source.dtype
+        ctx.strict = strict
         ctx.params = params if ctx.needs_input_grad[0] else None
         ctx.state = prepared
         ctx.valid = valid.copy()
@@ -42,21 +58,29 @@ class _Solve(torch.autograd.Function):
 
     @staticmethod
     def jvp(ctx, tangent, _spec, _strict):
-        return torch.from_numpy(ctx.state.jvp(_host(tangent)).values).to(tangent.device), None
+        p, = ctx.saved_tensors
+        if tangent.dtype != p.dtype or tangent.device != p.device:
+            raise TypeError("tangent dtype and device must match the primal")
+        seed = _host(tangent).astype(ctx.state.result.values.dtype, copy=False)
+        result = ctx.state.jvp(seed)
+        values, valid = _checked_cast(result.values, ctx.dtype, ctx.valid, ctx.strict)
+        j = torch.from_numpy(np.where(valid[..., None], values, np.nan)).to(p.device)
+        return _cuda.first_order(j, p, tangent), None
 
     @staticmethod
     def backward(ctx, grad, _mask):
         if torch.is_grad_enabled():
             raise RuntimeError("ChronoPath supports first-order backward only")
         p, = ctx.saved_tensors
-        loss = _host(grad)
+        loss = _host(grad).astype(ctx.state.result.values.dtype, copy=False)
         if np.any((~ctx.valid[..., None]) & (loss != 0)):
             raise RuntimeError("nonzero cotangent on failed lane")
         result = ctx.state.vjp(loss)
         for i, (ok, status) in enumerate(zip(ctx.valid.flat, result.status)):
             if ok and status != "Ok":
                 raise RuntimeError(f"ChronoPath backward lane {i}: {status}")
-        values = np.where(ctx.valid[..., None], result.values, 0.)
+        values, _ = _checked_cast(result.values, ctx.dtype, ctx.valid, True)
+        values = np.where(ctx.valid[..., None], values, 0.)
         return torch.from_numpy(values).to(p.device), None, None
 
 
@@ -75,8 +99,15 @@ def _dispatch(spec, p, strict, audit):
         if p.dtype not in (torch.float32, torch.float64):
             raise TypeError("CUDA requires float32 or float64")
     elif spec.quadratic and p.dtype == torch.float32:
-        y, mask = _Solve.apply(p.double(), spec, strict)
-        return y.float(), mask
+        values, mask = _Solve.apply(p, spec, strict)
+        if not strict:
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(values)
+            if tangent is not None:
+                mask = mask & torch.isfinite(tangent).all(dim=-1)
+                values = torch.autograd.forward_ad.make_dual(
+                    primal.masked_fill(~mask[..., None], torch.nan), tangent
+                )
+        return values, mask
     elif p.dtype != (torch.float64 if spec.backend == "cpu" else torch.float32):
         raise TypeError("tensor dtype must match the selected backend")
     if p.is_cuda:

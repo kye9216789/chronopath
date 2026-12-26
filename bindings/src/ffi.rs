@@ -337,9 +337,22 @@ impl FramePrefix {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        let products;
+        let mut products;
         let lanes = if let Some(seed) = seed {
-            products = state.products(mode as u8, &unpack(seed, count, single))?;
+            let directions = unpack(seed, count, single);
+            products = state.products(mode as u8, &directions)?;
+            if !metal && mode == 2 {
+                for ((lane, primal), seed) in products.iter_mut().zip(forward).zip(&directions) {
+                    if primal.0 != "Converged" && seed.iter().all(|v| *v == 0.) {
+                        *lane = (
+                            "Ok".into(),
+                            vec![0.; inputs],
+                            Default::default(),
+                            "Unrequested".into(),
+                        );
+                    }
+                }
+            }
             &products
         } else {
             forward

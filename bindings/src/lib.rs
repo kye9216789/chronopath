@@ -351,11 +351,14 @@ impl Prepared {
                     .map(|(grid, p)| {
                         let result = grid.map_err(failed).and_then(|g| {
                             let mut options = op;
-                            if let Some(t) = target.filter(|_| scale_mu) {
+                            let cost = l.cost(p);
+                            if let Some(t) = target.filter(|_| {
+                                scale_mu && cost.as_ref().is_none_or(|c| c.is_minimum_time())
+                            }) {
                                 options.mu = g.budget_mu(t).map_err(failed)?;
                             }
                             CPU_SOLVES.fetch_add(1, Relaxed);
-                            Ok(g.prepare_with_cost(options, l.cost(p)))
+                            Ok(g.prepare_with_cost(options, cost))
                         });
                         match result {
                             Ok(Ok(solved)) => {
@@ -389,7 +392,7 @@ impl Prepared {
 
     fn products(&self, mode: u8, args: &[Vec<f64>]) -> Result<Vec<Lane>, String> {
         let l = &self.layout;
-        let mut results: Vec<Lane> = match &self.state {
+        let results: Vec<Lane> = match &self.state {
             State::Cpu(lanes) => lanes
                 .iter()
                 .zip(args)
@@ -404,18 +407,6 @@ impl Prepared {
             ))]
             State::Device(device) => device.product(l, mode, args)?,
         };
-        if l.quadratic && mode == 2 {
-            for (lane, seed) in results.iter_mut().zip(args) {
-                if lane.0 != "Ok" && seed.iter().all(|v| *v == 0.) {
-                    *lane = (
-                        "Ok".into(),
-                        vec![0.; l.inputs()],
-                        BTreeMap::new(),
-                        "Unrequested".into(),
-                    );
-                }
-            }
-        }
         Ok(results)
     }
 }
@@ -610,7 +601,14 @@ fn device(
     let mus = if let Some(t) = target.filter(|_| scale_mu) {
         inputs
             .iter()
-            .map(|g| g.budget_mu(t).unwrap_or(0.))
+            .zip(valid)
+            .map(|(g, &i)| {
+                if l.cost(&_params[i]).is_some_and(|c| !c.is_minimum_time()) {
+                    mu
+                } else {
+                    g.budget_mu(t).unwrap_or(0.)
+                }
+            })
             .collect()
     } else {
         vec![mu; inputs.len()]
@@ -1135,9 +1133,7 @@ mod _native {
     ) -> PyResult<(Vec<Lane>, Prepared)> {
         let mut l = Layout::new(nodes, kinds, rows).map_err(PyValueError::new_err)?;
         l.quadratic = matches!(backend, 4 | 6 | 7);
-        if l.quadratic && target.is_some() {
-            return Err(PyValueError::new_err("time budget requires minimum time"));
-        }
+
         let backend = if l.quadratic { backend - 4 } else { backend };
         if params.is_empty() || params.iter().any(|p| p.len() != l.inputs()) {
             return Err(PyValueError::new_err("invalid batch layout"));

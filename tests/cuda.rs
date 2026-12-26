@@ -1640,3 +1640,53 @@ fn quadratic_cost_and_time_certificate() {
         }
     }
 }
+
+#[test]
+fn cost_tangent_round_trip_and_constant_shift() {
+    use chronopath::barrier::{QuadraticCost, implicit::Parameters};
+    let mut g = Grid::new(&[0., 0.5, 1.], &[Some(1.), None, Some(1.)]).unwrap();
+    for i in 0..2 {
+        g.add(
+            i,
+            Left,
+            Row::new(1., 0., Bounds::new(-3., 3.).unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+    let stage = |s| [s, s, s, 0., -1.];
+    let primal = |s| QuadraticCost {
+        time_weight: 0.,
+        stages: vec![[1., 0., 0., 0., 0.], stage(s)],
+    };
+    let grids = [g];
+    let gpu = Cuda::new().unwrap();
+    let batch = gpu
+        .solve_with_cost(&grids, &[0.0625], Some(&[primal(0.)]))
+        .unwrap();
+    let d = [Parameters {
+        fixed: vec![0.; 3],
+        rows: vec![[0.; 4]; 2],
+    }];
+    let derivative = |stages| {
+        let costs = [QuadraticCost {
+            time_weight: 0.,
+            stages,
+        }];
+        batch
+            .jvp_with_cost(&d, Some(&costs))
+            .unwrap()
+            .results
+            .pop()
+            .unwrap()
+    };
+    let delta = 2f64.powi(-25);
+    let offset = |k| vec![[0., 0., 0., k, 0.], [0., 0., 0., k + delta, 0.]];
+    assert!((derivative(offset(0.)).unwrap().x[1] - delta * 128. / 135.).abs() < 1e-14);
+    assert!(matches!(derivative(offset(1.)), Err(Error::Unsupported)));
+    let s = 2f64.powi(26);
+    assert!((derivative(vec![[0.; 5], stage(s)]).unwrap().x[1] - 128. / 135.).abs() < 1e-6);
+    let shifted = gpu
+        .solve_with_cost(&grids, &[0.0625], Some(&[primal(s)]))
+        .unwrap();
+    assert!((shifted.results()[0].as_ref().unwrap().x[1] - 2.).abs() < 1e-6);
+}

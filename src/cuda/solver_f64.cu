@@ -203,6 +203,50 @@ __device__ double sum_error(double a, double b, double sum) {
     return (a-(sum-t))+(b-t);
 }
 
+struct CostNumber {
+    double hi, lo, error;
+    __device__ CostNumber(double h,double l=0,double e=0):hi(h),lo(l),error(e){}
+    __device__ CostNumber add(CostNumber b) const {
+        double s=hi+b.hi, r=sum_error(hi,b.hi,s);
+        double t=r+(lo+b.lo), v=s+t;
+        return {v,sum_error(s,t,v),error+b.error+0x1p-49*(fabs(r)+fabs(lo)+fabs(b.lo))};
+    }
+    __device__ CostNumber times(double b) const {
+        double p=hi*b,r=__fma_rn(hi,b,-p),t=lo*b;
+        double c=r+t,v=p+c;
+        return {v,sum_error(p,c,v),error*fabs(b)+0x1p-49*(fabs(r)+fabs(t))};
+    }
+    __device__ CostNumber divide(double h) const {
+        double v=hi/h,r=__fma_rn(-v,h,hi),t=(r+lo)/h;
+        return {v+t,sum_error(v,t,v+t),(error+0x1p-49*(fabs(r)+fabs(lo)))/h};
+    }
+    __device__ double value() const {
+        return isfinite(hi) && isfinite(error) && error<=0x1p-42*fabs(hi) ? hi : nan("");
+    }
+};
+
+struct StageCost {
+    CostNumber d,e,linear;
+    double h,a,b,cu;
+    __device__ StageCost(const double *q,double span)
+        : d(CostNumber(q[1]).times(span).add(-q[0])),
+          e(CostNumber(q[2]).times(span).add(-q[1])),
+          linear(CostNumber(q[4]).times(span).add(-q[3])),
+          h(span),a(q[0]),b(q[1]),cu(q[3]) {}
+    __device__ double ll() const {
+        return e.times(h).add(d.times(-1)).divide(h).divide(h).value();
+    }
+    __device__ double lr() const {return d.divide(h).divide(h).value();}
+    __device__ double left(double x,double y) const {
+        double delta=y-x;
+        return d.times(delta).add(d.times(sum_error(y,-x,delta))).divide(h)
+            .add(e.times(x)).add(linear).divide(h).value();
+    }
+    __device__ double right(double x,double y) const {
+        return CostNumber(y).add(-x).times(a).divide(h).add(CostNumber(b).times(x)).add(cu).divide(h).value();
+    }
+};
+
 struct RowValue {
     double center, tail, uncertainty;
 
@@ -271,14 +315,18 @@ __device__ bool assemble(Chain c, double mu, double &seconds, double &residual, 
             }
         }
         if (c.cost) {
-            const double *q=c.cost+1+5*i;
-            double h=c.span(i),x=v[i].x,u=(v[i+1].x-x)/h;
-            double g=(q[0]*u+q[1]*x+q[3])/h;
-            double a=q[0]/h/h,b=q[1]/h;
-            if (c.free_node(i)) v[i].add(q[1]*u+q[2]*x+q[4]-g,a-2*b+q[2]);
-            if (c.free_node(i+1)) v[i+1].add(g,a);
-            if (c.free_node(i) && c.free_node(i+1)) v[i].off+=b-a;
-            else v[i].cross+=b-a;
+            StageCost q(c.cost+1+5*i,c.span(i));
+            double x=v[i].x,y=v[i+1].x;
+            if (c.free_node(i)) v[i].add(q.left(x,y),q.ll());
+            if (c.free_node(i+1)) v[i+1].add(q.right(x,y),q.a/q.h/q.h);
+            double mixed=q.lr();
+            if (c.free_node(i) && c.free_node(i+1)) v[i].off+=mixed;
+            else v[i].cross+=mixed;
+            if (!isfinite(v[i].g) || !isfinite(v[i+1].g) || !isfinite(mixed)
+                || !isfinite(v[i].diag) || !isfinite(v[i+1].diag)) {
+                failure=PrecisionLimit;
+                return false;
+            }
         }
     }
     for (Index i=0; i+1<c.n; ++i) {
@@ -417,10 +465,11 @@ __device__ bool search(Chain c, double mu, double alpha) {
         }
         change -= (c.cost?c.cost[0]:1.)*(c.span(i)/old*(delta/next));
         if (c.cost) {
-            const double *q=c.cost+1+5*i;
-            double dx=v[i].trial-v[i].x,du=((v[i+1].trial-v[i+1].x)-dx)/c.span(i);
-            double x=v[i].x+.5*dx,u=(v[i+1].x-v[i].x)/c.span(i)+.5*du;
-            change+=du*(q[0]*u+q[1]*x+q[3])+dx*(q[1]*u+q[2]*x+q[4]);
+            StageCost q(c.cost+1+5*i,c.span(i));
+            double dx=v[i].trial-v[i].x,dy=v[i+1].trial-v[i+1].x;
+            double x=v[i].x+.5*dx,y=v[i+1].x+.5*dy;
+            if (dx) change=__fma_rn(dx,q.left(x,y),change);
+            if (dy) change=__fma_rn(dy,q.right(x,y),change);
         }
     }
     for (Index i=0; i<c.n; ++i)
@@ -592,11 +641,14 @@ __device__ bool product(Chain c, double mu, double *d, double *loss, bool revers
             double h=c.span(i),x=v[i].x,u=(v[i+1].x-x)/h;
             if (reverse) {
                 double a=(v[i].step-v[i+1].step)/h,b=-v[i].step;
-                q[0]=a*u; q[1]=a*x+b*u; q[2]=b*x; q[3]=a; q[4]=b;
+                q[0]=a*u;
+                q[1]=CostNumber(v[i].step).add(-v[i+1].step).times(x)
+                    .add(CostNumber(v[i+1].x).add(-x).times(b)).divide(h).value();
+                q[2]=b*x; q[3]=a; q[4]=b;
             } else {
-                double g=(q[0]*u+q[1]*x+q[3])/h;
-                if (c.free_node(i)) v[i].rhs-=q[1]*u+q[2]*x+q[4]-g;
-                if (c.free_node(i+1)) v[i+1].rhs-=g;
+                StageCost seed(q,h);
+                if (c.free_node(i)) v[i].rhs-=seed.left(x,v[i+1].x);
+                if (c.free_node(i+1)) v[i+1].rhs-=seed.right(x,v[i+1].x);
             }
         }
     }

@@ -597,7 +597,7 @@ impl Cuda {
                 }
                 let profile = Forward {
                     objective,
-                    custom: cost.is_some(),
+                    custom: cost.is_some_and(|c| !c[i].is_minimum_time()),
                     mu: mus[i],
                     x,
                     seconds,
@@ -744,6 +744,9 @@ impl OwnedBatch {
                         .zip(std::iter::once(&c.time_weight).chain(c.stages.as_flattened()))
                     {
                         *dst = fp(v)?;
+                        if f64::from(*dst) != v {
+                            return Err(Error::Unsupported);
+                        }
                         ordinary &= ordinary_seed(*dst);
                     }
                 }
@@ -1139,7 +1142,7 @@ impl CudaF64 {
                 }
                 Ok(Forward {
                     objective,
-                    custom: cost.is_some(),
+                    custom: cost.is_some_and(|c| !c[i].is_minimum_time()),
                     mu: mus[i],
                     x,
                     seconds: y[1],

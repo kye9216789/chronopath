@@ -321,3 +321,225 @@ def test_transforms(device, dtype):
                 jax.numpy.asarray(batch)
             )
             assert np.isfinite(grad).all() and not np.any(grad[1:])
+
+
+def cancellation_case(device, dtype):
+    spec = cp.Problem(
+        (0, 0.5, 1),
+        ("fixed", "free", "fixed"),
+        ((0, False), (1, False)),
+        0.0625,
+        backend=device,
+        quadratic=True,
+    )
+    p = np.array(
+        [1, 1, 1, 0, -3, 3, 1, 0, -3, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, -1], dtype
+    )
+    seed = np.zeros_like(p)
+    seed[16:19] = 2 ** (26 if dtype == np.float32 else 55)
+    seed[-1] = -1
+    shifted = p.copy()
+    shifted[16:19] = seed[16:19]
+    return spec, p, seed, shifted
+
+
+HOSTS = [("cpu", np.float64)] + (
+    [("cuda", np.float32), ("cuda", np.float64)] if cp.has_cuda() else []
+)
+
+
+@pytest.mark.parametrize("device,dtype", HOSTS)
+def test_constant_rank_one_shift_and_identity_budget(device, dtype):
+    spec, p, seed, shifted = cancellation_case(device, dtype)
+    tol = 2e-6 if dtype == np.float32 else 1e-12
+    assert abs(spec.solve(shifted).require()[1] - 2) < tol
+    assert abs(spec.jvp(p, seed).require()[1] - 128 / 135) < tol
+    pair = replace(spec, nodes=(0, 0.5), kinds=("fixed", "fixed"), rows=())
+    result = pair.solve(np.array([2**30, 1, 0, 1, 1, 1, 0, 0], dtype))
+    result.require()
+    assert result.diagnostics[0]["objective"] == 0.5
+    identity = p.copy()
+    identity[10:] = 0
+    identity[10] = 1
+    changed = identity.copy()
+    changed[10] = np.nextafter(dtype(1), dtype(2))
+    batch = np.stack((identity, p, changed))
+    for result in (spec.solve(batch, budget=1.0), spec.solve_budget(batch, target=0.2)):
+        assert result.budget == ("Met", "Unverified", "Unverified")
+    plain = replace(spec, quadratic=False)
+    np.testing.assert_array_equal(
+        spec.solve_budget(identity, target=0.2).require(),
+        plain.solve_budget(identity[:10], target=0.2).require(),
+    )
+
+
+@pytest.mark.parametrize("device,dtype", HOSTS)
+def test_uneven_stop_tracking(device, dtype):
+    spec = cp.Problem(
+        (0, 0.25, 1),
+        ("stop", "free", "stop"),
+        ((0, False), (1, False)),
+        0.0625,
+        backend=device,
+        quadratic=True,
+        tolerance=1e-9 if device == "cuda" else 1e-13,
+    )
+    p = np.array([1, 0, -3, 3] * 2 + [0, 1, 0, 0, -0.5, 0, 1, 0, 1, 0.25, -0.5], dtype)
+    with localcontext() as ctx:
+        ctx.prec = 80
+
+        def root(cx):
+            low, high = D(0), D("1.5")
+            for _ in range(260):
+                z = (low + high) / 2
+                g = z + cx - MU / z
+                for slope, cu in ((D(2), D("-.5")), (-D(2) / 3, D(".25"))):
+                    u = slope * z
+                    g += slope * (u + cu + MU * (1 / (3 - u) - 1 / (3 + u)))
+                if g < 0:
+                    low = z
+                else:
+                    high = z
+            return z
+
+        cx, step = D("-.5"), D("1e-20")
+        z = float(root(cx))
+        dz = float((root(cx + step) - root(cx - step)) / (2 * step))
+    state = spec.prepare(p)
+    tol = 2e-5 if dtype == np.float32 else 1e-12
+    assert abs(state.result.require()[1] - z) < tol
+    assert abs(state.jvp(np.eye(len(p), dtype=dtype)[-1]).require()[1] - dz) < tol
+    assert abs(state.vjp(np.eye(6, dtype=dtype)[1]).require()[-1] - dz) < tol
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_invalid_eliminated_tangents(stop):
+    spec, p, _, _ = cancellation_case("cpu", np.float64)
+    if stop:
+        spec = replace(spec, kinds=("stop", "free", "fixed"))
+        p = p[1:]
+    state = spec.prepare(p)
+    state.result.require()
+    for index in (-8, -6):
+        for value in (np.nan, np.inf, np.nextafter(0.0, 1.0)):
+            seed = np.zeros_like(p)
+            seed[index] = value
+            assert state.jvp(seed).status == ("Range",)
+
+
+def torch_jvp(ct, spec, x, t):
+    import torch
+
+    ad = torch.autograd.forward_ad
+    with ad.dual_level():
+        return ad.unpack_dual(ct.solve(spec, ad.make_dual(x, t))).tangent
+
+
+def test_torch_cost_admission_and_overflow():
+    if os.environ.get("CP_COST_FRAMEWORK") == "jax":
+        return
+    try:
+        import torch
+    except ImportError:
+        return
+    import chronopath.torch as ct
+
+    spec, p, _, _ = cancellation_case("cpu", np.float64)
+    x = torch.tensor(p)
+    seed = torch.zeros_like(x)
+    seed[-1] = 1e40
+    for a, b in ((x.float(), seed), (x, seed.float())):
+        with pytest.raises(TypeError, match="dtype"):
+            torch_jvp(ct, spec, a, b)
+    fixed = replace(spec, nodes=(0, 0.125), kinds=("fixed", "fixed"), rows=())
+    p = torch.tensor([1, 2.0**127, 1, 0, 0, 0, 0, 0], dtype=torch.float32)
+    y, ok = ct.solve_with_status(fixed, p)
+    assert not ok and y.isnan().all()
+    with pytest.raises(RuntimeError, match="range"):
+        ct.solve(fixed, p)
+    p[1] = 1
+    p.requires_grad_()
+    t = torch.zeros_like(p)
+    t[0] = 2.0**127
+    with pytest.raises(RuntimeError, match="range"):
+        torch_jvp(ct, fixed, p, t)
+    ad = torch.autograd.forward_ad
+    with ad.dual_level():
+        y, ok = ct.solve_with_status(fixed, ad.make_dual(p, t))
+        assert not ok and y.isnan().all() and ad.unpack_dual(y).tangent.isnan().all()
+    with pytest.raises(RuntimeError, match="range"):
+        torch.autograd.grad(ct.solve(fixed, p)[2], p, p.new_tensor(2.0**127))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_cost_dual_contract(device, dtype):
+    spec, p, seed, shifted = cancellation_case(device, dtype)
+    tol = 2e-6 if dtype == np.float32 else 1e-12
+    if os.environ.get("CP_COST_FRAMEWORK") != "jax":
+        try:
+            import torch
+        except ImportError:
+            pass
+        else:
+            import chronopath.torch as ct
+
+            x, t, z = [torch.tensor(a, device=device) for a in (p, seed, shifted)]
+            assert abs(ct.solve(spec, z)[1].item() - 2) < tol
+            assert abs(torch_jvp(ct, spec, x, t)[1].item() - 128 / 135) < tol
+            x[10:] = 0
+            x[10] = 1
+            t.zero_()
+            t[10] = 1
+            x.requires_grad_()
+            t.requires_grad_()
+            j = torch_jvp(ct, spec, x, t)
+            with pytest.raises(RuntimeError, match="first-order"):
+                torch.autograd.grad(j.sum(), t)
+            with pytest.raises(RuntimeError, match="first-order"):
+                torch.autograd.grad(j[1] + x[0], x)
+            with torch.no_grad():
+                detached = torch_jvp(ct, spec, x, t)
+                assert not detached.requires_grad and torch.equal(j, detached)
+    if os.environ.get("CP_COST_FRAMEWORK") != "torch":
+        try:
+            import jax
+        except ImportError:
+            return
+        import chronopath.jax as cj
+
+        with jax.enable_x64(True), jax.default_device(
+            jax.devices("gpu" if device == "cuda" else "cpu")[0]
+        ):
+
+            @jax.jit
+            def run(a, b):
+                return jax.jvp(lambda q: cj.solve(spec, q), (a,), (b,))
+
+            y, j = run(shifted, seed)
+            assert abs(float(y[1]) - 2) < tol and abs(float(j[1]) - 128 / 135) < tol
+            seed[13] = np.nan
+            assert np.isnan(run(p, seed)[1]).all()
+
+
+def test_cuda_audit_zero_seed_condition():
+    if not cp.has_cuda() or os.environ.get("CP_COST_FRAMEWORK") == "jax":
+        return
+    import torch
+    import chronopath.torch as ct
+    from test_cuda import chain
+
+    spec, row = chain(3)
+    spec = replace(spec, quadratic=True)
+    rows = np.tile(np.r_[row, 1.0, np.zeros(15)].astype("f"), (2, 1))
+    rows[1, 6:8] *= 0.001
+    state = spec.prepare(rows)
+    assert state.result.status == ("Converged", "Converged")
+    assert state.vjp(np.zeros_like(state.result.values)).status == (
+        "Ok",
+        "IllConditioned",
+    )
+    p = torch.tensor(rows, device="cuda", requires_grad=True)
+    y = ct.solve(spec, p, audit=True)
+    with pytest.raises(RuntimeError, match="IllConditioned"):
+        torch.autograd.grad(y, p, torch.zeros_like(y))

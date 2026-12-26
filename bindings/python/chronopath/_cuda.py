@@ -75,6 +75,22 @@ def _launch(backward, dims, state, io, p, y, mask, layout, **options):
             graph.retain_object(layout, synchronize_before_release=True)
 
 
+class _FirstOrderOnly(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, result, primal, tangent):
+        return result.detach()
+
+    @staticmethod
+    def backward(ctx, grad):
+        raise RuntimeError("ChronoPath supports first-order derivatives only")
+
+
+def first_order(result, primal, tangent):
+    if torch.is_grad_enabled() and (primal.requires_grad or tangent.requires_grad):
+        return _FirstOrderOnly.apply(result, primal, tangent)
+    return result
+
+
 class Solve(torch.autograd.Function):
     @staticmethod
     def forward(ctx, p, spec):
@@ -105,7 +121,7 @@ class Solve(torch.autograd.Function):
         ctx.mark_non_differentiable(mask)
         saved_mask = mask.clone()
         ctx.save_for_backward(p, saved_mask, state)
-        ctx.save_for_forward(saved_mask, state)
+        ctx.save_for_forward(p, saved_mask, state)
         ctx.cost_inputs = spec.cost_inputs
         ctx.kinds = spec.kinds
         ctx.layout = layout
@@ -113,9 +129,14 @@ class Solve(torch.autograd.Function):
         return y, mask
 
     @staticmethod
-    @torch.no_grad()
     def jvp(ctx, tangent, _spec):
-        mask, state = ctx.saved_tensors
+        p, mask, state = ctx.saved_tensors
+        result = Solve._tangent(ctx, mask, state, tangent)
+        return first_order(result, p, tangent), None
+
+    @staticmethod
+    @torch.no_grad()
+    def _tangent(ctx, mask, state, tangent):
         batch, n, m, fixed, _ = ctx.dims
         double = state.dtype == torch.float64
         seed = _plain(tangent).resolve_neg().contiguous()
@@ -150,7 +171,7 @@ class Solve(torch.autograd.Function):
                 result = torch.where(
                     io[:, :1] == 1, io[:, -2 * n :], torch.nan
                 ).view_as(result)
-            return result, None
+            return result
 
     @staticmethod
     def backward(ctx, grad, _mask):

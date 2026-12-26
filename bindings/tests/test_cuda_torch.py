@@ -665,11 +665,12 @@ def test_jvp_is_first_order_only(dtype):
     ad = torch.autograd.forward_ad
     with ad.dual_level():
         j = ad.unpack_dual(ct.solve(spec, ad.make_dual(p, t))).tangent
-    assert j.requires_grad is False and j.grad_fn is None
-    with pytest.raises(RuntimeError, match="does not require grad"):
+    with pytest.raises(RuntimeError, match="first-order"):
         torch.autograd.grad(j.sum(), t)
+    with pytest.raises(RuntimeError, match="first-order"):
+        torch.autograd.grad(j.sum() + p.sum(), p)
     tol = 1e-5 if dtype == "f" else 1e-9
-    np.testing.assert_allclose(j.cpu(), ref[1], atol=tol, rtol=tol)
+    np.testing.assert_allclose(j.detach().cpu(), ref[1], atol=tol, rtol=tol)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])

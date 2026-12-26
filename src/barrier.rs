@@ -4,6 +4,7 @@ use crate::{
     interior::{PhaseFailure, Problem, number},
     ldlt::Ldlt,
 };
+use implicit::stage_terms;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -96,6 +97,9 @@ pub struct QuadraticCost {
     pub stages: Vec<[f64; 5]>,
 }
 impl QuadraticCost {
+    pub fn is_minimum_time(&self) -> bool {
+        self.time_weight == 1. && self.stages.as_flattened().iter().all(|&x| x == 0.)
+    }
     pub fn valid(&self, n: usize) -> bool {
         use crate::grid::q;
         self.time_weight.is_finite()
@@ -117,20 +121,6 @@ impl QuadraticCost {
                 q(a) * q(c) >= q(b) * q(b)
             })
     }
-    pub(crate) fn objective(&self, x: &[f64], spans: &[f64], seconds: f64) -> f64 {
-        self.stages.iter().enumerate().fold(
-            self.time_weight * seconds,
-            |sum, (i, &[a, b, c, d, e])| {
-                let u = (x[i + 1] - x[i]) / spans[i];
-                sum + u * (0.5 * a * u + b * x[i] + d) + x[i] * (0.5 * c * x[i] + e)
-            },
-        )
-    }
-}
-fn stage_gradient([a, b, c, d, e]: [f64; 5], h: f64, x: f64, y: f64) -> [f64; 2] {
-    let u = (y - x) / h;
-    let right = (a * u + b * x + d) / h;
-    [b * u + c * x + e - right, right]
 }
 struct Newton<'a> {
     cost: Option<&'a QuadraticCost>,
@@ -275,14 +265,11 @@ impl<'a> Newton<'a> {
         if let Some(cost) = self.cost {
             for (i, &r) in cost.stages.iter().enumerate() {
                 let span = self.grid.spans[i];
-                let [a, b, c, _, _] = r;
-                let right = a / span / span;
-                let mixed = b / span;
-                let g = stage_gradient(r, span, x[i], x[i + 1]);
+                let (g, [left, mixed, right]) = stage_terms(r, span, x[i], x[i + 1]);
                 if self.grid.fixed[i].is_none() {
-                    h.accumulate(i, g[0], right - 2. * mixed + c);
+                    h.accumulate(i, g[0], left);
                     if self.grid.fixed[i + 1].is_none() {
-                        h.off[i] += mixed - right;
+                        h.off[i] += mixed;
                     }
                 }
                 if self.grid.fixed[i + 1].is_none() {
@@ -334,8 +321,9 @@ impl<'a> Newton<'a> {
             for (i, &r) in cost.stages.iter().enumerate() {
                 let dx = y[i] - x[i];
                 let dy = y[i + 1] - x[i + 1];
-                let g = stage_gradient(r, self.grid.spans[i], x[i] + 0.5 * dx, x[i + 1] + 0.5 * dy);
-                change += g[0] * dx + g[1] * dy;
+                let (g, _) =
+                    stage_terms(r, self.grid.spans[i], x[i] + 0.5 * dx, x[i + 1] + 0.5 * dy);
+                change += g[0].mul_add(dx, g[1] * dy);
             }
         }
         for (i, fixed) in self.grid.fixed.iter().enumerate() {
@@ -592,7 +580,7 @@ impl Grid {
             return Ok((
                 Solution {
                     objective,
-                    custom: cost.is_some(),
+                    custom: cost.is_some_and(|c| !c.is_minimum_time()),
                     x,
                     seconds: h.seconds,
                     mu: options.mu,
@@ -721,6 +709,22 @@ mod cost_tests {
     use crate::budget::Budget;
 
     #[test]
+    fn rank_one_constant_on_nonuniform_spans() {
+        let s = 2f64.powi(55);
+        for h in [0.5, 1., 1.5] {
+            let r = [s * h * h, s * h, s, 0., -1.];
+            let (gradient, hessian) = stage_terms(r, h, 2., 1.);
+            assert_eq!(gradient, [-1., s]);
+            assert_eq!(hessian, [0., 0., s]);
+            let cost = QuadraticCost {
+                time_weight: 0.,
+                stages: vec![[h * h, h, 1., 0., 0.]],
+            };
+            assert_eq!(cost.objective(&[2f64.powi(30), 1.], &[h], 1.), 0.5);
+        }
+    }
+
+    #[test]
     fn psd_and_budget() {
         let mut cost = QuadraticCost {
             time_weight: 0.,
@@ -739,6 +743,15 @@ mod cost_tests {
             Err(Failure::InvalidInput)
         ));
         cost.stages[0] = [0.; 5];
+        let identity = QuadraticCost {
+            time_weight: 1.,
+            ..cost.clone()
+        };
+        let solved = grid
+            .clone()
+            .prepare_with_cost(Options::default(), Some(identity))
+            .unwrap();
+        assert!(matches!(solved.assess(1.), Budget::Met(_)));
         let solved = grid
             .prepare_with_cost(Options::default(), Some(cost))
             .unwrap();
