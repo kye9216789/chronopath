@@ -33,6 +33,26 @@ impl Wide {
             Self::new(x, 0)
         }
     }
+    pub(super) fn loses_eight_bits(self, term: Self) -> bool {
+        term.m != 0. && (self.m == 0. || self.e + 8 <= term.e)
+    }
+    pub(super) fn quotient(numerator: f64, denominator: f64) -> (Self, Self) {
+        let n = Self::of(numerator);
+        let d = Self::of(denominator);
+        let ratio = n.m / d.m;
+        let remainder = (-ratio).mul_add(d.m, n.m);
+        let e = n.e - d.e;
+        (Self::new(ratio, e), Self::new(remainder / d.m, e))
+    }
+    pub(super) fn add_with_error(self, other: Self) -> (Self, Self) {
+        let (big, small) = if self.larger(other) {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let sum = big + small;
+        (sum, (big - sum) + small)
+    }
     fn abs(self) -> Self {
         Self {
             m: self.m.abs(),

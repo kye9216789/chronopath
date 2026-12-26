@@ -36,6 +36,8 @@ pub struct Profile {
 struct Block {
     i: usize,
     mixed: [[f64; 4]; 2],
+    at: usize,
+    gap: Option<f64>,
 }
 /// Immutable pairing of the grid, final solution and final Hessian.
 pub struct Linearization<'a> {
@@ -139,7 +141,12 @@ impl Grid {
                         )?;
                     }
                 }
-                blocks.push(Block { i, mixed });
+                blocks.push(Block {
+                    i,
+                    mixed,
+                    at,
+                    gap: number(&w).ok(),
+                });
             }
         }
         Ok(Linearization {
@@ -180,10 +187,29 @@ impl Linearization<'_> {
             }
         }
         for (block, row) in self.blocks.iter().zip(&d.rows) {
-            for (k, m) in block.mixed.iter().enumerate() {
-                for (&a, &b) in m.iter().zip(row) {
-                    rhs[block.i + k] = rhs[block.i + k] - Wide::of(checked(b)?) * a;
+            let [da, db, dl, du] = *row;
+            for &v in row {
+                checked(v)?;
+            }
+            let span = self.grid.spans[block.i];
+            let signed_da = if block.at == 1 { da } else { -da };
+            for (k, &[a, b, low, high]) in block.mixed.iter().enumerate() {
+                let state_term = Wide::of(db) * b;
+                let mut mixed = Wide::of(da) * a + state_term;
+                if mixed.loses_eight_bits(state_term)
+                    && signed_da.is_sign_negative() != db.is_sign_negative()
+                    && let Some(gap) = if k == block.at { Some(0.) } else { block.gap }
+                {
+                    let (slope, residual) = Wide::quotient(signed_da, span);
+                    let endpoint = Wide::of(db) + slope + residual;
+                    let state = self.p.x[block.i + 1 - block.at];
+                    let opposite = (Wide::of(low) + Wide::of(high)) * state - Wide::of(gap);
+                    if endpoint.loses_eight_bits(Wide::of(db)) {
+                        mixed = endpoint * b + opposite * signed_da / span;
+                    }
                 }
+                let r = &mut rhs[block.i + k];
+                *r = *r - mixed - Wide::of(dl) * low - Wide::of(du) * high;
             }
         }
         for (i, c) in self.cross.iter().enumerate() {
@@ -209,6 +235,21 @@ impl Linearization<'_> {
         })
     }
 
+    #[cold]
+    fn loss_partial(&self, loss: &Profile, i: usize) -> Wide {
+        let edge = |j: usize| Wide::quotient(loss.u[j], self.grid.spans[j]);
+        let (left, left_error) = i.checked_sub(1).map(edge).unwrap_or_default();
+        let (right, right_error) = if i < loss.u.len() {
+            edge(i)
+        } else {
+            Default::default()
+        };
+        let (edges, edge_error) = left.add_with_error(Wide::default() - right);
+        let (state, state_error) =
+            Wide::of(loss.x[i]).add_with_error(Wide::of(loss.seconds) * self.time[i]);
+        (state + edges) + ((left_error - right_error) + edge_error + state_error)
+    }
+
     /// Pull back a scalar loss on (x,u,T). Locked coordinates return zero.
     /// Final conversion is checked separately for each parameter column
     /// and the prescribed-node vector, as for JVP.
@@ -219,13 +260,19 @@ impl Linearization<'_> {
         }
         let time = Wide::of(checked(loss.seconds)?);
         let mut rhs = Vec::with_capacity(n);
-        for (&v, &g) in loss.x.iter().zip(&self.time) {
-            rhs.push(Wide::of(checked(v)?) + time * g);
-        }
-        for (i, (&w, &span)) in loss.u.iter().zip(&self.grid.spans).enumerate() {
-            let t = Wide::of(checked(w)?) / span;
-            rhs[i] = rhs[i] - t;
-            rhs[i + 1] = rhs[i + 1] + t;
+        let mut incoming = Wide::default();
+        for (i, (&v, &g)) in loss.x.iter().zip(&self.time).enumerate() {
+            let outgoing = match loss.u.get(i) {
+                Some(&w) => Wide::of(checked(w)?) / self.grid.spans[i],
+                None => Wide::default(),
+            };
+            let state = Wide::of(checked(v)?) + time * g;
+            let mut total = state + incoming - outgoing;
+            if total.loses_eight_bits(incoming) || total.loses_eight_bits(outgoing) {
+                total = self.loss_partial(loss, i);
+            }
+            rhs.push(total);
+            incoming = outgoing;
         }
         let mut fixed = vec![Wide::default(); n];
         for (i, f) in self.grid.fixed.iter().enumerate() {
