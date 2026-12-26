@@ -675,3 +675,253 @@ kernel void products(device float *state [[buffer(0)]],device float *output [[bu
     }
     if(product<Wide,true>(v,rows,n,m,mu,inverse_bound,f,dr,x,u,reverse,corrected))io[0]=1;
 }
+
+#ifdef CHRONOPATH_TORCH
+struct GridPoint { float kind, span, tail, remainder, begin; };
+struct Layout { float mu, inputs, fixed_count; };
+
+bool representable(float x){
+    uint bits=as_type<uint>(x)&0x7fffffffu;
+    return bits==0 || (bits>=0x00800000u && bits<0x7f800000u);
+}
+
+Wide selected_derivative(float a,float b,device const GridPoint& grid){
+    Wide slope=wide(a)/wide(grid.span), state=wide(b);
+    if(!a || !b || abs(slope.e-state.e)>2)return slope+state;
+    int shift=wide(grid.span).e+state.e;
+    float head=fma(state.m,wide(grid.span).m,rounded(wide(a,-shift)));
+    float tail=rounded(wide(grid.tail,-wide(grid.span).e));
+    float last=rounded(wide(grid.remainder,-wide(grid.span).e));
+    float sum=fma(state.m,tail,head)+state.m*last;
+    return wide(sum,shift)/wide(grid.span);
+}
+
+bool pack_row(device Row& r,device const float *data,float endpoint,
+              device const GridPoint& grid,device Node *nodes){
+    bool right=uint(endpoint)&1;
+    float a=data[0],b=data[1],lo=data[2],hi=data[3];
+    if(!(lo<hi))return false;
+    Wide slope=wide(a)/wide(grid.span);
+    Wide selected=selected_derivative(right?a:-a,b,grid);
+    if(!isfinite(selected.m) || (a && (slope.e < -126 || slope.e>127)))return false;
+    int shift=selected.m?max(0,-126-selected.e):0;
+    if(!shift){
+        int largest=-126,smallest=127;
+        for(uint i=0;i<6;i++){
+            Wide entry=i<4?wide(data[i]):(i==4?slope:selected);
+            if(entry.m){
+                largest=max(largest,entry.e);
+                smallest=min(smallest,entry.e);
+            }
+        }
+        shift=max(-126,-largest);
+        if(smallest+shift < -126)shift=0;
+    }
+    if(shift>127)return false;
+    float scale=as_type<float>(uint(127+shift)<<23);
+    float d=rounded(wide(selected.m,selected.e+shift));
+    float t=rounded(wide(slope.m,slope.e+shift));
+    float l=right?-t:d,h=right?d:t;
+    if(!isfinite(l)||!isfinite(h)||!isfinite(a*scale)||!isfinite(b*scale)
+       || !isfinite(lo*scale)||!isfinite(hi*scale))return false;
+    if((nodes[0].fixed || !l) && (nodes[1].fixed || !h))return false;
+    r.endpoint=endpoint;r.scale=scale;r.a=a*scale;r.b=b*scale;
+    r.lo=lo*scale;r.hi=hi*scale;r.left_d=l;r.right_d=h;
+    return true;
+}
+
+bool restrict_range(thread float2& range,float a,float b){
+    if(!isfinite(a)||!isfinite(b))return false;
+    if(a>0)range.y=min(range.y,b/a);
+    else if(a<0)range.x=max(range.x,b/a);
+    else if(b<0)return false;
+    return range.x<=range.y;
+}
+
+bool project_range(thread float2& range,float2 neighbor,device Row *rows,uint count){
+    for(uint j=0;j<count;j++){
+        device Row& r=rows[j];
+        float a=r.left_d,b=r.right_d;
+        if(!b){
+            if(!restrict_range(range,a,r.hi)||!restrict_range(range,-a,-r.lo))return false;
+            continue;
+        }
+        float low=b>0?r.lo:r.hi,high=b>0?r.hi:r.lo;
+        if(!restrict_range(range,copysign(1.0f,b)*a,
+                           copysign(1.0f,b)*fma(-b,neighbor.x,high)))return false;
+        if(isfinite(neighbor.y) && !restrict_range(range,-copysign(1.0f,b)*a,
+                           copysign(1.0f,b)*fma(b,neighbor.y,-low)))return false;
+        for(uint k=0;k<count;k++){
+            if(k==j || !rows[k].right_d)continue;
+            float c=rows[k].right_d;
+            float upper=c>0?rows[k].hi:rows[k].lo;
+            if(!restrict_range(range,rows[k].left_d/c-a/b,upper/c-low/b))return false;
+        }
+    }
+    return true;
+}
+
+float sum_error(float a,float b,float sum){
+    float part=sum-a;
+    return (a-(sum-part))+(b-part);
+}
+
+float2 physical_gaps(float x,float y,device const GridPoint& grid,
+                     float a,float b,float lo,float hi,bool right){
+    float delta=y-x,u=delta/grid.span;
+    float residual=fma(-u,grid.span,delta)+sum_error(y,-x,delta);
+    float du=fma(-u,grid.tail,residual)/grid.span;
+    float z=right?y:x;
+    float ax=a*u,bx=b*z,head=ax+bx;
+    float tail=sum_error(ax,bx,head)+fma(a,u,-ax)+fma(b,z,-bx)+a*du;
+    return float2((head-lo)+tail,(hi-head)-tail);
+}
+
+kernel void pack_and_phase_one(device float *state [[buffer(0)]],
+        device const float *input [[buffer(1)]],device const Layout& layout [[buffer(2)]],
+        constant Params& p [[buffer(3)]],uint lane [[thread_position_in_grid]]){
+    device float *s=state+lane*p.stride;
+    s[0]=0;
+    uint n=p.n,m=(p.stride-2-12*n)/8;
+    device Node *v=(device Node *)(s+2);
+    device Row *rows=(device Row *)(v+n);
+    device const GridPoint *grid=(device const GridPoint *)(&layout+1);
+    device const float *ends=(device const float *)(grid+n);
+    device const float *data=input+lane*uint(layout.inputs);
+    for(uint j=0;j<uint(layout.inputs);j++)if(!representable(data[j]))return;
+    for(uint i=0;i<n;i++){
+        float kind=grid[i].kind;
+        float x=kind>0?data[uint(kind)-1]:0;
+        if(kind>0 && !(x>0))return;
+        if(i && kind<0 && grid[i-1].kind<0)return;
+        v[i].fixed=kind!=0;v[i].span=grid[i].span;
+        v[i].x=x;v[i].trial=kind!=0?x:INFINITY;
+    }
+    for(uint j=0;j<m;j++){
+        uint i=uint(ends[j])>>1;
+        if(!pack_row(rows[j],data+uint(layout.fixed_count)+4*j,ends[j],grid[i],v+i))return;
+    }
+    for(uint i=n-1;i-->0;){
+        if(v[i].fixed)continue;
+        uint start=uint(grid[i].begin),end=uint(grid[i+1].begin);
+        float2 range(v[i].x,v[i].trial);
+        if(!project_range(range,float2(v[i+1].x,v[i+1].trial),rows+start,end-start))return;
+        v[i].x=range.x;v[i].trial=range.y;
+    }
+    for(uint i=0;i<n;i++){
+        float2 range(v[i].x,v[i].trial);
+        if(i)for(uint j=uint(grid[i-1].begin);j<uint(grid[i].begin);j++){
+            device Row& r=rows[j];
+            float x=v[i-1].x;
+            if(!restrict_range(range,r.right_d,fma(-r.left_d,x,r.hi))
+               || !restrict_range(range,-r.right_d,fma(r.left_d,x,-r.lo)))return;
+        }
+        if(!isfinite(range.y)||(!v[i].fixed && range.x>=range.y))return;
+        v[i].x=range.x+0.5f*(range.y-range.x);
+        if(!v[i].fixed && !(v[i].x>0))return;
+    }
+    for(uint j=0;j<m;j++){
+        device Row& r=rows[j];
+        uint i=uint(r.endpoint)>>1;
+        float2 gap=physical_gaps(v[i].x,v[i+1].x,grid[i],r.a,r.b,r.lo,r.hi,uint(r.endpoint)&1);
+        if(!valid_slacks(gap.x,gap.y))return;
+        gap=slacks(r,v,false);
+        if(!valid_slacks(gap.x,gap.y))return;
+    }
+    s[1]=float(m);s[0]=layout.mu;
+}
+
+kernel void unpack_forward(device float *output [[buffer(0)]],device bool *mask [[buffer(1)]],
+        device const float *result [[buffer(2)]],device const float *input [[buffer(3)]],
+        device const Layout& layout [[buffer(4)]],constant Params& p [[buffer(5)]],
+        device float *state [[buffer(6)]],
+        uint lane [[thread_position_in_grid]]){
+    uint n=p.n;
+    device const GridPoint *grid=(device const GridPoint *)(&layout+1);
+    device const float *ends=(device const float *)(grid+n);
+    device const float *data=input+lane*uint(layout.inputs);
+    device const float *out=result+lane*p.width,*x=out+4;
+    device float *y=output+lane*2*n;
+    device Node *v=(device Node *)(state+lane*p.stride+2);
+    device ProductRow *rows=(device ProductRow *)(v+n);
+    bool ok=out[0]==0;
+    if(ok){
+        ok=isfinite(out[1]) && out[1]>0 && out[2]<=4e-5f;
+        float time=0;
+        for(uint i=0;i<n;i++){
+            float kind=grid[i].kind;
+            ok=ok && isfinite(x[i]) && (kind==0?x[i]>0:x[i]==(kind<0?0:data[uint(kind)-1]));
+            y[i]=x[i];
+            float g=kind==0?layout.mu/x[i]:0;
+            v[i].g=-g;v[i].scale=g;
+        }
+        for(uint i=0;i+1<n;i++){
+            float u=(x[i+1]-x[i])/grid[i].span;
+            ok=ok && isfinite(u);
+            y[n+i]=u;
+            float speed=sqrt(x[i])+sqrt(x[i+1]),t=grid[i].span/speed;
+            time+=t;
+            for(uint k=i;k<=i+1;k++)if(!v[k].fixed){
+                float g=0.5f*t/speed/sqrt(x[k]);
+                v[k].g-=g;v[k].scale+=g;
+            }
+        }
+        ok=ok && isfinite(time) && abs(time-out[1])<=2*n*FLT_EPSILON*time;
+        y[2*n-1]=out[1];
+        for(uint j=0;j<(p.stride-2-12*n)/8 && ok;j++){
+            uint endpoint=uint(ends[j]),i=endpoint>>1;
+            device const float *r=data+uint(layout.fixed_count)+4*j;
+            float scale=abs(rows[j].scale);
+            float2 gap=physical_gaps(x[i],x[i+1],grid[i],r[0]*scale,r[1]*scale,
+                                     r[2]*scale,r[3]*scale,endpoint&1);
+            ok=valid_slacks(gap.x,gap.y);
+            for(uint k=0;k<2 && ok;k++)if(!v[i+k].fixed){
+                float d=k?rows[j].right_d:rows[j].left_d;
+                float l=layout.mu*(d/gap.x),h=layout.mu*(d/gap.y);
+                v[i+k].g+=h-l;v[i+k].scale+=abs(l)+abs(h);
+            }
+        }
+        for(uint i=0;i<n && ok;i++)if(!v[i].fixed){
+            ok=isfinite(v[i].g) && isfinite(v[i].scale) && v[i].scale>0
+               && abs(v[i].g)<=1e-4f*v[i].scale;
+        }
+    }
+    if(!ok)for(uint i=0;i<2*n;i++)y[i]=NAN;
+    mask[lane]=ok;
+}
+
+kernel void pack_vjp(device float *scratch [[buffer(0)]],device const float *loss [[buffer(1)]],
+        device const bool *mask [[buffer(2)]],constant Params& p [[buffer(3)]],
+        uint lane [[thread_position_in_grid]]){
+    device float *io=scratch+lane*p.width;
+    for(uint i=1;i<=p.n;i++)io[i]=0;
+    bool ordinary=true,zero=true,valid=true;
+    for(uint i=0;i<2*p.n;i++){
+        float x=loss[lane*2*p.n+i];
+        io[p.width-2*p.n+i]=x;
+        ordinary=ordinary && modest(x);
+        valid=valid && representable(x);
+        zero=zero && !(as_type<uint>(x)&0x7fffffffu);
+    }
+    io[0]=mask[lane] && valid?(ordinary?2:-2):0;
+    if(!mask[lane])io[1]=zero?0:NAN;
+}
+
+kernel void unpack_vjp(device float *grad [[buffer(0)]],device const float *scratch [[buffer(1)]],
+        device const bool *mask [[buffer(2)]],device const Layout& layout [[buffer(3)]],
+        constant Params& p [[buffer(4)]],uint lane [[thread_position_in_grid]]){
+    device const float *io=scratch+lane*p.width;
+    device const GridPoint *grid=(device const GridPoint *)(&layout+1);
+    device float *dst=grad+lane*uint(layout.inputs);
+    bool ok=io[0]==1;
+    for(uint i=1;i<p.width && ok;i++)ok=isfinite(io[i]);
+    if(!ok){
+        float fill=mask[lane]?NAN:io[1];
+        for(uint i=0;i<uint(layout.inputs);i++)dst[i]=fill;
+        return;
+    }
+    for(uint i=0;i<p.n;i++)if(grid[i].kind>0)dst[uint(grid[i].kind)-1]=io[1+i];
+    for(uint i=uint(layout.fixed_count);i<uint(layout.inputs);i++)
+        dst[i]=io[1+p.n+i-uint(layout.fixed_count)];
+}
+#endif

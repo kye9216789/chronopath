@@ -372,6 +372,10 @@ fn device(
 mod _native {
     use super::*;
     #[pyfunction]
+    fn metal_source() -> &'static str {
+        include_str!("../../src/metal/solver.metal")
+    }
+    #[pyfunction]
     fn has_metal() -> bool {
         cfg!(all(feature = "metal", target_os = "macos"))
     }

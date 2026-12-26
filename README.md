@@ -27,7 +27,7 @@ directory. No package registry release is required.
 |---|---|---|
 | Rust and NumPy | CPU | FP64, strict interior required for barrier |
 | Native Metal | Apple M1 Pro | FP32 Newton and products, CPU seed and replay, explicit lane errors |
-| PyTorch | eager CPU, explicit Metal via CPU or MPS tensors | FP64 CPU or FP32 Metal, host copies, first-order backward |
+| PyTorch | eager CPU, explicit Metal via CPU or MPS tensors | FP64 CPU or FP32 Metal, device-resident MPS, first-order backward |
 | JAX | CPU arrays and CPU lowering | FP64 with x64 enabled, optional FP32 Metal host callback, first order |
 
 Only arm64 macOS was release-tested. No CUDA, distributed transforms,
@@ -80,9 +80,33 @@ grad_sum = jnp.where(ok[:, None], grads, 0).sum(axis=0)
 rejected = (~ok).sum()  # report and handle explicitly, including all failed
 ```
 
-Multiplying NaN by zero does not remove it. For PyTorch use strict
-solve or select converged lanes before loss arithmetic with
-`solve_with_status`. Failed lanes must receive zero cotangent.
+Multiplying NaN by zero does not remove it. For PyTorch select converged lanes
+before loss arithmetic with `solve_with_status`. Failed lanes must receive
+zero cotangent.
+
+### PyTorch MPS
+
+With a Metal wheel and `torch.mps.compile_shader` (tested on PyTorch 2.16),
+`chronopath.torch.solve(spec, p)` and `solve_with_status(spec, p)` use the
+PyTorch MPS stream for FP32 MPS tensors and `backend="metal"`. The first
+call compiles the shader and caches the grid and batch dimensions. Reuse
+the same Problem and batch size for training. CPU tensors keep the host
+path. Metal uses tolerance 1e-9 and iterations 100 as fixed API settings.
+It accepts up to 1024 nodes, 8192 rows and 65536 lanes within the Metal
+allocation limit. Device dispatch requires at least one input parameter,
+normal FP32 μ and representable span components.
+
+The asynchronous path checks FP32 interval projections, strict interior,
+profile time, row slacks and scaled stationarity on device. Unresolved
+lanes, including precision stalls, return NaN values and a false mask.
+Their backward returns zero for zero cotangents and NaNs otherwise.
+A failed derivative on a converged lane also returns NaNs. Check gradients
+before using them. FP32 projection and replay can disagree with the exact
+host phase and FP64 checks near boundaries. Pass `audit=True` to use
+synchronous host validation, Rust Metal and backward exceptions. With
+that option `solve` also raises on forward failure. For a time certificate
+use `Problem.solve_budget` with a host array, then reuse the reported
+`mu_used` for fixed-μ differentiation.
 
 ## Evidence by phase
 

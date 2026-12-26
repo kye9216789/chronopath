@@ -1,8 +1,16 @@
-"""Eager first-order PyTorch autograd with immutable host input snapshots."""
+"""Eager first-order PyTorch autograd.
+
+Metal FP32 inputs on MPS use asynchronous device checks. Failed lanes return
+NaN values and zero gradients for zero cotangents. Nonzero failed cotangents
+and unsuccessful products return NaN gradients. Use solve_with_status to mask
+losses, or audit=True for synchronous Rust Phase I, FP64 replay and exceptions.
+CPU tensors always use the host path. Budget certification uses Problem.solve_budget
+on host arrays. Reuse its mu_used in a fixed-mu Problem for differentiation.
+"""
 import numpy as np
 import torch
 
-from . import Problem
+from . import Problem, _mps
 
 
 def _host(tensor):
@@ -12,14 +20,6 @@ def _host(tensor):
 class _Solve(torch.autograd.Function):
     @staticmethod
     def forward(ctx, p, spec, strict):
-        if not isinstance(spec, Problem):
-            raise TypeError("expected Problem")
-        if p.layout != torch.strided or p.device.type not in ("cpu", "mps"):
-            raise TypeError("only strided CPU and explicit Metal MPS inputs are supported")
-        if p.device.type == "mps" and spec.backend != "metal":
-            raise TypeError("MPS requires backend='metal'")
-        if p.dtype != (torch.float64 if spec.backend == "cpu" else torch.float32):
-            raise TypeError("tensor dtype must match the selected backend")
         params = _host(p)
         params.setflags(write=False)
         prepared = spec.prepare(params)
@@ -52,11 +52,25 @@ class _Solve(torch.autograd.Function):
         return torch.from_numpy(values).to(p.device), None, None
 
 
-def solve(spec, p):
-    """Strict solve. Return concatenated x, u and T on the input device."""
-    return _Solve.apply(p, spec, True)[0]
+def _dispatch(spec, p, strict, audit):
+    if not isinstance(spec, Problem):
+        raise TypeError("expected Problem")
+    if p.layout != torch.strided or p.device.type not in ("cpu", "mps"):
+        raise TypeError("only strided CPU and explicit Metal MPS inputs are supported")
+    if p.device.type == "mps" and spec.backend != "metal":
+        raise TypeError("MPS requires backend='metal'")
+    if p.dtype != (torch.float64 if spec.backend == "cpu" else torch.float32):
+        raise TypeError("tensor dtype must match the selected backend")
+    if p.device.type == "mps" and not audit:
+        return _mps.Solve.apply(p, spec)
+    return _Solve.apply(p, spec, strict)
 
 
-def solve_with_status(spec, p):
+def solve(spec, p, *, audit=False):
+    """Return x, u and T. Failures raise except on asynchronous MPS (NaN)."""
+    return _dispatch(spec, p, True, audit)[0]
+
+
+def solve_with_status(spec, p, *, audit=False):
     """Return (values, converged). Exclude failed lanes from the loss."""
-    return _Solve.apply(p, spec, False)
+    return _dispatch(spec, p, False, audit)

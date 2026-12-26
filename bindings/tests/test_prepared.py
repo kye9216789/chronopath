@@ -104,7 +104,7 @@ def test_graph_lifetime_and_aliases(backend, passes):
         for i in (-1, 1, -1)
     ]
     start = stats()
-    y = solve(spec, param)
+    y = solve(spec, param, audit=True)
     ctx = y.grad_fn
     assert ctx.params.flags.owndata and not ctx.params.flags.writeable
     losses = [y[-1], y[1], y[-1]]
