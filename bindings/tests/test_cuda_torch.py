@@ -653,3 +653,39 @@ def test_alternating_precision():
         assert y.isfinite().all() and g.isfinite().all()
         bits = tuple(a.detach().cpu().numpy().tobytes() for a in (y, g))
         assert seen.setdefault(dtype, bits) == bits
+
+
+@pytest.mark.parametrize("dtype", ["f", "d"])
+def test_jvp_is_first_order_only(dtype):
+    spec, rows, direction, _, ref = double_case(0.001, True)
+    p, t = (parameter(x.astype(dtype)) for x in (rows, direction))
+    ad = torch.autograd.forward_ad
+    with ad.dual_level():
+        j = ad.unpack_dual(ct.solve(spec, ad.make_dual(p, t))).tangent
+    assert j.requires_grad is False and j.grad_fn is None
+    with pytest.raises(RuntimeError, match="does not require grad"):
+        torch.autograd.grad(j.sum(), t)
+    tol = 1e-5 if dtype == "f" else 1e-9
+    np.testing.assert_allclose(j.cpu(), ref[1], atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_trajectory_gradients(dtype):
+    import test_trajectory_torch as cases
+
+    def evaluate(device, precision):
+        array = cases.factory(device, precision == torch.float32)
+        loss = cases.problem(torch, array, ct.solve, device)
+        args = [
+            array(a).requires_grad_()
+            for a in (cases.CONTROLS, cases.WEIGHTS, cases.TIMES)
+        ]
+        value = loss(*args)
+        return value, *torch.autograd.grad(value, args)
+
+    actual = evaluate("cuda", dtype)
+    reference = evaluate("cpu", torch.float64)
+    tol = 1e-5 if dtype == torch.float32 else 1e-9
+    for got, expected in zip(actual, reference):
+        assert got.is_cuda and got.dtype == dtype and got.isfinite().all()
+        torch.testing.assert_close(got.double().cpu(), expected, rtol=tol, atol=tol)

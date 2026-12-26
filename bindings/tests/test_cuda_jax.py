@@ -282,3 +282,31 @@ def test_alternating_precision():
         bits = tuple(np.asarray(a).tobytes() for a in values)
         assert seen.setdefault(dtype, bits) == bits
         assert all(np.isfinite(a).all() for a in values)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@jax.enable_x64(True)
+def test_trajectory_gradients(dtype):
+    import test_trajectory_torch as cases
+
+    def evaluate(backend, precision):
+        def array(x):
+            return jnp.asarray(x, dtype=precision)
+
+        loss = cases.problem(jnp, array, cj.solve, backend)
+        args = tuple(map(array, (cases.CONTROLS, cases.WEIGHTS, cases.TIMES)))
+        fn = jax.jit(jax.value_and_grad(loss, (0, 1, 2)))
+        if backend == "cuda":
+            ir = fn.lower(*args).as_text()
+            assert cj._CUDA_TARGET in ir and "callback" not in ir.lower()
+        value, grads = fn(*args)
+        return value, *grads
+
+    actual = evaluate("cuda", dtype)
+    with jax.default_device(jax.devices("cpu")[0]):
+        reference = evaluate("cpu", jnp.float64)
+    tol = 1e-5 if dtype == jnp.float32 else 1e-9
+    for got, expected in zip(actual, reference):
+        assert got.devices() == {jax.devices("gpu")[0]} and got.dtype == dtype
+        assert np.isfinite(got).all()
+        np.testing.assert_allclose(got, expected, atol=tol, rtol=tol)

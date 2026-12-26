@@ -1,7 +1,11 @@
 """Eager first-order PyTorch autograd.
 
-FP32 inputs on MPS and FP32/FP64 inputs on CUDA use asynchronous device checks. Failed lanes return
-NaN values and zero gradients for zero cotangents. Nonzero failed cotangents
+ChronoPath rejects mixed floating dtypes at its entry points. PyTorch's
+torch.autograd.grad casts grad_outputs to the primal output dtype before
+calling Function.backward.
+
+MPS (FP32) and CUDA (FP32/FP64) use asynchronous device checks. Failed lanes
+return NaNs and zero gradients for zero cotangents. Nonzero failed cotangents
 and unsuccessful products return NaN gradients. Use solve_with_status to mask
 losses, or audit=True for synchronous Rust Phase I, FP64 replay and exceptions.
 CPU tensors always use the host path. Budget certification uses Problem.solve_budget

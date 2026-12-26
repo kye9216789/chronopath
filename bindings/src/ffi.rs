@@ -470,6 +470,9 @@ impl FramePrefix {
             }
         }
         .map_err(super::device_error)?;
+        if packed && io == src {
+            return Err("aliased CUDA tangent".into());
+        }
         if let Some(saved) = residual {
             if saved == state {
                 return Err("aliased CUDA residual".into());

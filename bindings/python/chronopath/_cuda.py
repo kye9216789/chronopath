@@ -112,14 +112,17 @@ class Solve(torch.autograd.Function):
         return y, mask
 
     @staticmethod
+    @torch.no_grad()
     def jvp(ctx, tangent, _spec):
         mask, state = ctx.saved_tensors
         batch, n, m, fixed, _ = ctx.dims
         double = state.dtype == torch.float64
-        if tangent.dtype != state.dtype:
+        seed = _plain(tangent).resolve_neg().contiguous()
+        if seed.device != state.device:
+            raise TypeError("CUDA tangent device must match the primal")
+        if seed.dtype != state.dtype:
             raise TypeError("CUDA tangent dtype must match the primal")
         with torch.cuda.device(state.device):
-            seed = tangent.resolve_neg().contiguous()
             io = state.new_zeros((batch, 1 + 3 * n + (4 if double else 6) * m))
             result = state.new_empty((*seed.shape[:-1], 2 * n))
             if double:
@@ -134,11 +137,11 @@ class Solve(torch.autograd.Function):
             _launch(
                 False,
                 ctx.dims,
-                state.clone(),
+                state.resolve_neg().clone(memory_format=torch.contiguous_format),
                 io,
                 seed,
                 result,
-                mask,
+                mask.contiguous(),
                 ctx.layout,
                 jvp=True,
             )
