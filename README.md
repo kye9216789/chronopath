@@ -28,11 +28,15 @@ directory. No package registry release is required.
 | Rust and NumPy | CPU | FP64, strict interior required for barrier |
 | Native Metal | Apple M1 Pro | FP32 Newton and products, CPU seed and replay, explicit lane errors |
 | PyTorch | eager CPU, explicit Metal via CPU or MPS tensors | FP64 CPU or FP32 Metal, device-resident MPS, first-order backward |
-| JAX | CPU arrays and CPU lowering | FP64 with x64 enabled, optional FP32 Metal host callback, first order |
+| JAX | CPU arrays and CPU lowering | FP64 with x64 enabled, optional FP32 Metal through native CPU XLA FFI, first order |
 
 Only arm64 macOS was release-tested. No CUDA, distributed transforms,
 higher derivatives or implicit device fallback. See [Phase 7](PHASE7.md)
-for final artifact checks and known limitations.
+for historical artifact checks. [Phase 8](PHASE8.md) compares two pinned
+Metal wheels on one M1 Pro. Only eager PyTorch MPS without audit keeps
+the training loop on the accelerator. JAX arrays stay on CPU even when
+the native solver uses Metal. Physical checks and time certificates run
+on CPU.
 
 ## Read results before using a trajectory
 
@@ -117,6 +121,7 @@ use `Problem.solve_budget` with a host array, then reuse the reported
 - [GPU implementation and synchronized timings](PHASE5.md)
 - [Python API, devices and transform coverage](PHASE6.md)
 - [Simulation, jerk study and release checks](PHASE7.md)
+- [Paired kernel and learning workflows, device placement and CP-1–46 scorecard](PHASE8.md)
 
 # Phase 0 research reference
 
