@@ -87,7 +87,10 @@ class PiecewisePolynomial:
 
         def output(value):
             masked = xp.where(valid.reshape(broadcast), value, float("nan"))
-            moved = xp.moveaxis(masked, 0, self.axis)
+            moved = masked
+            if self.axis:
+                move = xp.movedim if xp.__name__ == "torch" else xp.moveaxis
+                moved = move(masked, 0, self.axis)
             return moved.reshape(
                 self.c.shape[2 : 2 + self.axis]
                 + s.shape

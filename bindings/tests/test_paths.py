@@ -147,6 +147,20 @@ def finite_difference(data, s, hermite):
 if find_spec("torch"):
     import torch
 
+    @pytest.mark.parametrize("axis", [0, 1])
+    def test_torch_paired_batch(axis):
+        x = torch.tensor(X)
+        coefficients = torch.tensor(np.stack([C, -C]))
+        queries = torch.tensor(S)
+
+        def evaluate(c, s):
+            return PiecewisePolynomial(x, c, axis=axis).jets(s)
+
+        batch = torch.vmap(evaluate)(coefficients, queries)
+        for i in range(2):
+            for values, ref in zip(batch, evaluate(coefficients[i], queries[i])):
+                torch.testing.assert_close(values[i], ref)
+
     @pytest.mark.parametrize(
         "device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
     )
