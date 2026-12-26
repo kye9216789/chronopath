@@ -242,6 +242,8 @@ fn guarded_sum(a: f64, b: f64) -> Option<f64> {
         .then_some(v)
 }
 
+const MAX_RELATIVE_SLACK_ERROR: f64 = 128. * f64::EPSILON;
+
 impl RowPoint {
     fn fast(self, cross: &mut [f64; 2]) -> Option<Mixed> {
         let Self {
@@ -265,7 +267,7 @@ impl RowPoint {
                 || fp <= 0.
                 || ![min.next_down(), max.next_up()]
                     .iter()
-                    .all(|&e| e.is_normal() && (e / fp - 1.).abs() <= f64::EPSILON.sqrt())
+                    .all(|&e| e.is_normal() && (e / fp - 1.).abs() <= MAX_RELATIVE_SLACK_ERROR)
             {
                 return None;
             }
@@ -665,5 +667,188 @@ mod tests {
         };
         assert!(point.fast(&mut [0.; 2]).is_none());
         assert!(point.exact(&mut [0.; 2]).is_ok());
+    }
+
+    #[test]
+    fn offset_slacks_preserve_exact_mixed_and_cross_terms() {
+        let span = 1.786918341656629e9;
+        let x = [9.694204066935333e-14, 3.988446723501417e-19];
+        let center = 4.072772293159784e-8;
+        for (lo, hi) in [
+            (center - 1e-15, center + 1.004e-15),
+            (4.072772171781711e-8, 4.072772415486123e-8),
+        ] {
+            let mut grid = Grid::new(&[0., span / 2.], &[None, None]).unwrap();
+            grid.add(
+                0,
+                Endpoint::Left,
+                row(1355.769880826554, 420124.46458172007, lo, hi),
+            )
+            .unwrap();
+            let point = RowPoint {
+                r: grid.stages[0][0],
+                at: 0,
+                span,
+                x,
+                mu: 1e-6,
+                fixed: [None, None],
+            };
+            assert!(point.fast(&mut [0.; 2]).is_none());
+            assert!(point.exact(&mut [0.; 2]).is_ok());
+        }
+
+        let span = 9.292191527901361e-20;
+        let x = [1.7872322928320874, 0.001940119342802465];
+        let fixed = [Some(x[0]), None];
+        let mut grid = Grid::new(&[0., span / 2.], &fixed).unwrap();
+        grid.add(
+            0,
+            Endpoint::Right,
+            row(
+                81489.66047127063,
+                -10.172160923911962,
+                -1.5656470488630375e24,
+                -1.5634037820010353e24,
+            ),
+        )
+        .unwrap();
+        let point = RowPoint {
+            r: grid.stages[0][0],
+            at: 1,
+            span,
+            x,
+            mu: 1e-12,
+            fixed,
+        };
+        let initial = [41.61683315813333, 1.3687171499950104];
+        let mut cross = initial;
+        assert!(point.fast(&mut cross).is_none());
+        assert_eq!(cross, initial);
+        point.exact(&mut cross).unwrap();
+        assert_eq!(cross[1], -0.01116267090126577);
+    }
+
+    fn exact_active_block(grid: &Grid, mu: f64, i: usize) -> OwnedLinearization {
+        FALLBACKS.set(0);
+        let lin = grid
+            .linearize(Options {
+                mu,
+                max_iterations: 200,
+                ..Options::default()
+            })
+            .unwrap();
+        assert!(FALLBACKS.get() > 0);
+        let r = grid.stages[i][0];
+        let point = RowPoint {
+            r,
+            at: usize::from(matches!(r.at, Endpoint::Right)),
+            span: grid.spans[i],
+            x: [lin.p.x[i], lin.p.x[i + 1]],
+            mu,
+            fixed: [grid.fixed[i], grid.fixed[i + 1]],
+        };
+        assert!(point.fast(&mut [0.; 2]).is_none());
+        assert_eq!(lin.blocks[i].mixed, point.exact(&mut [0.; 2]).unwrap().0);
+        lin
+    }
+
+    #[test]
+    fn narrow_sliver_widening_and_one_sided_state_cancellation() {
+        for (half, mu) in [(2e-7, 1e-5), (1e-7, 1e-6), (1e-3, 1e-6)] {
+            let mut grid = Grid::new(&[0., 0.15, 0.30], &[Some(0.), None, Some(0.)]).unwrap();
+            grid.add(0, Endpoint::Left, row(1., 0., 1. - half, 1. + half))
+                .unwrap();
+            grid.add(1, Endpoint::Left, row(1., 0., -2., 2.)).unwrap();
+            let lin = exact_active_block(&grid, mu, 0);
+            if half == 2e-7 {
+                let mut d = lin.zeros();
+                d.rows[0] = [0., 0., 1., -1.];
+                let reference = 0.00599967592820888;
+                assert!((lin.jvp(&d).unwrap().seconds / reference - 1.).abs() <= 8. * f64::EPSILON);
+            }
+        }
+        let mut grid = Grid::new(&[0., 0.15, 0.30], &[Some(1.), None, Some(1.)]).unwrap();
+        grid.add(0, Endpoint::Left, row(1., -3., 0., 10.)).unwrap();
+        grid.add(1, Endpoint::Left, row(0., 1., 0., 1.9 + 3e-7))
+            .unwrap();
+        let lin = exact_active_block(&grid, 1e-9, 0);
+        let v = lin
+            .vjp(&Profile {
+                x: vec![0.; 3],
+                u: vec![0.; 2],
+                seconds: 1.,
+            })
+            .unwrap();
+        assert!((v.rows[0][0] / 0.00025420243672858854 - 1.).abs() <= 8. * f64::EPSILON);
+    }
+
+    #[test]
+    fn small_mu_on_decimal_grid_preserves_active_column() {
+        let nodes: Vec<_> = (0..=16).map(|i| i as f64 * 0.1).collect();
+        let mut fixed = [None; 17];
+        fixed[0] = Some(0.);
+        fixed[16] = Some(0.);
+        let mut grid = Grid::new(&nodes, &fixed).unwrap();
+        for i in 0..16 {
+            grid.add(i, Endpoint::Left, row(1., 0.3, -1., 1.)).unwrap();
+        }
+        let lin = exact_active_block(&grid, 1e-7, 5);
+        let mut d = lin.zeros();
+        d.rows[5][1] = 1.;
+        let j = lin.jvp(&d).unwrap();
+        assert!((j.x[4] / -8.949629733934345e-10 - 1.).abs() <= 8. * f64::EPSILON);
+    }
+
+    #[test]
+    fn ordinary_four_lane_batches_need_no_exact_derivative_rows() {
+        for step in [1. / 16., 0.1] {
+            let nodes: Vec<_> = (0..=16).map(|i| i as f64 * step).collect();
+            let mut fixed = [None; 17];
+            fixed[0] = Some(0.);
+            fixed[16] = Some(0.);
+            for b in [0., 1e-15, 0.3] {
+                for lane in 0..4 {
+                    let mut grid = Grid::new(&nodes, &fixed).unwrap();
+                    for i in 0..16 {
+                        let upper = if i == 0 { 1. + lane as f64 / 16. } else { 1. };
+                        grid.add(i, Endpoint::Left, row(1., b, -1., upper)).unwrap();
+                    }
+                    FALLBACKS.set(0);
+                    solve(grid).linearize().unwrap();
+                    assert_eq!(FALLBACKS.get(), 0, "step={step} b={b} lane={lane}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_offset_and_cp39_active_rows_keep_exact_derivatives() {
+        let mut grid = Grid::new(&[0., 0.5], &[Some(1.), None]).unwrap();
+        grid.add(0, Endpoint::Left, row(1., 1e4, 1e4 - 1e-3, 1e4 + 1.004e-3))
+            .unwrap();
+        let lin = exact_active_block(&grid, 0.02, 0);
+        let mut d = lin.zeros();
+        d.rows[0][0] = 1.;
+        assert!(
+            (lin.jvp(&d).unwrap().x[1] / -9.278761791329206e-6 - 1.).abs() <= 8. * f64::EPSILON
+        );
+
+        let ds = 0.2;
+        let mut grid = Grid::new(
+            &[0., ds, 2. * ds, 3. * ds],
+            &[Some(0.), None, None, Some(0.)],
+        )
+        .unwrap();
+        let (small, large) = (2f64.powi(-12), 2f64.powi(15));
+        grid.add(0, Endpoint::Left, row(2. * ds, 0., -small, small))
+            .unwrap();
+        grid.add(1, Endpoint::Right, row(1., -2.5, -20. * small, 20. * small))
+            .unwrap();
+        grid.add(2, Endpoint::Left, row(2. * ds, 0., -large, large))
+            .unwrap();
+        let lin = exact_active_block(&grid, 0.02, 0);
+        let mut d = lin.zeros();
+        d.rows.fill([0.1, 0.2, -0.3, 0.4]);
+        assert!((lin.jvp(&d).unwrap().x[1] / 0.3992884224745608 - 1.).abs() <= 8. * f64::EPSILON);
     }
 }
