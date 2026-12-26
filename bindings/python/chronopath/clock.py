@@ -51,8 +51,58 @@ def _segments(xp, prefix, t):
     return (right - 1).clip(0, prefix.shape[-1] - 2)
 
 
+def _stop_gradient(xp, a):
+    if xp is np:
+        return a
+    if xp.__name__ == "torch":
+        return a.detach()
+    from jax import lax
+
+    return lax.stop_gradient(a)
+
+
+def _speeds(xp, x):
+    moving = x > 0
+    return xp.where(moving, xp.sqrt(xp.where(moving, x, 1.0)), 0.0)
+
+
+def _prefix(xp, dt, profile):
+    ends = xp.cumsum(dt, -1)
+    if profile.shape[-1] != dt.shape[-1] + 1:
+        ends = xp.concatenate((ends[..., :-1], profile[..., -1:]), -1)
+    return xp.concatenate((xp.zeros_like(dt[..., :1]), ends), -1)
+
+
+def _valid_profiles(xp, s, profile):
+    s, profile = _stop_gradient(xp, s), _stop_gradient(xp, profile)
+    k = s.shape[-1]
+    x = profile[..., :k]
+    ok = xp.isfinite(profile).all(-1) & xp.isfinite(s).all(-1) & (x >= 0).all(-1)
+    s = xp.where(ok[..., None], s, 0.0)
+    x = xp.where(ok[..., None], x, 0.0)
+    ds = s[..., 1:] - s[..., :-1]
+    v = _speeds(xp, x)
+    speed = (v[..., :-1] + v[..., 1:]) * 0.5
+    limit = xp.finfo(s.dtype).max
+    time_limit = limit * speed.clip(0.0, 1.0)
+    ok = ok & ((ds > 0) & (ds <= time_limit) & (speed > 0)).all(-1)
+    dt = xp.where(ok[..., None], ds, 0.0) / xp.where(ok[..., None], speed, 1.0)
+    ok = ok & ((dt > 0) & (dt <= time_limit)).all(-1)
+    if profile.shape[-1] == k:
+        delta = xp.abs(x[..., 1:] - x[..., :-1])
+        ratio_limit = limit * ds.clip(0.0, 1.0)
+        ok = ok & (delta <= ratio_limit).all(-1)
+        ratio = xp.where(ok[..., None], delta, 0.0) / xp.where(ok[..., None], ds, 1.0)
+        ok = ok & (ratio <= ratio_limit).all(-1)
+    prefix = _prefix(xp, xp.where(ok[..., None], dt, 0.0), profile)
+    return (
+        ok & xp.isfinite(prefix[..., -1]) & (prefix[..., 1:] > prefix[..., :-1]).all(-1)
+    )
+
+
 def evaluate(s, profile, t):
     """s[..., K], profile[..., K] = x or profile[..., 2K] = [x, u, T], t[..., Q] or scalar.
+    Packed T defines the final knot. Packed u and T must be solver-consistent.
     Zero x denotes a fixed stop. Invalid outputs are zero with false validity masks.
     """
     xp = _namespace(profile)
@@ -75,26 +125,20 @@ def evaluate(s, profile, t):
     batch = np.broadcast_shapes(s.shape[:-1], profile.shape[:-1], t.shape[:-1])
     s, profile, t = (xp.broadcast_to(a, batch + a.shape[-1:]) for a in (s, profile, t))
 
-    x = profile[..., :k]
-    ok = xp.isfinite(profile).all(-1) & xp.isfinite(s).all(-1) & (x >= 0).all(-1)
+    ok = _valid_profiles(xp, s, profile)
     s = xp.where(ok[..., None], s, 0.0)
+    profile = xp.where(ok[..., None], profile, 0.0)
+    x = profile[..., :k]
+    x = xp.where(x > 0, x, 0.0)
+    v = _speeds(xp, x)
     ds = s[..., 1:] - s[..., :-1]
-    ok = ok & (ds > 0).all(-1) & xp.isfinite(ds).all(-1)
-    moving = (x > 0) & ok[..., None]
-    x = xp.where(moving, x, 0.0)
-    v = xp.where(moving, xp.sqrt(xp.where(moving, x, 1.0)), 0.0)
     speed = (v[..., :-1] + v[..., 1:]) * 0.5
-    ok = ok & (speed > 0).all(-1)
-    ds = xp.where(ok[..., None], ds, 1.0)
     dt = ds / xp.where(ok[..., None], speed, 1.0)
+    prefix = _prefix(xp, dt, profile)
     if profile.shape[-1] == k:
-        u = (x[..., 1:] - x[..., :-1]) / ds * 0.5
+        u = (x[..., 1:] - x[..., :-1]) / xp.where(ok[..., None], ds, 1.0) * 0.5
     else:
         u = profile[..., k:-1]
-    prefix = xp.concatenate((xp.zeros_like(dt[..., :1]), xp.cumsum(dt, -1)), -1)
-    ok = ok & xp.isfinite(prefix[..., -1]) & xp.isfinite(u).all(-1)
-    ok = ok & (prefix[..., 1:] > prefix[..., :-1]).all(-1)
-    prefix = xp.where(ok[..., None], prefix, 0.0)
     total = prefix[..., -1]
     valid = ok[..., None] & xp.isfinite(t) & (t >= 0) & (t <= total[..., None])
     t = xp.where(valid, t, 0.0)
@@ -108,8 +152,13 @@ def evaluate(s, profile, t):
     r = t - gather(prefix)
     a = gather(u)
     velocity = gather(v)
-    position = gather(s) + (velocity + 0.5 * a * r) * r
-    w = velocity + a * r
+    final_stop = (i == k - 2) & (r > 0) & (velocity + a * r <= 0)
+    terminal = valid & ((t == total[..., None]) | final_stop)
+    offset = xp.where(terminal, t - total[..., None], r)
+    velocity = xp.where(terminal, v[..., -1:], velocity)
+    origin = xp.where(terminal, s[..., -1:], gather(s))
+    position = origin + (velocity + 0.5 * a * offset) * offset
+    w = velocity + a * offset
     switch = (r == 0) & (a != gather(u, (i - 1).clip(0, k - 2)))
     nonsmooth = valid & ((t == 0) | (t == total[..., None]) | switch)
     if scalar:

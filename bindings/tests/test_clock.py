@@ -127,6 +127,155 @@ def test_invalid_lanes_and_queries(backend):
     np.testing.assert_array_equal(host(dt), [3, 0, 0, 0, 0])
 
 
+def gradients(xp, f, *args):
+    if xp.__name__ == "torch":
+        inputs = tuple(a.requires_grad_() for a in args)
+        return xp.autograd.grad(f(*inputs), inputs)
+    import jax
+
+    return jax.jit(jax.grad(f, tuple(range(len(args)))))(*args)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_rejected_profile_gradients(backend, dtype):
+    xp, array = backend
+    if dtype == np.float32:
+        tiny, normal, huge, slow, short, under = 1e-40, 1e-37, 1e30, 1e-30, 1e-37, 1e-42
+    else:
+        tiny, normal, huge, slow, short, under = (
+            1e-310,
+            1e-307,
+            1e200,
+            1e-250,
+            1e-315,
+            1e-312,
+        )
+    grid = np.array([1, 1, 10, huge, short, 1], dtype)[:, None] * np.arange(
+        3, dtype=dtype
+    )
+    speeds = np.array(
+        [
+            [0, 4, 0],
+            [0, tiny, 4],
+            [0, normal, 4],
+            [0, slow, 0],
+            [0, 100, 0] if dtype == np.float32 else [1, 2, 1],
+            [0, under, 0],
+        ],
+        dtype,
+    )
+    inputs = array(grid), array(speeds), array(np.array([0.5, -1.0], dtype))
+    y = clock.evaluate(*inputs)
+    np.testing.assert_array_equal(
+        host(y.profile_valid), [True, False, False, False, False, False]
+    )
+    for a in y[:5]:
+        np.testing.assert_array_equal(host(a)[1:], 0)
+    if xp is np:
+        return
+
+    def loss(s, x, t):
+        z = clock.evaluate(s, x, t)
+        return (z.s + z.w + z.u).sum() + z.prefix.sum() + z.T.sum()
+
+    ds, dx, dt = gradients(xp, loss, *inputs)
+    for grad in (ds, dx):
+        assert np.isfinite(host(grad)).all()
+        np.testing.assert_array_equal(host(grad)[1:], 0)
+    np.testing.assert_array_equal(host(dt), [3, 0])
+
+
+@pytest.mark.parametrize(
+    "dtype,small,large", [(np.float32, 1e-20, 1e30), (np.float64, 1e-200, 1e220)]
+)
+def test_shared_speed_overflow(backend, dtype, small, large):
+    xp, array = backend
+    s = array(np.array([[0, 1], [0, large]], dtype))
+    x = array(np.array([small, small], dtype))
+    t = array(np.array([0.25], dtype))
+    y = clock.evaluate(s, x, t)
+    np.testing.assert_array_equal(host(y.profile_valid), [True, False])
+    if xp is np:
+        return
+    (dx,) = gradients(xp, lambda a: clock.evaluate(s, a, t).T.sum(), x)
+    np.testing.assert_allclose(
+        host(dx), -0.25 / small**1.5, rtol=5 * np.finfo(dtype).eps
+    )
+
+
+@pytest.mark.parametrize("dtype,small", [(np.float32, 1e-14), (np.float64, 4e-32)])
+def test_terminal_stop_large_prefix(backend, dtype, small):
+    xp, array = backend
+    s = array(np.arange(4, dtype=dtype))
+    x = array(np.array([0, small, 2.25, 0], dtype))
+    evaluate = clock.evaluate
+    if xp.__name__ == "jax.numpy":
+        import jax
+
+        evaluate = jax.jit(evaluate)
+    end = 3
+    zero = array(np.array(0, dtype))
+    if not host(evaluate(s, x, zero).profile_valid):
+        speed = xp.sqrt(x)
+        ends = xp.cumsum(2 / (speed[:-1] + speed[1:]), -1)
+        assert host(ends)[-1] == host(ends)[-2]
+        end = 3.5
+        s = array(np.array([0, 1, 2, end], dtype))
+    acceleration = -1.125 / (end - 2)
+    total = host(evaluate(s, x, zero).T)
+    times = array(
+        np.array(
+            [np.nextafter(total, dtype(0)), total, np.nextafter(total, dtype(np.inf))],
+            dtype,
+        )
+    )
+    y = evaluate(s, x, times)
+    np.testing.assert_array_equal(host(y.valid), [True, True, False])
+    np.testing.assert_array_equal(host(y.nonsmooth), [True, True, False])
+    np.testing.assert_array_equal(host(y.s), [2, end, 0])
+    np.testing.assert_array_equal(host(y.w), [1.5, 0, 0])
+    np.testing.assert_array_equal(host(y.u), [acceleration, acceleration, 0])
+    if xp is np:
+        return
+    for field, expected in [("s", 0), ("w", acceleration)]:
+
+        def loss(t):
+            return getattr(evaluate(s, x, t), field).sum()
+
+        (dt,) = gradients(xp, loss, array(total))
+        assert host(dt) == expected
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_packed_terminal_neighbors(backend, dtype):
+    xp, array = backend
+    s = array(np.arange(3, dtype=dtype))
+    p = np.tile(np.array([0, 4, 0, 2, -2, 2], dtype), (2, 1))
+    p[:, -1] = np.nextafter(p[:, -1], np.array([0, 3], dtype))
+    total = p[:, -1]
+    times = np.stack(
+        [np.nextafter(total, dtype(0)), total, np.nextafter(total, dtype(np.inf))], -1
+    )
+    y = clock.evaluate(s, array(p), array(times))
+    np.testing.assert_array_equal(host(y.T), total)
+    np.testing.assert_array_equal(host(y.prefix)[:, -1], total)
+    np.testing.assert_array_equal(host(y.valid), [[1, 1, 0]] * 2)
+    np.testing.assert_array_equal(host(y.nonsmooth), [[0, 1, 0]] * 2)
+    np.testing.assert_array_equal(host(y.s)[:, 1], 2)
+    np.testing.assert_array_equal(host(y.w)[:, 1], 0)
+    np.testing.assert_array_equal(host(y.u)[:, 1], -2)
+    assert (host(y.w) >= 0).all()
+    if xp is np:
+        return
+
+    def loss(profile):
+        y = clock.evaluate(s, profile, profile[..., -1:])
+        return y.T.sum() + y.s.sum() + y.w.sum()
+
+    (grad,) = gradients(xp, loss, array(p))
+    np.testing.assert_array_equal(host(grad)[:, -1], 1)
+
+
 def test_shapes_and_packed_validation():
     s = np.arange(3.0)
     p = np.array([0.0, 4.0, 0.0, 2.0, -2.0, 2.0])
@@ -134,6 +283,9 @@ def test_shapes_and_packed_validation():
         bad = p.copy()
         bad[i] = np.nan
         assert not clock.evaluate(s, bad, np.array(0.1)).valid
+    collapsed = p.copy()
+    collapsed[-1] = 1.0
+    assert not clock.evaluate(s, collapsed, np.array(0.5)).profile_valid
     y = clock.evaluate(s, np.broadcast_to(p, (2, 1, 6)), np.zeros((3, 4)))
     assert y.s.shape == (2, 3, 4) and y.valid.all()
     with pytest.raises(TypeError):
@@ -231,7 +383,7 @@ def objective(s, profile, fractions):
     return (y.s + 0.3 * y.w + 0.1 * y.u).sum() + 0.2 * y.T.sum()
 
 
-def test_solver_gradient(backend):
+def solver(backend):
     xp, array = backend
     if xp is np:
 
@@ -248,7 +400,41 @@ def test_solver_gradient(backend):
         from chronopath.jax import solve
 
         cuda = jax.devices()[0].platform == "gpu"
-    spec = problem(cuda)
+    return solve, problem(cuda)
+
+
+def test_solver_endpoints(backend):
+    xp, array = backend
+    solve, spec = solver(backend)
+    params = np.tile(np.array([1, 0, -1, 1], spec.dtype), (256, 4))
+    params[:, 3::4] = np.random.default_rng(54).uniform(0.75, 1.25, (256, 4))
+    s = array(np.array(spec.nodes, spec.dtype))
+
+    def endpoint(p):
+        profile = solve(spec, p)
+        return profile, clock.evaluate(s, profile, profile[..., -1:])
+
+    if xp.__name__ == "jax.numpy":
+        import jax
+
+        endpoint = jax.jit(endpoint)
+    profile, y = endpoint(array(params))
+    assert host(y.valid).all() and host(y.nonsmooth).all()
+    np.testing.assert_array_equal(host(y.T), host(profile)[:, -1])
+    np.testing.assert_array_equal(host(y.s), 1)
+    np.testing.assert_array_equal(host(y.w), 0)
+    np.testing.assert_array_equal(host(y.u)[:, 0], host(profile)[:, -2])
+    total = host(y.T)
+    neighbors = np.stack([np.nextafter(total, 0), np.nextafter(total, np.inf)], -1)
+    z = clock.evaluate(s, profile, array(neighbors))
+    assert host(z.valid)[:, 0].all() and not host(z.valid)[:, 1].any()
+    assert not host(z.nonsmooth).any() and (host(z.w) >= 0).all()
+
+
+def test_solver_gradient(backend):
+    xp, array = backend
+    solve, spec = solver(backend)
+    cuda = spec.backend == "cuda"
     cpu = problem(False)
     row = np.tile([1.0, 0.0, -1.0, 1.0], 4)
     fractions = np.array([0.13, 0.41, 0.62, 0.86])
@@ -274,6 +460,8 @@ def test_solver_gradient(backend):
         value.backward()
         grad = p.grad
     else:
+        import jax
+
         compiled = jax.jit(jax.value_and_grad(loss))
         ir = str(compiled.lower(p).compiler_ir(dialect="stablehlo"))
         assert "callback" not in ir.lower()
