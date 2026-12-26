@@ -531,3 +531,211 @@ fn constant_rows_keep_mixed_partials_and_reject_nonpositive_slack() {
         assert!(matches!(batch.results()[0], Err(Error::Unsupported)));
     }
 }
+
+#[test]
+fn alternating_precision_primary_context() {
+    let g = grid(8, 1.);
+    let fp32 = || {
+        let gpu = Cuda::new().unwrap();
+        let batch = gpu.solve(std::slice::from_ref(&g), &[0.02]).unwrap();
+        let y = batch.results()[0].as_ref().unwrap();
+        y.x.iter()
+            .chain([&y.seconds, &y.residual, &y.device_residual])
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let fp64 = || {
+        CudaF64::new()
+            .unwrap()
+            .phase_one(std::slice::from_ref(&g))
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap()
+    };
+    let single = fp32();
+    let double = fp64();
+    let loaded = initializations();
+    assert_eq!(loaded, 2);
+    let alternate = || {
+        for _ in 0..8 {
+            assert_eq!(fp32(), single);
+            assert_eq!(fp64(), double);
+        }
+    };
+    alternate();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(alternate);
+        }
+    });
+    assert_eq!(initializations(), loaded);
+}
+
+#[test]
+fn phase_one_f64_thin_intersections() {
+    use chronopath::interior::PhaseFailure::*;
+    let gpu = CudaF64::new().unwrap();
+    let mut cases = Vec::new();
+    for e in [-900, -100, 0, 100, 900] {
+        let scale = 2f64.powi(e);
+        for ulps in [-2i64, -1, 0, 1, 2, 3, 4, 16, 256] {
+            let mut g = Grid::new(&[0., 0.125, 1.], &[Some(0.), None, Some(0.)]).unwrap();
+            let hi = f64::from_bits(scale.to_bits().checked_add_signed(ulps).unwrap());
+            for (i, at, lo, high) in [(0, Right, scale, 2. * scale), (1, Left, 0., hi)] {
+                g.add(
+                    i,
+                    at,
+                    Row::new(0., scale, Bounds::new(lo, high).unwrap()).unwrap(),
+                )
+                .unwrap();
+            }
+            cases.push((g, ulps, scale, hi));
+        }
+    }
+    let grids: Vec<_> = cases.iter().map(|c| c.0.clone()).collect();
+    for ((g, ulps, scale, hi), result) in cases.into_iter().zip(gpu.phase_one(&grids).unwrap()) {
+        let cpu = g.phase_one().map(|p| p.x);
+        assert_eq!(result, cpu, "{scale:e} {ulps}");
+        match ulps {
+            ..=-1 => assert_eq!(result, Err(Infeasible)),
+            0 => assert_eq!(result, Err(BoundaryOnly)),
+            1 => assert_eq!(result, Err(Unresolved)),
+            _ => {
+                let x = result.unwrap();
+                assert_eq!((x[0], x[2]), (0., 0.));
+                assert!(x[1] > 1. && rational(scale) * rational(x[1]) < rational(hi));
+            }
+        }
+    }
+}
+
+fn rational(x: f64) -> num_rational::BigRational {
+    num_rational::BigRational::from_float(x).unwrap()
+}
+
+#[test]
+fn phase_one_f64_uneven_multistage() {
+    let gpu = CudaF64::new().unwrap();
+    let nodes = [0., 0.13, 0.45, 0.5, 1.];
+    let mut grids = Vec::new();
+    let mut raw = Vec::new();
+    for k in 1..=64 {
+        let mut g = Grid::new(&nodes, &[Some(0.25), None, None, None, Some(0.5)]).unwrap();
+        let mut rows = Vec::new();
+        for i in 0..4 {
+            for j in 0..k {
+                let right = (i + j) % 2 == 0;
+                let scale = 2f64.powi((j * 37 % 101) as i32 - 50);
+                let a = if right { scale } else { -scale };
+                let b = scale * (j as f64 - 32.) / 64.;
+                let row = Row::new(a, b, Bounds::new(-4. * scale, 4. * scale).unwrap()).unwrap();
+                g.add(i, if right { Right } else { Left }, row).unwrap();
+                rows.push((i, right, row));
+            }
+        }
+        raw.push(rows);
+        grids.push(g);
+    }
+    for ((g, rows), result) in grids.iter().zip(raw).zip(gpu.phase_one(&grids).unwrap()) {
+        g.phase_one().unwrap();
+        let x = result.unwrap();
+        assert_eq!((x[0], x[4]), (0.25, 0.5));
+        assert!(x.iter().all(|v| v.is_finite() && *v > 0.));
+        for (i, right, row) in rows {
+            let span = rational(2. * (nodes[i + 1] - nodes[i]));
+            let u = (rational(x[i + 1]) - rational(x[i])) / span;
+            let value = rational(row.a) * u + rational(row.b) * rational(x[i + usize::from(right)]);
+            assert!(rational(row.bounds.lower) < value && value < rational(row.bounds.upper));
+        }
+    }
+}
+
+#[test]
+fn phase_one_f64_constants_and_limits() {
+    use chronopath::interior::PhaseFailure::Unresolved;
+    let gpu = CudaF64::new().unwrap();
+    let mut g = Grid::new(&[0., 0.5], &[None, None]).unwrap();
+    let add = |g: &mut Grid, a, b, lo, hi| {
+        g.add(
+            0,
+            Left,
+            Row::new(a, b, Bounds::new(lo, hi).unwrap()).unwrap(),
+        )
+        .unwrap()
+    };
+    let empty = g.clone();
+    add(&mut g, 0., 0., -1., 1.);
+    let interior = g.clone();
+    add(&mut g, 0., 0., 0., 1.);
+    let mut overflow = Grid::new(&[0., f64::MIN_POSITIVE], &[None, None]).unwrap();
+    add(&mut overflow, f64::MAX, 0., -1., 1.);
+    let cases = [empty, interior, g.clone(), overflow];
+    for case in &cases[..3] {
+        case.phase_one().unwrap();
+    }
+    assert_eq!(
+        gpu.phase_one(&cases).unwrap(),
+        [
+            Ok(vec![1., 1.]),
+            Ok(vec![1., 1.]),
+            Err(Unresolved),
+            Err(Unresolved)
+        ]
+    );
+    for _ in 2..65 {
+        add(&mut g, 0., 1., 0., 2.);
+    }
+    assert_eq!(gpu.phase_one(&[g]), Err(Error::Shape));
+    assert_eq!(gpu.phase_one(&[]), Err(Error::Shape));
+    assert_eq!(
+        gpu.phase_one(&[grid(2, 1.), grid(3, 1.)]),
+        Err(Error::Shape)
+    );
+    assert_eq!(gpu.phase_one(&[grid(1024, 1.)]), Err(Error::Shape));
+}
+
+#[test]
+fn phase_one_f64_padded_byte_limit() {
+    let gpu = CudaF64::new().unwrap();
+    let nodes: Vec<_> = (0..=128).map(f64::from).collect();
+    let empty = Grid::new(&nodes, &[None; 129]).unwrap();
+    let mut grids = vec![empty; 384];
+    for i in 0..128 {
+        for _ in 0..64 {
+            grids[0]
+                .add(
+                    i,
+                    Left,
+                    Row::new(1., 0., Bounds::new(-1., 1.).unwrap()).unwrap(),
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(gpu.phase_one(&grids), Err(Error::Allocation));
+}
+
+#[test]
+fn phase_one_f64_cancellation() {
+    use chronopath::interior::PhaseFailure::*;
+    let gpu = CudaF64::new().unwrap();
+    let grids = [1f64.next_down(), 1., 1f64.next_up()].map(|b| {
+        let mut g = Grid::new(&[0., 0.5], &[None, Some(1.)]).unwrap();
+        g.add(
+            0,
+            Left,
+            Row::new(1., b, Bounds::new(1., 2.).unwrap()).unwrap(),
+        )
+        .unwrap();
+        g
+    });
+    assert_eq!(grids[0].phase_one().unwrap_err(), BoundaryOnly);
+    assert!(grids[1].phase_one().is_ok());
+    assert!(grids[2].phase_one().is_ok());
+    let result = gpu.phase_one(&grids).unwrap();
+    assert_eq!(result[0], Err(BoundaryOnly));
+    assert_eq!(result[1], Err(Unresolved));
+    let x = result[2].as_ref().unwrap();
+    let value = rational(x[1]) - rational(x[0]) + rational(1f64.next_up()) * rational(x[0]);
+    assert!(rational(1.) < value && value < rational(2.));
+}

@@ -3,7 +3,7 @@ use crate::{
     barrier::replay_gpu,
     budget::Budget,
     grid::{Endpoint, Grid},
-    interior::Problem,
+    interior::{PhaseFailure, Problem},
 };
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -40,7 +40,14 @@ unsafe extern "C" {
         kernel_count: i32,
     ) -> *mut c_void;
     fn cpc_drop(p: *mut c_void);
-    fn cpc_state(p: *mut c_void, data: *const f32, bytes: usize) -> *mut c_void;
+    fn cpc_open_f64(src: *const c_char, limit: *mut u64, created: *mut i32) -> *mut c_void;
+    fn cpc_phase_one_f64(
+        state: *mut c_void,
+        dims: *const u32,
+        output: *mut f64,
+        bytes: usize,
+    ) -> i32;
+    fn cpc_state(p: *mut c_void, data: *const c_void, bytes: usize) -> *mut c_void;
     fn cpc_run(
         p: *mut c_void,
         state: *mut c_void,
@@ -493,8 +500,10 @@ extern "C" __global__ void unpack_jvp(float *result,const float *scratch,Params 
         }
         let upload = size_of_val(input.as_slice());
         let state = Handle(
-            NonNull::new(unsafe { cpc_state(self.ctx.device.as_ptr(), input.as_ptr(), upload) })
-                .ok_or(Error::Allocation)?,
+            NonNull::new(unsafe {
+                cpc_state(self.ctx.device.as_ptr(), input.as_ptr().cast(), upload)
+            })
+            .ok_or(Error::Allocation)?,
         );
         let mut io = vec![0.; batch * width];
         let device_seconds = self.dispatch(
@@ -717,6 +726,134 @@ impl OwnedBatch {
     }
 }
 
+pub struct CudaF64 {
+    ctx: Context,
+    limit: u64,
+}
+
+pub type PhaseOneResult = Result<Vec<f64>, PhaseFailure>;
+
+struct PhaseBatch {
+    state: Handle,
+    dims: [u32; 4],
+}
+
+impl CudaF64 {
+    pub fn new() -> Result<Self, Error> {
+        let src = concat!(include_str!("solver_f64.cu"), "\0");
+        let mut created = 0;
+        let mut limit = 0;
+        let device =
+            NonNull::new(unsafe { cpc_open_f64(src.as_ptr().cast(), &mut limit, &mut created) })
+                .ok_or(Error::Unavailable)?;
+        INITS.fetch_add(created as usize, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self {
+            ctx: Context { device },
+            limit,
+        })
+    }
+
+    pub fn phase_one(&self, grids: &[Grid]) -> Result<Vec<PhaseOneResult>, Error> {
+        self.prepare(grids, 0.)?.run()
+    }
+
+    fn prepare(&self, grids: &[Grid], fill: f64) -> Result<PhaseBatch, Error> {
+        let batch = grids.len();
+        let n = grids.first().ok_or(Error::Shape)?.fixed.len();
+        if batch > 65536 || n > 1024 || grids.iter().any(|g| g.fixed.len() != n) {
+            return Err(Error::Shape);
+        }
+        let mut rows = 0;
+        for grid in grids {
+            let mut count = 0;
+            for stage in &grid.stages {
+                if stage.len() > 64 {
+                    return Err(Error::Shape);
+                }
+                count += stage.len();
+            }
+            rows = rows.max(count);
+        }
+        if rows > 8192 {
+            return Err(Error::Shape);
+        }
+        let stride = 5 * n + 11 * rows;
+        let words = batch.checked_mul(stride + n + 1).ok_or(Error::Allocation)?;
+        let bytes = words
+            .checked_mul(size_of::<f64>())
+            .ok_or(Error::Allocation)?;
+        if bytes > 1 << 28 || bytes as u64 > self.limit {
+            return Err(Error::Allocation);
+        }
+        let mut input = vec![fill; words];
+        for (grid, lane) in grids
+            .iter()
+            .zip(input[batch * (n + 1)..].chunks_exact_mut(stride))
+        {
+            let (nodes, packed) = lane.split_at_mut(3 * n);
+            let mut j = 0;
+            for (i, fixed) in grid.fixed.iter().enumerate() {
+                nodes[3 * i] = fixed.unwrap_or(-1.);
+                nodes[3 * i + 2] = j as f64;
+                if i + 1 == n {
+                    break;
+                }
+                nodes[3 * i + 1] = grid.spans[i];
+                for row in &grid.stages[i] {
+                    packed[5 * j..5 * j + 5].copy_from_slice(&[
+                        row.row.a,
+                        row.row.b,
+                        row.bounds().lower,
+                        row.bounds().upper,
+                        f64::from(matches!(row.at, Endpoint::Right)),
+                    ]);
+                    j += 1;
+                }
+            }
+        }
+        let state = Handle(
+            NonNull::new(unsafe {
+                cpc_state(self.ctx.device.as_ptr(), input.as_ptr().cast(), bytes)
+            })
+            .ok_or(Error::Allocation)?,
+        );
+        Ok(PhaseBatch {
+            state,
+            dims: [batch as u32, n as u32, stride as u32, rows as u32],
+        })
+    }
+}
+
+impl PhaseBatch {
+    fn run(&mut self) -> Result<Vec<PhaseOneResult>, Error> {
+        let width = self.dims[1] as usize + 1;
+        let mut output = vec![0.; self.dims[0] as usize * width];
+        if unsafe {
+            cpc_phase_one_f64(
+                self.state.0.as_ptr(),
+                self.dims.as_ptr(),
+                output.as_mut_ptr(),
+                size_of_val(output.as_slice()),
+            )
+        } != 0
+        {
+            return Err(Error::Dispatch);
+        }
+        output
+            .chunks_exact(width)
+            .map(|lane| {
+                Ok(match lane[0] {
+                    1. => Ok(lane[1..].to_vec()),
+                    2. => Err(PhaseFailure::Infeasible),
+                    3. => Err(PhaseFailure::BoundaryOnly),
+                    0. => Err(PhaseFailure::Unresolved),
+                    _ => return Err(Error::Dispatch),
+                })
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,5 +873,62 @@ mod tests {
         let mut state = [0.; 128];
         prepare(&g, 0.02, &mut state, &mut vec![]).unwrap();
         assert_eq!(state[1], 2.);
+    }
+
+    #[test]
+    fn equal_kernel_counts_do_not_alias_programs() {
+        let double = CudaF64::new().unwrap();
+        let mut name = [0; 256];
+        let mut limit = 0;
+        let mut created = 0;
+        let single = unsafe {
+            cpc_open_stream(
+                concat!(include_str!("solver.cu"), "\0").as_ptr().cast(),
+                name.as_mut_ptr(),
+                name.len(),
+                &mut limit,
+                &mut created,
+                std::ptr::null_mut(),
+                -1,
+                1,
+            )
+        };
+        assert!(!single.is_null());
+        assert_ne!(single, double.ctx.device.as_ptr());
+        assert_eq!(double.ctx.device, CudaF64::new().unwrap().ctx.device);
+    }
+
+    #[test]
+    fn phase_one_recycled_storage() {
+        let gpu = CudaF64::new().unwrap();
+        let grids = [(1., 3.), (-2., -1.), (1., 1.), (1., 1f64.next_up())].map(|(lo, hi)| {
+            let mut g = Grid::new(&[0., 0.5, 1.], &[Some(0.), None, Some(0.)]).unwrap();
+            g.add(
+                0,
+                Endpoint::Right,
+                Row::new(0., 1., Bounds::new(lo, hi).unwrap()).unwrap(),
+            )
+            .unwrap();
+            g
+        });
+        let expected = vec![
+            Ok(vec![0., 2., 0.]),
+            Err(PhaseFailure::Infeasible),
+            Err(PhaseFailure::BoundaryOnly),
+            Err(PhaseFailure::Unresolved),
+        ];
+        for poison in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e-5,
+            1e5,
+            f64::from_bits(0xdeadbeefdeadbeef),
+        ] {
+            let mut batch = gpu.prepare(&grids, poison).unwrap();
+            for _ in 0..3 {
+                assert_eq!(batch.run().unwrap(), expected);
+            }
+        }
     }
 }
