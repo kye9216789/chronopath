@@ -606,8 +606,10 @@ impl OwnedBatch {
             |i, lane| Parameters {
                 fixed: lane[1..=n].iter().map(|&v| v as f64).collect(),
                 rows: lane[n + 1..n + 1 + 4 * self.counts[i]]
-                    .chunks_exact(4)
-                    .map(|r| [0, 1, 2, 3].map(|j| r[j] as f64))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|r| r.map(f64::from))
                     .collect(),
             },
         )

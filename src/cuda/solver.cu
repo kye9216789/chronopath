@@ -276,6 +276,18 @@ extern "C" __global__ void forward(float *state,float *output,
                 if(!local)v[i].step=0;
                 v[i].x+=v[i].step;
             }
+            if(local && !local_step(v,n,FLT_EPSILON) && assemble(v,rows,n,m,mu,t,false)){
+                float polished=0;
+                for(uint i=0;i<n;i++)if(!v[i].fixed){
+                    float r=abs(v[i].g)/v[i].scale;
+                    if(!isfinite(r) || !isfinite(v[i].scale)){polished=INFINITY;break;}
+                    polished=max(polished,r);
+                }
+                if(polished<res){
+                    out[1]=t;out[2]=polished;
+                    for(uint i=0;i<n;i++)out[4+i]=v[i].x;
+                }
+            }
             if(!assemble(v,rows,n,m,mu,t,true)||!factor(v,n))out[0]=2;
             else if(!ordinary_factors(v,(ProductRow *)rows,n,m,mu))s[0]=-mu;
             return;
@@ -816,7 +828,8 @@ __device__ bool project_range(Pair& range,Pair neighbor,Row *rows,uint count,ush
                            copysignf(1.0f,b)*fmaf(-b,neighbor.x,high)))return false;
         if(isfinite(neighbor.y) && !restrict_range(range,-copysignf(1.0f,b)*a,
                            copysignf(1.0f,b)*fmaf(b,neighbor.y,-low)))return false;
-        if(max_rows==1 || (max_rows>4 && count>4))continue;
+        if constexpr (max_rows==1) continue;
+        if(max_rows>4 && count>4)continue;
         for(uint other=0;other+1<count;other++){
             uint k=other+uint(other>=j);
             if(!rows[k].right_d)continue;
