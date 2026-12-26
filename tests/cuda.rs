@@ -1685,6 +1685,32 @@ fn cost_tangent_round_trip_and_constant_shift() {
     assert!(matches!(derivative(offset(1.)), Err(Error::Unsupported)));
     let s = 2f64.powi(26);
     assert!((derivative(vec![[0.; 5], stage(s)]).unwrap().x[1] - 128. / 135.).abs() < 1e-6);
+    let double = CudaF64::new().unwrap();
+    let fp64 = double
+        .solve_with_cost(&grids, &[0.0625], Some(&[primal(0.)]))
+        .unwrap();
+    for k in [14, 26, 29, 45, 55] {
+        let shift = 2f64.powi(k);
+        let mut cost = primal(0.);
+        cost.stages[0][3] = shift;
+        cost.stages[1] = [0., 0., 0., shift, 0.];
+        let costs = [cost.clone()];
+        let a = gpu
+            .solve_with_cost(&grids, &[0.0625], Some(&costs))
+            .unwrap();
+        let b = double
+            .solve_with_cost(&grids, &[0.0625], Some(&costs))
+            .unwrap();
+        for (result, tol) in [(a.results(), 2e-6), (b.results(), 1e-12)] {
+            assert!((result[0].as_ref().unwrap().x[1] - 1.057503548642828).abs() < tol);
+        }
+        cost.stages[0][0] = 0.;
+        cost.stages[1][4] = -1.;
+        let single = derivative(cost.stages.clone()).unwrap();
+        let dual = fp64.jvp_with_cost(&d, Some(&[cost])).unwrap();
+        assert!((single.x[1] - 128. / 135.).abs() < 1e-6);
+        assert!((dual.results[0].as_ref().unwrap().x[1] - 128. / 135.).abs() < 1e-12);
+    }
     let shifted = gpu
         .solve_with_cost(&grids, &[0.0625], Some(&[primal(s)]))
         .unwrap();

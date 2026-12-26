@@ -198,54 +198,12 @@ __device__ double coefficient(double a, double b, double span, Index at, Index k
     return numerator/h;
 }
 
-__device__ double sum_error(double a, double b, double sum) {
-    double t = sum-a;
-    return (a-(sum-t))+(b-t);
+__device__ CostNumber cost_gradient(Chain c,const double *cost,Index i,bool midpoint=false){
+    return nodal_gradient(cost,i,c.n,[&](Index j){return c.span(j);},[&](Index j){
+        double x=c.v[j].x;
+        return midpoint?x+.5*(c.v[j].trial-x):x;
+    });
 }
-
-struct CostNumber {
-    double hi, lo, error;
-    __device__ CostNumber(double h,double l=0,double e=0):hi(h),lo(l),error(e){}
-    __device__ CostNumber add(CostNumber b) const {
-        double s=hi+b.hi, r=sum_error(hi,b.hi,s);
-        double t=r+(lo+b.lo), v=s+t;
-        return {v,sum_error(s,t,v),error+b.error+0x1p-49*(fabs(r)+fabs(lo)+fabs(b.lo))};
-    }
-    __device__ CostNumber times(double b) const {
-        double p=hi*b,r=__fma_rn(hi,b,-p),t=lo*b;
-        double c=r+t,v=p+c;
-        return {v,sum_error(p,c,v),error*fabs(b)+0x1p-49*(fabs(r)+fabs(t))};
-    }
-    __device__ CostNumber divide(double h) const {
-        double v=hi/h,r=__fma_rn(-v,h,hi),t=(r+lo)/h;
-        return {v+t,sum_error(v,t,v+t),(error+0x1p-49*(fabs(r)+fabs(lo)))/h};
-    }
-    __device__ double value() const {
-        return isfinite(hi) && isfinite(error) && error<=0x1p-42*fabs(hi) ? hi : nan("");
-    }
-};
-
-struct StageCost {
-    CostNumber d,e,linear;
-    double h,a,b,cu;
-    __device__ StageCost(const double *q,double span)
-        : d(CostNumber(q[1]).times(span).add(-q[0])),
-          e(CostNumber(q[2]).times(span).add(-q[1])),
-          linear(CostNumber(q[4]).times(span).add(-q[3])),
-          h(span),a(q[0]),b(q[1]),cu(q[3]) {}
-    __device__ double ll() const {
-        return e.times(h).add(d.times(-1)).divide(h).divide(h).value();
-    }
-    __device__ double lr() const {return d.divide(h).divide(h).value();}
-    __device__ double left(double x,double y) const {
-        double delta=y-x;
-        return d.times(delta).add(d.times(sum_error(y,-x,delta))).divide(h)
-            .add(e.times(x)).add(linear).divide(h).value();
-    }
-    __device__ double right(double x,double y) const {
-        return CostNumber(y).add(-x).times(a).divide(h).add(CostNumber(b).times(x)).add(cu).divide(h).value();
-    }
-};
 
 struct RowValue {
     double center, tail, uncertainty;
@@ -314,20 +272,6 @@ __device__ bool assemble(Chain c, double mu, double &seconds, double &residual, 
                 else if (!k) v[i].off = mixed;
             }
         }
-        if (c.cost) {
-            StageCost q(c.cost+1+5*i,c.span(i));
-            double x=v[i].x,y=v[i+1].x;
-            if (c.free_node(i)) v[i].add(q.left(x,y),q.ll());
-            if (c.free_node(i+1)) v[i+1].add(q.right(x,y),q.a/q.h/q.h);
-            double mixed=q.lr();
-            if (c.free_node(i) && c.free_node(i+1)) v[i].off+=mixed;
-            else v[i].cross+=mixed;
-            if (!isfinite(v[i].g) || !isfinite(v[i+1].g) || !isfinite(mixed)
-                || !isfinite(v[i].diag) || !isfinite(v[i+1].diag)) {
-                failure=PrecisionLimit;
-                return false;
-            }
-        }
     }
     for (Index i=0; i+1<c.n; ++i) {
         for (Index j=c.begin(i); j<c.begin(i+1); ++j) {
@@ -355,6 +299,27 @@ __device__ bool assemble(Chain c, double mu, double &seconds, double &residual, 
                 if (c.free_node(i) && c.free_node(i+1)) v[i].off += mu*d[0]*d[1];
                 else if (v[i].x && v[i+1].x) v[i].cross += mu*d[0]*d[1];
             }
+        }
+    }
+    if (c.cost) {
+        for (Index i=0;i<c.n;++i) {
+            if (!c.free_node(i)) continue;
+            Node &p=v[i];
+            CostNumber diag(0);
+            if (i) diag=CostNumber(c.cost[1+5*(i-1)]).divide(c.span(i-1)).divide(c.span(i-1));
+            if (i+1<c.n) diag=diag.add(StageCost(c.cost+1+5*i,c.span(i)).ll());
+            p.add(cost_gradient(c,c.cost,i).value(p.scale,0x1p-42),diag.value(p.diag,0x1p-42));
+            if (!isfinite(p.g) || !isfinite(p.diag)) {
+                failure=PrecisionLimit;
+                return false;
+            }
+        }
+        for (Index i=0;i+1<c.n;++i) {
+            double scale=sqrt(v[i].diag)*sqrt(v[i+1].diag);
+            double mixed=StageCost(c.cost+1+5*i,c.span(i)).lr().value(scale,0x1p-42);
+            if (!isfinite(mixed)) {failure=PrecisionLimit;return false;}
+            if (c.free_node(i) && c.free_node(i+1)) v[i].off+=mixed;
+            else v[i].cross+=mixed;
         }
     }
     for (Index i=0; i<c.n; ++i) {
@@ -464,13 +429,10 @@ __device__ bool search(Chain c, double mu, double alpha) {
             if (v[k].x != v[k].trial) delta += (v[k].trial-v[k].x)/(a+b);
         }
         change -= (c.cost?c.cost[0]:1.)*(c.span(i)/old*(delta/next));
-        if (c.cost) {
-            StageCost q(c.cost+1+5*i,c.span(i));
-            double dx=v[i].trial-v[i].x,dy=v[i+1].trial-v[i+1].x;
-            double x=v[i].x+.5*dx,y=v[i+1].x+.5*dy;
-            if (dx) change=__fma_rn(dx,q.left(x,y),change);
-            if (dy) change=__fma_rn(dy,q.right(x,y),change);
-        }
+    }
+    if (c.cost) for (Index i=0;i<c.n;++i) {
+        double dx=v[i].trial-v[i].x;
+        if (dx) change=__fma_rn(dx,cost_gradient(c,c.cost,i,true).value(v[i].scale,0x1p-42),change);
     }
     for (Index i=0; i<c.n; ++i)
         if (c.free_node(i)) change -= mu*log_ratio((v[i].trial-v[i].x)/v[i].x);
@@ -634,22 +596,19 @@ __device__ bool product(Chain c, double mu, double *d, double *loss, bool revers
         for (Index i=0;i<c.n;++i) {
             if (!c.free_node(i)) continue;
             if (reverse) w[0]-=v[i].step*v[i].time;
-            else v[i].rhs-=w[0]*v[i].time;
+            else {
+                v[i].rhs-=w[0]*v[i].time;
+                double scale=fmax(fabs(v[i].rhs),v[i].scale*0x1p-12);
+                v[i].rhs-=cost_gradient(c,w,i).value(scale,0x1p-42);
+            }
         }
-        for (Index i=0;i+1<c.n;++i) {
+        if (reverse) for (Index i=0;i+1<c.n;++i) {
             double *q=w+1+5*i;
             double h=c.span(i),x=v[i].x,u=(v[i+1].x-x)/h;
-            if (reverse) {
-                double a=(v[i].step-v[i+1].step)/h,b=-v[i].step;
-                q[0]=a*u;
-                q[1]=CostNumber(v[i].step).add(-v[i+1].step).times(x)
-                    .add(CostNumber(v[i+1].x).add(-x).times(b)).divide(h).value();
-                q[2]=b*x; q[3]=a; q[4]=b;
-            } else {
-                StageCost seed(q,h);
-                if (c.free_node(i)) v[i].rhs-=seed.left(x,v[i+1].x);
-                if (c.free_node(i+1)) v[i+1].rhs-=seed.right(x,v[i+1].x);
-            }
+            double a=(v[i].step-v[i+1].step)/h,b=-v[i].step;
+            q[0]=a*u;
+            q[2]=b*x; q[3]=a; q[4]=b;
+            q[1]=mixed_cost(q,v[i].step,v[i+1].step,x,v[i+1].x,h,0x1p-42);
         }
     }
     if (reverse) return true;

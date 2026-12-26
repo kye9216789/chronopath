@@ -188,7 +188,7 @@ impl Grid {
                 if self.fixed[i + k].is_none() && v[1 - k] > 0. && self.fixed[i + 1 - k].is_some() {
                     let mixed = g / v[1 - k] / sum;
                     cross[i][k] = checked(cost.map_or(mixed, |c| {
-                        let (_, [_, cross, _]) = stage_terms(c.stages[i], span, x[0], x[1]);
+                        let cross = stage_hessian(c.stages[i], span)[1];
                         c.time_weight.mul_add(mixed, cross)
                     }))?;
                 }
@@ -374,52 +374,72 @@ impl QuadraticCost {
             number(&exact).unwrap_or(f64::NAN)
         })
     }
+
+    pub(super) fn nodal_gradient(&self, spans: &[f64], i: usize, x: impl Fn(usize) -> f64) -> f64 {
+        let f = Compensated::of;
+        if (i == 0 || self.stages[i - 1] == [0.; 5])
+            && (i == spans.len() || self.stages[i] == [0.; 5])
+        {
+            return 0.;
+        }
+        let z = f(x(i));
+        let mut linear = f(0.);
+        let mut quadratic = f(0.);
+        if i > 0 {
+            let [a, b, _, d, _] = self.stages[i - 1].map(f);
+            let h = f(spans[i - 1]);
+            let prev = f(x(i - 1));
+            linear = d.div(h);
+            quadratic = z.add(prev.neg()).mul(a).div(h).add(b.mul(prev)).div(h);
+        }
+        if i < spans.len() {
+            let [a, b, c, d, e] = self.stages[i].map(f);
+            let h = f(spans[i]);
+            linear = linear.add(d.neg().div(h)).add(e);
+            let slope = b.mul(h).add(a.neg());
+            let offset = c.mul(h).add(b.neg());
+            let delta = f(x(i + 1)).add(z.neg());
+            quadratic = quadratic.add(slope.mul(delta).div(h).add(offset.mul(z)).div(h));
+        }
+        quadratic.add(linear).certified().unwrap_or_else(|| {
+            let mut g = q(0.);
+            let z = q(x(i));
+            if i > 0 {
+                let [a, b, _, d, _] = self.stages[i - 1].map(q);
+                let h = q(spans[i - 1]);
+                let prev = q(x(i - 1));
+                g += (a * (&z - &prev) / &h + b * prev + d) / h;
+            }
+            if i < spans.len() {
+                let [a, b, c, d, e] = self.stages[i].map(q);
+                let h = q(spans[i]);
+                let u = (q(x(i + 1)) - &z) / &h;
+                g += &b * &u + c * &z + e - (a * u + b * z + d) / h;
+            }
+            number(&g).unwrap_or(f64::NAN)
+        })
+    }
 }
 
-pub(super) fn stage_terms(r: [f64; 5], h: f64, x: f64, y: f64) -> ([f64; 2], [f64; 3]) {
-    if r == [0.; 5] {
-        return ([0.; 2], [0.; 3]);
+pub(super) fn stage_hessian(r: [f64; 5], h: f64) -> [f64; 3] {
+    if r[..3] == [0.; 3] {
+        return [0.; 3];
     }
     let f = Compensated::of;
-    let [a, b, c, d, e] = r.map(f);
+    let [a, b, c, _, _] = r.map(f);
     let span = f(h);
-    let delta = f(y).add(f(x).neg());
     let bx = b.mul(span).add(a.neg());
     let cx = c.mul(span).add(b.neg());
-    let linear = e.mul(span).add(d.neg());
-    let scale = |v: Compensated| v.div(span).div(span);
-    let left = scale(
-        bx.mul(delta)
-            .add(cx.mul(f(x)).mul(span))
-            .add(linear.mul(span)),
-    );
-    let right = scale(a.mul(delta).add(b.mul(f(x)).add(d).mul(span)));
-    let diag = scale(cx.mul(span).add(bx.neg()));
-    let values = [left, right, diag, scale(bx), scale(a)];
-    let mut result = [0.; 5];
-    for (i, v) in values.into_iter().enumerate() {
-        if let Some(rounded) = v.certified() {
-            result[i] = rounded;
-        } else {
-            return exact_stage_terms(r, h, x, y);
-        }
+    let values = [cx.mul(span).add(bx.neg()), bx, a];
+    if let [Some(ll), Some(lr), Some(rr)] = values.map(|v| v.div(span).div(span).certified()) {
+        return [ll, lr, rr];
     }
-    let [l, r, ll, lr, rr] = result;
-    ([l, r], [ll, lr, rr])
-}
-
-#[cold]
-fn exact_stage_terms(r: [f64; 5], h: f64, x: f64, y: f64) -> ([f64; 2], [f64; 3]) {
-    let [a, b, c, d, e] = r.map(q);
-    let (h, x) = (q(h), q(x));
-    let u = (q(y) - &x) / &h;
-    let right = (&a * &u + &b * &x + d) / &h;
-    let left = &b * u + &c * x + e - &right;
+    let [a, b, c, _, _] = r.map(q);
+    let h = q(h);
     let rr = a / &h / &h;
     let lr = b / &h - &rr;
     let ll = c - &lr - &lr - &rr;
-    let rounded = |v| number(&v).unwrap_or(f64::NAN);
-    ([left, right].map(rounded), [ll, lr, rr].map(rounded))
+    [ll, lr, rr].map(|v| number(&v).unwrap_or(f64::NAN))
 }
 
 impl Adjacent {
@@ -730,17 +750,10 @@ impl OwnedLinearization {
             for &value in c.stages.as_flattened() {
                 checked(value)?;
             }
-            for (i, &r) in c.stages.iter().enumerate() {
-                let (g, _) = stage_terms(r, self.spans[i], self.p.x[i], self.p.x[i + 1]);
-                for k in 0..2 {
-                    if self.fixed[i + k].is_none() {
-                        rhs[i + k] = rhs[i + k] - Wide::of(checked(g[k])?);
-                    }
-                }
-            }
             for (i, v) in rhs.iter_mut().enumerate() {
                 if self.fixed[i].is_none() {
-                    *v = *v - Wide::of(weight) * self.time[i];
+                    let g = c.nodal_gradient(&self.spans, i, |j| self.p.x[j]);
+                    *v = *v - Wide::of(checked(g)?) - Wide::of(weight) * self.time[i];
                 }
             }
         }

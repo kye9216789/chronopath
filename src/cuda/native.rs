@@ -290,6 +290,7 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32], inexact: &mut Vec<(usize, f64)>) ->
     Ok(())
 }
 const FP32_SOURCE: &str = concat!(
+    include_str!("cost.cuh"),
     include_str!("solver.cu"),
     r#"
 extern "C" __global__ void pack_jvp(float *scratch,const float *seed,const bool *mask,
@@ -881,7 +882,11 @@ impl CudaF64 {
     }
 
     fn open(stream: *mut c_void, ordinal: i32) -> Result<Self, Error> {
-        let src = concat!(include_str!("solver_f64.cu"), "\0");
+        let src = concat!(
+            include_str!("cost.cuh"),
+            include_str!("solver_f64.cu"),
+            "\0"
+        );
         let mut created = 0;
         let mut limit = 0;
         let device = NonNull::new(unsafe {

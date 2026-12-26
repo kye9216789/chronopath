@@ -1,6 +1,7 @@
 from dataclasses import replace
 from decimal import Decimal as D, localcontext
 from functools import lru_cache
+from math import fsum
 import os
 import numpy as np
 import pytest
@@ -447,6 +448,9 @@ def test_torch_cost_admission_and_overflow():
     spec, p, _, _ = cancellation_case("cpu", np.float64)
     x = torch.tensor(p)
     seed = torch.zeros_like(x)
+    seed[13] = torch.nan
+    assert torch_jvp(ct, spec, x.float(), seed.float()).isnan().all()
+    seed.zero_()
     seed[-1] = 1e40
     for a, b in ((x.float(), seed), (x, seed.float())):
         with pytest.raises(TypeError, match="dtype"):
@@ -475,6 +479,9 @@ def test_torch_cost_admission_and_overflow():
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_cost_dual_contract(device, dtype):
     spec, p, seed, shifted = cancellation_case(device, dtype)
+    tangent = np.zeros_like(seed)
+    tangent[[14, 19]] = seed[16]
+    tangent[-1] = -1
     tol = 2e-6 if dtype == np.float32 else 1e-12
     if os.environ.get("CP_COST_FRAMEWORK") != "jax":
         try:
@@ -487,6 +494,12 @@ def test_cost_dual_contract(device, dtype):
             x, t, z = [torch.tensor(a, device=device) for a in (p, seed, shifted)]
             assert abs(ct.solve(spec, z)[1].item() - 2) < tol
             assert abs(torch_jvp(ct, spec, x, t)[1].item() - 128 / 135) < tol
+            direction = torch.tensor(tangent, device=device)
+            j = torch_jvp(ct, spec, x, direction)[1]
+            z = x.clone().requires_grad_()
+            g = torch.autograd.grad(ct.solve(spec, z)[1], z)[0]
+            assert abs(j.item() - 128 / 135) < tol
+            assert abs(j.item() - fsum(g.cpu().numpy() * tangent)) < tol
             x[10:] = 0
             x[10] = 1
             t.zero_()
@@ -518,6 +531,10 @@ def test_cost_dual_contract(device, dtype):
 
             y, j = run(shifted, seed)
             assert abs(float(y[1]) - 2) < tol and abs(float(j[1]) - 128 / 135) < tol
+            j = run(p, tangent)[1][1]
+            g = jax.grad(lambda a: cj.solve(spec, a)[1])(p)
+            assert abs(float(j) - 128 / 135) < tol
+            assert abs(float(j) - fsum(np.asarray(g) * tangent)) < tol
             seed[13] = np.nan
             assert np.isnan(run(p, seed)[1]).all()
 
@@ -543,3 +560,65 @@ def test_cuda_audit_zero_seed_condition():
     y = ct.solve(spec, p, audit=True)
     with pytest.raises(RuntimeError, match="IllConditioned"):
         torch.autograd.grad(y, p, torch.zeros_like(y))
+
+
+@pytest.mark.parametrize("device,dtype", HOSTS)
+def test_telescoping_cost_and_tangent(device, dtype):
+    spec, p, seed, _ = cancellation_case(device, dtype)
+    tol = 2e-6 if dtype == np.float32 else 1e-12
+    w = np.array([0, 1, 0, 0, 0, 0], dtype)
+    for k in (14, 26, 29, 45, 55):
+        for h, root in ((1, 1.057503548642828), (2, 1.0580619259512616)):
+            grid = replace(spec, nodes=(0, 0.5, 0.5 + h / 2))
+            shifted = p.copy()
+            shifted[14], shifted[19], shifted[20] = 2**k, h * 2**k, 0
+            assert abs(grid.solve(shifted).require()[1] - root) < tol
+        seed[:] = 0
+        seed[[14, 19]] = 2**k
+        seed[-1] = -1
+        j = spec.jvp(p, seed).require()[1]
+        assert abs(j - 128 / 135) < tol
+        assert abs(j - fsum(spec.vjp(p, w).require() * seed)) < tol
+
+
+@pytest.mark.parametrize("device,dtype", HOSTS)
+def test_zero_stage_gradient_and_mixed_cotangent(device, dtype):
+    spec, p, seed, _ = cancellation_case(device, dtype)
+    tol = 2e-6 if dtype == np.float32 else 1e-9
+    p[:2] = 0.3, 0.9
+    p[11:] = [1, 0, 0, -0.3, 0, 1, 0, 0, -0.3, 0.0625 / 0.6]
+    seed[:] = 0
+    seed[11:16] = [0.7, -0.7, 1, 0, 0]
+    assert abs(spec.jvp(p, seed).require()[1]) < tol
+    p[11:16] = seed[11:16]
+    result = spec.solve(p)
+    assert abs(result.require()[1] - 0.6) < tol
+    assert abs(result.diagnostics[0]["objective"] - 0.031) < tol
+
+    p[:2] = 0.1, 0.6
+    u, v = 0.2, 0.3
+    bias = 0.0625 * (1 / v - (1 / (3 - u) - 1 / (3 + u)) + (1 / (3 - v) - 1 / (3 + v)))
+    p[11:] = [1, 0, 0, -u, 0, 1, 0, 0, -v, bias]
+    w = np.array([0, 1, 0, 0, 0, 0], dtype)
+    g = spec.vjp(p, w).require()
+    assert np.isfinite(g).all() and abs(g[17]) < tol
+    if os.environ.get("CP_COST_FRAMEWORK") != "jax":
+        try:
+            import torch
+        except ImportError:
+            pass
+        else:
+            import chronopath.torch as ct
+
+            x = torch.tensor(p, device=device, requires_grad=True)
+            grad = torch.autograd.grad(ct.solve(spec, x)[1], x)[0]
+            np.testing.assert_allclose(grad.cpu().numpy(), g, atol=tol, rtol=0)
+
+    h = float(np.float32(0.3))
+    grid = replace(spec, nodes=(0, h / 2, h))
+    p[:2] = 0.25, 0.75
+    p[11:] = [h, 0, 0, -0.25, 0, h, 0, 0, -0.25, 0.125]
+    seed[11:] = p[11:]
+    seed[-1] = 0
+    assert abs(grid.solve(p).require()[1] - 0.5) < tol
+    assert abs(grid.jvp(p, seed).require()[1]) < tol

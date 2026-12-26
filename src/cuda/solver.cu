@@ -98,50 +98,18 @@ __device__ float reciprocal_gap(Row &r,float y,float l,float h,float a,float b,N
     r.endpoint+=float((z.e+1024)*2048);
     return z.m;
 }
-__device__ double sum_error(double a,double b,double sum){
-    double z=sum-a;
-    return (a-(sum-z))+(b-z);
-}
 __device__ double widened(float x){return x;}
 __device__ double widened(Wide x){return ldexp(double(x.m),x.e);}
-__device__ float mixed_cost(double left,double right,double x,double y,double h){
-    double p=2*left*x,t=-right*x,r=-left*y;
-    double sum=p+t,total=sum+r;
-    double lo=sum_error(p,t,sum)+sum_error(sum,r,total);
-    return float((total+lo)/h);
+__device__ CostNumber cost_gradient(Node *v,const float *cost,uint i,uint n,bool midpoint=false){
+    return nodal_gradient(cost,i,n,[&](uint j){return v[j].span;},[&](uint j){
+        double x=v[j].x;
+        return midpoint?x+.5*(v[j].trial-x):x;
+    });
 }
-struct StageCost {
-    double h,a,b,d,e,linear,cu,dd,de,dl;
-    __device__ StageCost(const float *q,float span)
-        : h(span),a(q[0]),b(q[1]),d(__fma_rn(b,h,-a)),e(__fma_rn(double(q[2]),h,-b)),
-          linear(__fma_rn(double(q[4]),h,-double(q[3]))),cu(q[3]),
-          dd(sum_error(b*h,-a,d)),de(sum_error(double(q[2])*h,-b,e)),
-          dl(sum_error(double(q[4])*h,-cu,linear)) {}
-    __device__ float ll() const {
-        double main=__fma_rn(e,h,-d),correction=__fma_rn(de,h,-dd);
-        double result=main+correction;
-        return 0x1p-50*(fabs(main)+fabs(correction))>0x1p-24*fabs(result)?NAN:float(result/h/h);
-    }
-    __device__ float lr() const {return float(d/h/h);}
-    __device__ float gradient(double slope,double offset,double bias,double x,double y,bool first) const {
-        double delta=y-x,tail=sum_error(y,-x,delta);
-        double u=delta/h,r=(__fma_rn(-u,h,delta)+tail)/h;
-        double p=slope*u,t=offset*x,sum=p+t,q=sum+bias;
-        double pe=__fma_rn(slope,u,-p),te=__fma_rn(offset,x,-t);
-        double se=sum_error(p,t,sum),le=sum_error(sum,bias,q);
-        double correction=pe+te+se+le+r*slope;
-        double radius=fabs(pe)+fabs(te)+fabs(se)+fabs(le)+fabs(r*slope);
-        if(first){
-            correction+=dd*u+de*x+dl;
-            radius+=fabs(dd*u)+fabs(de*x)+fabs(dl);
-        }
-        double result=q+correction;
-        if(0x1p-48*radius>0x1p-24*fabs(result))return NAN;
-        return float(result/h);
-    }
-    __device__ float left(double x,double y) const {return gradient(d,e,linear,x,y,true);}
-    __device__ float right(double x,double y) const {return gradient(a,b,cu,x,y,false);}
-};
+__device__ float mixed_hessian(Node *v,const float *cost,uint i){
+    double scale=sqrt(double(v[i].diag))*sqrt(double(v[i+1].diag));
+    return float(StageCost(cost+1+5*i,v[i].span).lr().value(scale,0x1p-24));
+}
 struct ProductRow { float endpoint, scale, slope, gap, l, h, left_d, right_d; };
 __device__ bool assemble(Node *v,Row *rows,uint n,uint m,float mu,float& time,bool product,const float *cost){
     time=0;
@@ -162,13 +130,6 @@ __device__ bool assemble(Node *v,Row *rows,uint n,uint m,float mu,float& time,bo
             if(cost)g*=cost[0];
             add_term(p,-g,g*(0.5f/p.x+1/speed/s));
             if(!k && !v[i+1].fixed)v[i].off=g/b/s;
-        }
-        if(cost){
-            StageCost q(cost+1+5*i,v[i].span);
-            float x=v[i].x,y=v[i+1].x;
-            add_term(v[i],q.left(x,y),q.ll());
-            add_term(v[i+1],q.right(x,y),float(q.a/q.h/q.h));
-            if(!v[i].fixed && !v[i+1].fixed)v[i].off+=q.lr();
         }
     }
     for(uint j=0;j<m;j++){
@@ -200,6 +161,19 @@ __device__ bool assemble(Node *v,Row *rows,uint n,uint m,float mu,float& time,bo
         }
         if(!v[i].fixed && !v[i+1].fixed)
             v[i].off+=(mu*low.x)*low.y+(mu*high.x)*high.y;
+    }
+    if(cost){
+        for(uint i=0;i<n;i++){
+            Node &p=v[i];
+            if(p.fixed)continue;
+            CostNumber diag(0);
+            if(i)diag=CostNumber(cost[1+5*(i-1)]).divide(v[i-1].span).divide(v[i-1].span);
+            if(i+1<n)diag=diag.add(StageCost(cost+1+5*i,p.span).ll());
+            add_term(p,float(cost_gradient(v,cost,i,n).value(p.scale,0x1p-24)),float(diag.value(p.diag,0x1p-24)));
+            if(!isfinite(p.g)||!isfinite(p.diag))return false;
+        }
+        for(uint i=0;i+1<n;i++)
+            if(!v[i].fixed && !v[i+1].fixed)v[i].off+=mixed_hessian(v,cost,i);
     }
     return isfinite(time);
 }
@@ -240,13 +214,10 @@ __device__ bool search(Node *v,Row *rows,uint n,uint m,float mu,float alpha,cons
             if(x+y>0)d+=(p.trial-p.x)/(x+y);
         }
         change-=(cost?cost[0]:1.0f)*(v[i].span/a*(d/b));
-        if(cost){
-            StageCost q(cost+1+5*i,v[i].span);
-            double dx=double(v[i].trial)-v[i].x,dy=double(v[i+1].trial)-v[i+1].x;
-            double x=v[i].x+.5*dx,y=v[i+1].x+.5*dy;
-            if(dx)change=fmaf(float(dx),q.left(x,y),change);
-            if(dy)change=fmaf(float(dy),q.right(x,y),change);
-        }
+    }
+    if(cost)for(uint i=0;i<n;i++){
+        float dx=v[i].trial-v[i].x;
+        if(dx)change=fmaf(dx,float(cost_gradient(v,cost,i,n,true).value(v[i].scale,0x1p-24)),change);
     }
     for(uint j=0;j<m;j++){
         Row &r=rows[j];
@@ -568,7 +539,7 @@ template<typename T> __device__ T mixed_time(Node *v,uint i,const float *cost){
     T mixed=number<T>(v[i].span)/number<T>(2)/number<T>(s)/number<T>(s)/
            number<T>(s)/number<T>(a)/number<T>(b);
     if(!cost)return mixed;
-    return mixed*number<T>(cost[0])+number<T>(StageCost(cost+1+5*i,v[i].span).lr());
+    return mixed*number<T>(cost[0])+number<T>(mixed_hessian(v,cost,i));
 }
 template<typename T> __device__ T gap(ProductRow &r);
 template<> __device__ float gap<float>(ProductRow &r){return r.gap;}
@@ -617,27 +588,27 @@ __device__ bool product(Node *v,ProductRow *rows,uint n,uint m,float barrier,flo
                 for(uint i=0;i<n;i++)if(!v[i].fixed){
                     T t=time_column<T,extended>(v,i,n);
                     if(reverse)dt=dt-current<T>(v[i])*t;
-                    else save(v[i],current<T>(v[i])-number<T>(w[0])*t);
+                    else{
+                        T rhs=current<T>(v[i])-number<T>(w[0])*t;
+                        double scale=fmax(fabs(widened(rhs)),double(v[i].diag)*v[i].x*0x1p-12);
+                        float g=float(cost_gradient(v,w,i,n).value(scale,0x1p-24));
+                        if(!isfinite(g))return false;
+                        save(v[i],rhs-number<T>(g));
+                    }
                 }
                 if(reverse)w[0]=rounded(dt);
-                for(uint i=0;i+1<n;i++){
+                if(reverse)for(uint i=0;i+1<n;i++){
                     float *q=w+1+5*i;
                     T h=number<T>(v[i].span),z=number<T>(v[i].x);
                     T rate=(number<T>(v[i+1].x)-z)/h;
-                    if(reverse){
-                        T left=v[i].fixed?zero:current<T>(v[i]);
-                        T right=v[i+1].fixed?zero:current<T>(v[i+1]);
-                        T a=(left-right)/h,b=-left;
-                        q[0]=rounded(a*rate);
-                        q[1]=mixed_cost(widened(left),widened(right),v[i].x,v[i+1].x,v[i].span);
-                        q[2]=rounded(b*z);
-                        q[3]=rounded(a);q[4]=rounded(b);
-                    }else{
-                        StageCost seed(q,v[i].span);
-                        float x=v[i].x,y=v[i+1].x;
-                        if(!v[i].fixed)save(v[i],current<T>(v[i])-number<T>(seed.left(x,y)));
-                        if(!v[i+1].fixed)save(v[i+1],current<T>(v[i+1])-number<T>(seed.right(x,y)));
-                    }
+                    T left=v[i].fixed?zero:current<T>(v[i]);
+                    T right=v[i+1].fixed?zero:current<T>(v[i+1]);
+                    T a=(left-right)/h,b=-left;
+                    q[0]=rounded(a*rate);
+                    q[2]=rounded(b*z);
+                    q[3]=rounded(a);q[4]=rounded(b);
+                    q[1]=float(mixed_cost(q,widened(left),widened(right),v[i].x,v[i+1].x,v[i].span,0x1p-24));
+                    if(!isfinite(q[1]))return false;
                 }
             }
             for(uint j=0;j<m;j++){
@@ -1091,12 +1062,6 @@ extern "C" __global__ void unpack_forward(float *output,bool *mask,
                 if(cost)g*=cost[0];
                 v[k].g-=g;v[k].scale+=g;
             }
-            if(cost){
-                StageCost q(cost+1+5*i,grid[i].span);
-                float g=q.right(x[i],x[i+1]),left=q.left(x[i],x[i+1]);
-                if(!v[i].fixed){v[i].g+=left;v[i].scale+=abs(left);}
-                if(!v[i+1].fixed){v[i+1].g+=g;v[i+1].scale+=abs(g);}
-            }
         }
         ok=ok && isfinite(time) && abs(time-out[1])<=2*n*FLT_EPSILON*time;
         y[2*n-1]=out[1];
@@ -1115,6 +1080,11 @@ extern "C" __global__ void unpack_forward(float *output,bool *mask,
             }
         }
         for(uint i=0;i<n && ok;i++)if(!v[i].fixed){
+            if(cost){
+                auto gradient=nodal_gradient(cost,i,n,[&](uint j){return grid[j].span;},[&](uint j){return x[j];});
+                float g=float(gradient.value(v[i].scale,0x1p-24));
+                v[i].g+=g;v[i].scale+=abs(g);
+            }
             ok=isfinite(v[i].g) && isfinite(v[i].scale) && v[i].scale>0
                && abs(v[i].g)<=1e-4f*v[i].scale;
         }

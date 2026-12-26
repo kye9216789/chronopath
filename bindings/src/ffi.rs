@@ -341,7 +341,7 @@ impl FramePrefix {
         let lanes = if let Some(seed) = seed {
             let directions = unpack(seed, count, single);
             products = state.products(mode as u8, &directions)?;
-            if !metal && mode == 2 {
+            if mode == 2 {
                 for ((lane, primal), seed) in products.iter_mut().zip(forward).zip(&directions) {
                     if primal.0 != "Converged" && seed.iter().all(|v| *v == 0.) {
                         *lane = (

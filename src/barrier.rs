@@ -4,7 +4,7 @@ use crate::{
     interior::{PhaseFailure, Problem, number},
     ldlt::Ldlt,
 };
-use implicit::stage_terms;
+use implicit::stage_hessian;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -263,17 +263,22 @@ impl<'a> Newton<'a> {
             }
         }
         if let Some(cost) = self.cost {
+            for (i, fixed) in self.grid.fixed.iter().enumerate() {
+                if fixed.is_none() {
+                    h.accumulate(i, cost.nodal_gradient(&self.grid.spans, i, |j| x[j]), 0.);
+                }
+            }
             for (i, &r) in cost.stages.iter().enumerate() {
                 let span = self.grid.spans[i];
-                let (g, [left, mixed, right]) = stage_terms(r, span, x[i], x[i + 1]);
+                let [left, mixed, right] = stage_hessian(r, span);
                 if self.grid.fixed[i].is_none() {
-                    h.accumulate(i, g[0], left);
+                    h.diag[i] += left;
                     if self.grid.fixed[i + 1].is_none() {
                         h.off[i] += mixed;
                     }
                 }
                 if self.grid.fixed[i + 1].is_none() {
-                    h.accumulate(i + 1, g[1], right);
+                    h.diag[i + 1] += right;
                 }
             }
         }
@@ -318,12 +323,13 @@ impl<'a> Newton<'a> {
         }
         if let Some(cost) = self.cost {
             change *= cost.time_weight;
-            for (i, &r) in cost.stages.iter().enumerate() {
-                let dx = y[i] - x[i];
-                let dy = y[i + 1] - x[i + 1];
-                let (g, _) =
-                    stage_terms(r, self.grid.spans[i], x[i] + 0.5 * dx, x[i + 1] + 0.5 * dy);
-                change += g[0].mul_add(dx, g[1] * dy);
+            let mid = |j: usize| x[j] + 0.5 * (y[j] - x[j]);
+            for (i, (&old, &new)) in x.iter().zip(y).enumerate() {
+                if new != old {
+                    change = cost
+                        .nodal_gradient(&self.grid.spans, i, mid)
+                        .mul_add(new - old, change);
+                }
             }
         }
         for (i, fixed) in self.grid.fixed.iter().enumerate() {
@@ -713,7 +719,12 @@ mod cost_tests {
         let s = 2f64.powi(55);
         for h in [0.5, 1., 1.5] {
             let r = [s * h * h, s * h, s, 0., -1.];
-            let (gradient, hessian) = stage_terms(r, h, 2., 1.);
+            let stage = QuadraticCost {
+                time_weight: 0.,
+                stages: vec![r],
+            };
+            let gradient = [0, 1].map(|i| stage.nodal_gradient(&[h], i, |j| [2., 1.][j]));
+            let hessian = stage_hessian(r, h);
             assert_eq!(gradient, [-1., s]);
             assert_eq!(hessian, [0., 0., s]);
             let cost = QuadraticCost {
@@ -721,6 +732,71 @@ mod cost_tests {
                 stages: vec![[h * h, h, 1., 0., 0.]],
             };
             assert_eq!(cost.objective(&[2f64.powi(30), 1.], &[h], 1.), 0.5);
+        }
+    }
+
+    #[test]
+    fn telescoping_force_and_tangent() {
+        use crate::{
+            grid::Endpoint,
+            physical::{Bounds, Row},
+        };
+        use implicit::{Parameters, Profile};
+        for (h, root) in [(1., 1.057503548642828), (2., 1.0580619259512616)] {
+            let mut grid =
+                Grid::new(&[0., 0.5, 0.5 + h / 2.], &[Some(1.), None, Some(1.)]).unwrap();
+            for i in 0..2 {
+                grid.add(
+                    i,
+                    Endpoint::Left,
+                    Row::new(1., 0., Bounds::new(-3., 3.).unwrap()).unwrap(),
+                )
+                .unwrap();
+            }
+            let solve = |s, c| {
+                grid.clone()
+                    .prepare_with_cost(
+                        Options {
+                            mu: 0.0625,
+                            tolerance: 1e-13,
+                            ..Options::default()
+                        },
+                        Some(QuadraticCost {
+                            time_weight: 0.,
+                            stages: vec![[1., 0., 0., s, 0.], [0., 0., 0., s * h, c]],
+                        }),
+                    )
+                    .unwrap()
+            };
+            for k in [14, 26, 29, 45, 55] {
+                let s = 2f64.powi(k);
+                assert!((solve(s, 0.).solution().x[1] - root).abs() < 1e-12);
+            }
+            if h == 1. {
+                let linear = solve(0., -1.).linearize().unwrap();
+                let s = 2f64.powi(55);
+                let seed = QuadraticCost {
+                    time_weight: 0.,
+                    stages: vec![[0., 0., 0., s, 0.], [0., 0., 0., s, -1.]],
+                };
+                let d = Parameters {
+                    fixed: vec![0.; 3],
+                    rows: vec![[0.; 4]; 2],
+                };
+                let j = linear.jvp_with_cost(&d, Some(&seed)).unwrap();
+                let (_, g) = linear
+                    .vjp_with_cost(&Profile {
+                        x: vec![0., 1., 0.],
+                        u: vec![0.; 2],
+                        seconds: 0.,
+                    })
+                    .unwrap();
+                assert!((j.x[1] - 128. / 135.).abs() < 1e-13);
+                assert!(
+                    (j.x[1] - ((g.stages[0][3] + g.stages[1][3]) * s - g.stages[1][4])).abs()
+                        < 1e-13
+                );
+            }
         }
     }
 

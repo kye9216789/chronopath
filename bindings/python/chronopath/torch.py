@@ -24,9 +24,10 @@ def _host(tensor):
 def _checked_cast(values, dtype, valid, strict):
     if values.dtype == dtype:
         return values, valid
+    finite_in = np.isfinite(values).all(axis=-1)
     with np.errstate(over="ignore"):
         values = values.astype(dtype)
-    overflow = valid & ~np.isfinite(values).all(axis=-1)
+    overflow = valid & finite_in & ~np.isfinite(values).all(axis=-1)
     if strict and overflow.any():
         raise RuntimeError("ChronoPath output exceeds float32 range")
     return values, np.asarray(valid & ~overflow)
