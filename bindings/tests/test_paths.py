@@ -159,6 +159,38 @@ def finite_difference(data, s, hermite):
 if find_spec("torch"):
     import torch
 
+    @pytest.mark.parametrize(
+        "device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    )
+    @pytest.mark.parametrize("knots64", [True, False])
+    def test_torch_mixed_domain(device, knots64):
+        x_dtype, s_dtype = (
+            (torch.float64, torch.float32)
+            if knots64
+            else (torch.float32, torch.float64)
+        )
+        offset = 2**-28
+        knots = [1 + offset, 2 - offset] if knots64 else [1, 2]
+        queries = [1, 1.5, 2] if knots64 else [1 - offset, 1.5, 2 + offset]
+        x = torch.tensor(knots, dtype=x_dtype, device=device)
+        c = torch.ones(2, 1, dtype=x_dtype, device=device, requires_grad=True)
+        s = torch.tensor(queries, dtype=s_dtype, device=device, requires_grad=True)
+        values = PiecewisePolynomial(x, c)(s)
+        dc, ds = torch.autograd.grad(values.nansum(), (c, s))
+        np.testing.assert_array_equal(
+            values.detach().cpu(), [np.nan, 2.5 - knots[0], np.nan]
+        )
+        np.testing.assert_array_equal(dc.cpu(), [[1.5 - knots[0]], [1]])
+        np.testing.assert_array_equal(ds.cpu(), [0, 1, 0])
+
+        path = PiecewisePolynomial(
+            torch.tensor([1, 2], dtype=x_dtype, device=device), c
+        )
+        endpoints = torch.tensor([1, 2], dtype=s_dtype, device=device)
+        exterior = torch.nextafter(endpoints, endpoints.new_tensor([0, 3]))
+        np.testing.assert_array_equal(path(endpoints).detach().cpu(), [1, 2])
+        assert path(exterior).isnan().all()
+
     @pytest.mark.parametrize("axis", [0, 1])
     def test_torch_paired_batch(axis):
         x = torch.tensor(X)
@@ -232,6 +264,45 @@ if find_spec("torch"):
 if find_spec("jax"):
     import jax
     import jax.numpy as jnp
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    @pytest.mark.parametrize("compiled", [False, True])
+    def test_jax_subnormal_boundaries(dtype, compiled):
+        def evaluate(x, c, s):
+            def loss(c, s):
+                values = PiecewisePolynomial(x, c)(s)
+                return jnp.nansum(values), values
+
+            return jax.grad(loss, (0, 1), has_aux=True)(c, s)
+
+        run = jax.jit(evaluate) if compiled else evaluate
+        with jax.enable_x64():
+            tiny = np.nextafter(dtype(0), dtype(1))
+            c = jnp.array([[1], [3]], dtype=dtype)
+            x = jnp.array([0, 1], dtype=dtype)
+            s = jnp.array([-tiny, 0.5], dtype=dtype)
+            (dc, ds), values = run(x, c, s)
+            np.testing.assert_array_equal(values, [np.nan, 3.5])
+            np.testing.assert_array_equal(dc, [[0.5], [1]])
+            np.testing.assert_array_equal(ds, [0, 1])
+
+            s = jnp.array([-tiny, -0.0, 0.0, tiny], dtype=dtype)
+            (_, ds), values = run(jnp.array([-1, 0], dtype=dtype), c, s)
+            np.testing.assert_array_equal(values, [4, 4, 4, np.nan])
+            np.testing.assert_array_equal(ds, [1, 1, 1, 0])
+            x = jnp.array([-1, 0, 1], dtype=dtype)
+            c = jnp.array([[1, 2], [3, 5]], dtype=dtype)
+            (_, ds), values = run(x, c, s)
+            np.testing.assert_array_equal(values, [4, 5, 5, 5])
+            np.testing.assert_array_equal(ds, [1, 2, 2, 2])
+            mixed_x = x.astype(jnp.float64 if dtype == np.float32 else jnp.float32)
+            (_, ds), values = run(mixed_x, c, s)
+            np.testing.assert_array_equal(values, [4, 5, 5, 5])
+            np.testing.assert_array_equal(ds, [1, 2, 2, 2])
+            narrow = jnp.array([-tiny, 0, tiny], dtype=dtype)
+            (_, ds), values = run(narrow, c, s)
+            np.testing.assert_array_equal(values, [3, 5, 5, 5])
+            np.testing.assert_array_equal(ds, [1, 2, 2, 2])
 
     @pytest.mark.parametrize("hermite", [False, True])
     def test_jax(hermite):

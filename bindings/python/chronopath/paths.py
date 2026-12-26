@@ -28,11 +28,34 @@ def _array(value, xp):
     return value
 
 
+def _order_key(values, xp):
+    if xp.__name__ != "jax.numpy":
+        return values
+    integer = xp.int32 if values.dtype == xp.float32 else xp.int64
+    bits = values.view(integer)
+    return xp.where(bits < 0, xp.iinfo(integer).min - bits, bits)
+
+
+def _comparison_key(values, dtype, xp):
+    if values.dtype == dtype:
+        return _order_key(values, xp)
+    if xp.__name__ == "torch":
+        return values.to(dtype)
+    widened = values.astype(dtype)
+    if xp is np:
+        return widened
+    key = _order_key(values, xp)
+    subnormal = xp.abs(key) < (1 << xp.finfo(values.dtype).nmant)
+    exact = key.astype(dtype) * float(xp.finfo(values.dtype).smallest_subnormal)
+    return _order_key(xp.where(subnormal, exact, widened), xp)
+
+
 def _knots(x, xp):
     x = _array(x, xp)
     if x.ndim != 1 or x.shape[0] < 2:
         raise ValueError("expected at least two breakpoints in one dimension")
-    valid = xp.all(xp.isfinite(x)) & xp.all(x[1:] > x[:-1])
+    keys = _order_key(x, xp)
+    valid = xp.all(xp.isfinite(x)) & xp.all(keys[1:] > keys[:-1])
     if (xp is np or (xp.__name__ == "torch" and x.device.type == "cpu")) and not valid:
         raise ValueError("expected finite strictly increasing breakpoints")
     return x, valid
@@ -72,9 +95,13 @@ class PiecewisePolynomial:
         x = self.x
         if xp is not np:
             x = xp.where(self._valid, x, 0.0)
-        valid = self._valid & (flat >= x[0]) & (flat <= x[-1])
-        safe = xp.where(valid, flat, x[0])
-        index = xp.searchsorted(x[1:-1], safe, side="right")
+        dtype = xp.float64 if xp.float64 in (flat.dtype, x.dtype) else xp.float32
+        knots = _comparison_key(x, dtype, xp)
+        queries = _comparison_key(flat, dtype, xp)
+        valid = self._valid & (queries >= knots[0]) & (queries <= knots[-1])
+        safe_keys = xp.where(valid, queries, knots[0])
+        safe = xp.where(valid, flat, x[:1]) if xp.__name__ == "jax.numpy" else safe_keys
+        index = xp.searchsorted(knots[1:-1], safe_keys, side="right")
         broadcast = (-1,) + (1,) * (self.c.ndim - 2)
         r = (safe - x[index]).reshape(broadcast)
         coefficients = self.c[:, index]
