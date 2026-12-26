@@ -51,7 +51,10 @@ def evaluate(path, s, profile, t):
     state = clock.evaluate(s, profile, t.reshape(1) if scalar else t)
     origin = xp.where(xp.isfinite(s[..., :1]), s[..., :1], 0.0)
     query = xp.where(state.valid, state.s, origin)
-    jets = path.jets(query, 2) if hasattr(path, "jets") else path(query)
+    if isinstance(path, DynamicNurbsPath):
+        jets = path.jets(query, 2, valid=state.valid)
+    else:
+        jets = path.jets(query, 2) if hasattr(path, "jets") else path(query)
     if not isinstance(jets, (tuple, list)) or len(jets) not in (3, 4):
         raise ValueError("expected a tuple of three or four path jets")
     q, first, second = jets[:3]
@@ -68,17 +71,32 @@ def evaluate(path, s, profile, t):
     ndim = q.ndim - 1 if isinstance(path, DynamicNurbsPath) else query.ndim
     if q.shape[ndim - 1 : ndim] != query.shape[-1:]:
         raise ValueError("expected a query dimension in the path jets")
-    valid = state.valid
-    for a in (q, first, second):
+
+    def finite_sample(a):
         finite = xp.isfinite(a)
         for _ in range(a.ndim - ndim):
             finite = finite.all(-1)
-        valid = valid & finite
+        return finite
+
+    valid = (
+        state.valid & finite_sample(q) & finite_sample(first) & finite_sample(second)
+    )
     expand = (...,) + (None,) * (q.ndim - ndim)
     mask = valid[expand]
     q, first, second, v, u = (
         xp.where(mask, a, 0.0)
         for a in (q, first, second, state.w[expand], state.u[expand])
+    )
+    tangent, curvature, speed, accel = (
+        clock._stop_gradient(xp, a) for a in (first, second, v, u)
+    )
+    valid = (
+        valid
+        & finite_sample(tangent * speed)
+        & finite_sample(curvature * speed * speed + tangent * accel)
+    )
+    q, first, second, v, u = (
+        xp.where(valid[expand], a, 0.0) for a in (q, first, second, v, u)
     )
     values = (q, first * v, second * v * v + first * u)
     nonsmooth = valid & state.nonsmooth

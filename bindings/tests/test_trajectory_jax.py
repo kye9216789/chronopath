@@ -112,3 +112,22 @@ def test_dynamic_domain(dtype):
     np.testing.assert_allclose(q[:3, 0], [1.0, 7 / 3, 3.0], rtol=2e-7)
     assert jnp.isnan(q[3:]).all()
     assert all(jnp.isfinite(g).all() for g in grads) and not grads[-1][3:].any()
+
+
+@pytest.mark.parametrize(
+    "case", ["rational", "jets", "trajectory", "spacing", "extreme"]
+)
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_rejected_samples(dtype, case):
+    def differentiate(fn, *args):
+        f = jax.jit(jax.value_and_grad(fn, tuple(range(len(args))), has_aux=True))
+        (value, aux), grads = f(*args)
+        return np.asarray(value), np.asarray(aux), tuple(map(np.asarray, grads))
+
+    cases.check_rejected_samples(
+        jnp,
+        lambda x: jnp.asarray(x, dtype),
+        differentiate,
+        dtype == jnp.float32,
+        case=case,
+    )

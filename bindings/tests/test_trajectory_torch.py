@@ -352,3 +352,134 @@ def test_dynamic_domain_and_batch(device):
     with pytest.raises(ValueError):
         DynamicNurbsPath(k, 2, c, w)
     assert DynamicNurbsPath(array([-2.0, -1.0, -2.0, 0.0]), 1, c, w)(s).isnan().all()
+
+
+def check_extreme_jets(xp, array, differentiate, fp32):
+    tiny = 1e-25 if fp32 else 1e-180
+    k = array([0.0, 0.0, 1.0, 1.0])
+    for order, weight in ((1, tiny), (2, tiny), (3, 1e-15 if fp32 else 1e-110)):
+
+        def loss(c, w, s):
+            values = xp.stack(DynamicNurbsPath(k, 1, c, w).jets(s, order))
+            return values[:, 0].sum(), values
+
+        value, values, grads = differentiate(
+            loss, array([[1.0], [3.0]]), array([weight, 1.0]), array([0.3, 0.0])
+        )
+        assert np.isfinite(value) and np.isfinite(values[:, 0]).all()
+        if order == 1:
+            assert np.isfinite(values[:, 1]).all()
+        else:
+            assert np.isnan(values[:, 1]).all()
+        assert all(np.isfinite(a).all() for a in grads)
+        assert grads[-1][1] == 0.0
+
+    def velocity(c, t):
+        path = DynamicNurbsPath(k, 1, c)
+        y = trajectory.evaluate(path, array([0.0, 0.5, 1.0]), array([4.0, 4.0, 4.0]), t)
+        return (y.q + y.q_dot + y.q_ddot).sum(), y.valid
+
+    limit = np.finfo(np.float32 if fp32 else np.float64).max
+    value, valid, grads = differentiate(
+        velocity, array([[0.0], [0.75 * limit]]), array([0.1])
+    )
+    assert value == 0.0 and not valid.any()
+    for g in grads:
+        np.testing.assert_array_equal(g, 0.0)
+
+    path = DynamicNurbsPath(
+        array([0.0, 0.0, 0.5, 1.0, 1.0]),
+        1,
+        array([[0.0], [1.0], [2.0]]),
+        array([tiny, tiny, 1.0 / tiny]),
+    )
+    for jet, want in zip(path.jets(array([0.25]), 2), (0.5, 2.0, 0.0)):
+        np.testing.assert_allclose(
+            host(jet) if xp.__name__ == "torch" else np.asarray(jet), want, rtol=2e-6
+        )
+    with pytest.raises(ValueError):
+        path.jets(array([0.25]), True)
+
+
+def check_rejected_samples(xp, array, differentiate, fp32, case):
+    if case == "extreme":
+        return check_extreme_jets(xp, array, differentiate, fp32)
+
+    tiny_weight = 1e-25 if fp32 else 1e-180
+    sub = 1e-42 if fp32 else 1e-315
+    grid = array([0.0, 0.5, 1.0])
+    x = array([1.0, 1.0, 1.0])
+
+    if case == "rational":
+
+        def loss(c, w, t):
+            path = DynamicNurbsPath(array([0.0, 0.0, 1.0, 1.0]), 1, c, w)
+            y = trajectory.evaluate(path, grid, x, t)
+            return (y.q + y.q_dot + y.q_ddot).sum(), y.valid
+
+        c, w = array([[1.0], [3.0]]), array([tiny_weight, 1.0])
+        ref, ok, expected = differentiate(loss, c, w, array([0.3]))
+        assert ok.all() and np.isfinite(ref)
+        np.testing.assert_allclose(expected[1][0], -130.59259259259, rtol=2e-6)
+        for invalid in [-1.0, np.nan, 0.0]:
+            value, valid, grads = differentiate(loss, c, w, array([0.3, invalid]))
+            np.testing.assert_array_equal(valid, [True, False])
+            np.testing.assert_array_equal(value, ref)
+            for actual, want in zip(grads, (*expected[:2], np.r_[expected[2], 0.0])):
+                np.testing.assert_array_equal(actual, want)
+        return
+
+    if case == "spacing":
+
+        def loss(c, s):
+            knots = array([0.0, 0.0, 0.0, sub, 1.0, 1.0, 1.0])
+            jets = xp.stack(DynamicNurbsPath(knots, 2, c).jets(s))
+            return xp.where(xp.isfinite(jets), jets, 0.0).sum(), jets
+
+        value, jets, grads = differentiate(
+            loss, array([[0.0], [0.3], [0.7], [1.0]]), array([0.5, 0.8])
+        )
+        assert np.isnan(jets).all() and value == 0.0
+        for g in grads:
+            np.testing.assert_array_equal(g, 0.0)
+        return
+
+    def loss(c, w, s):
+        path = DynamicNurbsPath(array([0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0]), 2, c, w)
+        if case == "jets":
+            jets = xp.stack(path.jets(s), -1)
+            return jets[0].sum(), xp.isfinite(jets).all(-1).all(-1)
+        y = trajectory.evaluate(path, grid, x, s)
+        return (y.q[0] + y.q_dot[0] + y.q_ddot[0]).sum(), y.valid
+
+    c = array([[0.0, 0.1], [0.3, 0.4], [0.7, 0.2], [1.0, 0.9]])
+    weights = [[1.0, 1.2, 0.8, 1.1], [sub] * 4, [1.0, sub, sub, sub]]
+    queries = [[0.2, 0.8]] * 3
+    value, valid, grads = differentiate(loss, c, array(weights), array(queries))
+    ref, _, expected = differentiate(loss, c, array(weights[:1] * 3), array(queries))
+    assert valid[0].all() and not valid[1].any() and not valid[2, 1]
+    np.testing.assert_array_equal(value, ref)
+    for g, want in zip(grads, (expected[0], expected[1][0], expected[2][0])):
+        assert np.isfinite(g).all()
+        if g.ndim != want.ndim:
+            np.testing.assert_array_equal(g[1:], 0.0)
+            g = g[0]
+        np.testing.assert_array_equal(g, want)
+
+
+@pytest.mark.parametrize(
+    "case", ["rational", "jets", "trajectory", "spacing", "extreme"]
+)
+@pytest.mark.parametrize("fp32", [True, False])
+def test_rejected_samples(device, fp32, case):
+    def differentiate(fn, *args):
+        value, aux = fn(*(a.requires_grad_() for a in args))
+        return (
+            host(value),
+            host(aux),
+            tuple(map(host, torch.autograd.grad(value, args))),
+        )
+
+    check_rejected_samples(
+        torch, factory(device, fp32), differentiate, fp32 or device == "mps", case
+    )

@@ -29,7 +29,7 @@ def _basis(xp, knots, degree, s, order):
     jets = [basis]
     for p in range(1, degree + 1):
         width = knots[p:] - knots[:-p]
-        positive = width > 0
+        positive = width >= xp.finfo(knots.dtype).tiny
         divisor = xp.where(positive, width, 1.0)
         scaled = [xp.where(positive, b, 0.0) / divisor for b in jets]
         left = (s - knots[: -p - 1]) * scaled[0][..., :-1]
@@ -37,6 +37,45 @@ def _basis(xp, knots, degree, s, order):
         jets = [left + right] + [p * (b[..., :-1] - b[..., 1:]) for b in scaled[:order]]
     zero = jets[0] * 0.0
     return xp.stack(jets + [zero] * (order + 1 - len(jets)), -2)
+
+
+def _weighted_basis(xp, b, w, support, valid):
+    local = xp.where(support & valid[..., None], w[..., None, :], 0.0)
+    scale = xp.amax(_stop_gradient(xp, local), -1)
+    valid = valid & (scale >= xp.finfo(w.dtype).tiny)
+    local = xp.where(valid[..., None], local, 0.0)
+    weights = local / xp.where(valid, scale, 1.0)[..., None]
+    return b * weights[..., None, :], valid
+
+
+def _quotients(xp, numerator, denominator):
+    scale = _stop_gradient(xp, denominator[..., :1])
+    unit = denominator[..., :1] / scale
+    result = []
+    for n in range(numerator.shape[-2]):
+        value = numerator[..., n, :]
+        for j in range(1, n + 1):
+            value = value - comb(n, j) * denominator[..., j, None] * result[n - j]
+        result.append((value / scale) / unit)
+    return result
+
+
+def _rational_jets(xp, numerator, denominator, valid):
+    valid = (
+        valid
+        & xp.isfinite(denominator).all(-1)
+        & (denominator[..., 0] >= xp.finfo(numerator.dtype).tiny)
+    )
+    trial = _quotients(
+        xp,
+        xp.where(valid[..., None, None], _stop_gradient(xp, numerator), 0.0),
+        xp.where(valid[..., None], _stop_gradient(xp, denominator), 1.0),
+    )
+    for value in trial:
+        valid = valid & xp.isfinite(value).all(-1)
+    numerator = xp.where(valid[..., None, None], numerator, 0.0)
+    denominator = xp.where(valid[..., None], denominator, 1.0)
+    return _quotients(xp, numerator, denominator), valid
 
 
 class DynamicNurbsPath:
@@ -72,8 +111,12 @@ class DynamicNurbsPath:
     def __call__(self, s, order=0):
         return self.jets(s, order)[order]
 
-    def jets(self, s, order=3):
-        if not isinstance(order, Integral) or not 0 <= order <= 3:
+    def jets(self, s, order=3, *, valid=None):
+        if (
+            not isinstance(order, Integral)
+            or isinstance(order, bool)
+            or not 0 <= order <= 3
+        ):
             raise ValueError("expected derivative order 0 through 3")
         c, w = self.ctrlpts, self.weights
         xp = _compatible(c, s)
@@ -82,9 +125,10 @@ class DynamicNurbsPath:
         if scalar:
             s = s.reshape(1)
         keys = _order_key(k, xp)
+        tiny = xp.finfo(k.dtype).tiny
         topology = (
             xp.isfinite(k).all()
-            & (keys[1:] >= keys[:-1]).all()
+            & ((keys[1:] == keys[:-1]) | (k[1:] - k[:-1] >= tiny)).all()
             & (keys[p] == keys[0])
             & (keys[-p - 1] == keys[-1])
             & (keys[p + 1 :] > keys[: -p - 1]).all()
@@ -93,29 +137,25 @@ class DynamicNurbsPath:
         if w is not None:
             curve = curve & (xp.isfinite(w) & (w > 0)).all(-1)
         t = _order_key(s, xp)
-        valid = curve[..., None] & xp.isfinite(s) & (t >= keys[0]) & (t <= keys[-1])
+        domain = curve[..., None] & xp.isfinite(s) & (t >= keys[0]) & (t <= keys[-1])
+        valid = domain if valid is None else domain & valid
         k = xp.where(topology, k, 0.0)
         safe = xp.where(valid, s, k[0])
         b = _basis(xp, k, p, safe[..., None], order)
+        valid = valid & xp.isfinite(b).all(-1).all(-1)
+        b = xp.where(valid[..., None, None], b, 0.0)
         c = xp.where(curve[..., None, None], c, 0.0)
         if w is not None:
-            w = xp.where(curve[..., None], w, 1.0)
-            w = w / _stop_gradient(xp, xp.amax(w, -1, keepdims=True))
-            b = b * w[..., None, None, :]
-            denominator = b.sum(-1)
-            d = denominator[..., 0]
-            valid = valid & xp.isfinite(d) & (d > 0)
-            divisor = xp.where(valid, d, 1.0)[..., None]
+            end = keys[p + 1 :]
+            support = (t[..., None] >= keys[: -p - 1]) & (
+                (t[..., None] < end) | ((t[..., None] == keys[-1]) & (end == keys[-1]))
+            )
+            b, valid = _weighted_basis(xp, b, w, support, valid)
         numerator = (b[..., None] * c[..., None, None, :, :]).sum(-2)
-        result = []
-        for n in range(order + 1):
-            value = numerator[..., n, :]
-            if w is not None:
-                for j in range(1, n + 1):
-                    value = (
-                        value - comb(n, j) * denominator[..., j, None] * result[n - j]
-                    )
-                value = xp.where(valid[..., None], value, 0.0) / divisor
-            result.append(value)
+        valid = valid & xp.isfinite(numerator).all(-1).all(-1)
+        if w is None:
+            result = [numerator[..., n, :] for n in range(order + 1)]
+        else:
+            result, valid = _rational_jets(xp, numerator, b.sum(-1), valid)
         masked = tuple(xp.where(valid[..., None], a, float("nan")) for a in result)
         return tuple(a[..., 0, :] for a in masked) if scalar else masked
