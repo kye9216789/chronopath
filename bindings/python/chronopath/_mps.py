@@ -18,8 +18,7 @@ def _library():
     )
 
 
-@lru_cache(maxsize=64)
-def _layout(spec):
+def layout_data(spec):
     spans = 2 * np.diff(spec.nodes)
     head = spans.astype("f")
     tail = (spans - head).astype("f")
@@ -35,7 +34,7 @@ def _layout(spec):
         or ((remainder != 0) & (abs(remainder) < tiny)).any()
         or (spans - head - tail - remainder).any()
     ):
-        raise ValueError("MPS grid and mu must have normal FP32 components")
+        raise ValueError("GPU grid and mu must have normal FP32 components")
     fixed = spec.kinds.count("fixed")
     data = [mu, spec.inputs, fixed]
     index = begin = 0
@@ -48,7 +47,13 @@ def _layout(spec):
         data.extend((index if kind == "fixed" else -int(kind == "stop"), *span, begin))
     data.extend(2 * i + right for i, right in spec.rows)
     counts = Counter(i for i, _ in spec.rows)
-    return torch.tensor(data, dtype=torch.float32, device="mps"), max(counts.values(), default=0)
+    return data, max(counts.values(), default=0)
+
+
+@lru_cache(maxsize=64)
+def _layout(spec):
+    data, k = layout_data(spec)
+    return torch.tensor(data, dtype=torch.float32, device="mps"), k
 
 
 @lru_cache(maxsize=128)

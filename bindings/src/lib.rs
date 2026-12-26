@@ -536,6 +536,83 @@ fn device(
 #[pymodule]
 mod _native {
     use super::*;
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[pyfunction]
+    fn cuda_launch(
+        py: Python<'_>,
+        backward: bool,
+        dims: (u32, u32, u32, u32, u32),
+        buffers: [(usize, u64); 6],
+        stream: usize,
+        device_ordinal: i32,
+    ) -> PyResult<()> {
+        use gpu::Kernel::*;
+        use std::ffi::c_void;
+
+        let (batch, n, m, fixed, k) = dims;
+        if !(1..=65536).contains(&batch)
+            || !(2..=1024).contains(&n)
+            || m > 8192
+            || fixed > n
+            || k > m
+            || k * (n - 1) < m
+            || fixed + 4 * m == 0
+        {
+            return Err(PyValueError::new_err("invalid CUDA dimensions"));
+        }
+        let stride = 2 + 12 * n + 8 * m;
+        let width = if backward {
+            1 + 3 * n + 4 * m
+        } else {
+            k.max(n + 4)
+        };
+        let lanes = |size: u32| u64::from(batch) * u64::from(size);
+        let sizes = [
+            lanes(stride),
+            lanes(width),
+            lanes(fixed + 4 * m),
+            lanes(2 * n),
+            lanes(1),
+            u64::from(3 + 5 * n + m),
+        ];
+        for (i, ((ptr, count), expected)) in buffers.iter().zip(sizes).enumerate() {
+            let alignment = if i == 4 { 1 } else { 4 };
+            if *count != expected || *ptr == 0 || ptr % alignment != 0 {
+                return Err(PyValueError::new_err(format!("invalid CUDA buffer {i}")));
+            }
+        }
+        let current: i32 = py
+            .import("torch.cuda")?
+            .call_method0("current_device")?
+            .extract()?;
+        if current != device_ordinal {
+            return Err(PyValueError::new_err("wrong current CUDA device"));
+        }
+        let engine = gpu::Cuda::new().map_err(|e| PyRuntimeError::new_err(device_error(e)))?;
+        let mut params = [batch, n, stride, width];
+        let dims = params.as_mut_ptr().cast::<c_void>();
+        let mut addresses = buffers.map(|(ptr, _)| ptr);
+        let [state, io, p, y, mask, layout] = addresses
+            .each_mut()
+            .map(|ptr| std::ptr::from_mut(ptr).cast::<c_void>());
+        let launch = |kernel, args: &mut [*mut c_void]| {
+            unsafe { engine.launch(kernel, batch, stream as *mut c_void, args) }
+                .map_err(|e| PyRuntimeError::new_err(device_error(e)))
+        };
+        if backward {
+            launch(PackVjp, &mut [io, y, mask, dims])?;
+            launch(Products, &mut [state, io, dims])?;
+            launch(UnpackVjp, &mut [p, io, mask, layout, dims])
+        } else {
+            match k {
+                0..=1 => launch(PackSingle, &mut [state, p, layout, dims])?,
+                2..=4 => launch(PackSmall, &mut [state, p, layout, dims])?,
+                _ => launch(PackAndPhaseOne, &mut [state, p, layout, dims, io])?,
+            }
+            launch(Forward, &mut [state, io, dims])?;
+            launch(UnpackForward, &mut [y, mask, io, p, layout, dims, state])
+        }
+    }
     #[pyfunction]
     fn has_cuda() -> bool {
         #[cfg(all(feature = "cuda", target_os = "linux"))]

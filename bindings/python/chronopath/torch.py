@@ -1,6 +1,6 @@
 """Eager first-order PyTorch autograd.
 
-Metal FP32 inputs on MPS use asynchronous device checks. Failed lanes return
+FP32 inputs on MPS and CUDA use asynchronous device checks. Failed lanes return
 NaN values and zero gradients for zero cotangents. Nonzero failed cotangents
 and unsuccessful products return NaN gradients. Use solve_with_status to mask
 losses, or audit=True for synchronous Rust Phase I, FP64 replay and exceptions.
@@ -10,7 +10,7 @@ on host arrays. Reuse its mu_used in a fixed-mu Problem for differentiation.
 import numpy as np
 import torch
 
-from . import Problem, _mps
+from . import Problem, _cuda, _mps
 
 
 def _host(tensor):
@@ -55,19 +55,26 @@ class _Solve(torch.autograd.Function):
 def _dispatch(spec, p, strict, audit):
     if not isinstance(spec, Problem):
         raise TypeError("expected Problem")
-    if p.layout != torch.strided or p.device.type not in ("cpu", "mps"):
-        raise TypeError("only strided CPU and explicit Metal MPS inputs are supported")
+    if p.layout != torch.strided or p.device.type not in ("cpu", "mps", "cuda"):
+        raise TypeError("expected strided CPU, CUDA or MPS inputs")
+    if p.is_cuda != (spec.backend == "cuda"):
+        raise TypeError("CUDA tensors require backend='cuda' and vice versa")
     if p.device.type == "mps" and spec.backend != "metal":
         raise TypeError("MPS requires backend='metal'")
     if p.dtype != (torch.float64 if spec.backend == "cpu" else torch.float32):
         raise TypeError("tensor dtype must match the selected backend")
+    if p.is_cuda:
+        with torch.cuda.device(p.device):
+            if audit:
+                return _Solve.apply(p, spec, strict)
+            return _cuda.Solve.apply(p, spec)
     if p.device.type == "mps" and not audit:
         return _mps.Solve.apply(p, spec)
     return _Solve.apply(p, spec, strict)
 
 
 def solve(spec, p, *, audit=False):
-    """Return x, u and T. Failures raise except on asynchronous MPS (NaN)."""
+    """Return x, u and T. Failures raise except on asynchronous MPS or CUDA (NaN)."""
     return _dispatch(spec, p, True, audit)[0]
 
 
