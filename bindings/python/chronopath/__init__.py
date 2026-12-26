@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from numbers import Real
 import numpy as np
 from . import _native
+from . import clock as clock
 
 has_metal = _native.has_metal
 stats = _native.stats
