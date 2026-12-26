@@ -893,6 +893,92 @@ mod _native {
             Ok(None)
         }
     }
+    type ReachLane = (Vec<Vec<[f64; 4]>>, [f64; 2], [f64; 2]);
+
+    #[pyfunction]
+    #[pyo3(signature=(nodes, lanes, backend="cpu"))]
+    fn reachability<'py>(
+        py: Python<'py>,
+        nodes: Vec<f64>,
+        lanes: Vec<ReachLane>,
+        backend: &str,
+    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
+        use chronopath::{grid::ReachGrid, reachability::Interval};
+        use pyo3::types::PyDict;
+        let invalid = |e| PyValueError::new_err(format!("reachability input: {e:?}"));
+        let template = ReachGrid::new(&nodes).map_err(invalid)?;
+        if lanes.is_empty() {
+            return Err(PyValueError::new_err("empty reachability batch"));
+        }
+        let mut problems = Vec::with_capacity(lanes.len());
+        for (rows, [sl, sh], [el, eh]) in lanes {
+            if rows.len() != nodes.len() {
+                return Err(PyValueError::new_err("expected one row list per node"));
+            }
+            let mut grid = template.clone();
+            for (i, stage) in rows.into_iter().enumerate() {
+                for [a, b, lo, hi] in stage {
+                    grid.add(i, a, b, lo, hi).map_err(invalid)?;
+                }
+            }
+            problems.push((
+                grid,
+                Interval::new(sl, sh).map_err(invalid)?,
+                Interval::new(el, eh).map_err(invalid)?,
+            ));
+        }
+        let results = py.detach(|| match backend {
+            "cpu" => problems
+                .iter()
+                .map(|(grid, start, end)| {
+                    grid.reachability(*start, *end)
+                        .map_err(|e| PyRuntimeError::new_err(format!("reachability: {e:?}")))
+                })
+                .collect::<PyResult<Vec<_>>>(),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            "cuda64" | "cuda32" => {
+                let precision = if backend == "cuda64" {
+                    gpu::ReachPrecision::F64
+                } else {
+                    gpu::ReachPrecision::F32
+                };
+                gpu::ReachCuda::new(precision)
+                    .and_then(|gpu| gpu.solve(&problems))
+                    .map(|batch| batch.results)
+                    .map_err(|e| PyRuntimeError::new_err(format!("CUDA reachability: {e:?}")))
+            }
+            _ => Err(PyValueError::new_err(
+                "unknown or unavailable reachability backend",
+            )),
+        })?;
+        results
+            .into_iter()
+            .map(|r| {
+                let d = PyDict::new(py);
+                for (key, sets) in [
+                    ("feasible", r.feasible),
+                    ("controllable", r.controllable),
+                    ("reachable", r.reachable),
+                ] {
+                    d.set_item(
+                        key,
+                        sets.into_iter()
+                            .map(|s| s.map(|v| (v.lo, v.hi)))
+                            .collect::<Vec<_>>(),
+                    )?;
+                }
+                d.set_item("status", format!("{:?}", r.status))?;
+                d.set_item("greedy_stop_stage", r.greedy_stop_stage)?;
+                d.set_item("unresolved_predicates", r.unresolved_predicates)?;
+                d.set_item("active_ties", r.active_ties)?;
+                d.set_item("monotone_successor", r.monotone_successor)?;
+                d.set_item("x", r.x)?;
+                d.set_item("u", r.u)?;
+                d.set_item("seconds", r.seconds)?;
+                Ok(d)
+            })
+            .collect()
+    }
     #[pyfunction]
     fn has_cuda() -> bool {
         #[cfg(all(feature = "cuda", target_os = "linux"))]

@@ -141,3 +141,51 @@ impl Grid {
             .collect()
     }
 }
+
+#[derive(Clone, Debug)]
+pub struct ReachGrid {
+    pub(crate) spans: Vec<f64>,
+    pub(crate) stages: Vec<Vec<Row>>,
+}
+
+impl ReachGrid {
+    pub fn new(nodes: &[f64]) -> Result<Self, Error> {
+        let grid = Grid::new(nodes, &vec![None; nodes.len()])?;
+        Ok(Self {
+            spans: grid.spans,
+            stages: vec![vec![]; nodes.len()],
+        })
+    }
+
+    pub fn add(
+        &mut self,
+        stage: usize,
+        a: f64,
+        b: f64,
+        lower: f64,
+        upper: f64,
+    ) -> Result<(), Error> {
+        if !(a.is_finite()
+            && b.is_finite()
+            && lower <= upper
+            && lower < f64::INFINITY
+            && upper > f64::NEG_INFINITY)
+            || (stage == self.spans.len() && a != 0.)
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.stages
+            .get_mut(stage)
+            .ok_or(Error::InvalidInput)?
+            .push(Row {
+                a,
+                b,
+                bounds: Bounds { lower, upper },
+            });
+        Ok(())
+    }
+
+    pub fn nodes(&self) -> usize {
+        self.stages.len()
+    }
+}

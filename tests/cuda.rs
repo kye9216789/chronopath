@@ -1424,3 +1424,39 @@ fn fp64_rescaling_and_nearby_directions_match_decimal_differences() {
         }
     }
 }
+
+#[test]
+fn directed_reachability_mixed_batch() {
+    use chronopath::{
+        grid::ReachGrid,
+        reachability::{Interval, Status},
+    };
+    let mut grid = ReachGrid::new(&[0., 0.5, 1.]).unwrap();
+    grid.add(0, -1., 0., -1., f64::INFINITY).unwrap();
+    grid.add(1, 1., 0., -1., 1.).unwrap();
+    grid.add(2, 0., 1., 0., 1.).unwrap();
+    let zero = Interval::new(0., 0.).unwrap();
+    let mut thin = grid.clone();
+    thin.add(0, 3., 0., 1., 1.).unwrap();
+    thin.add(1, 0., 1., 1. / 3., 1. / 3.).unwrap();
+    let lanes = [
+        (grid.clone(), zero, zero),
+        (thin, zero, zero),
+        (grid, zero, zero),
+    ];
+    for precision in [ReachPrecision::F64, ReachPrecision::F32] {
+        let gpu = ReachCuda::new(precision).unwrap();
+        let batch = gpu.solve(&lanes).unwrap();
+        for i in [0, 2] {
+            let r = &batch.results[i];
+            assert_eq!(r.status, Status::Ok);
+            assert_eq!(r.unresolved_predicates, 0);
+            assert_eq!(r.x, [0., 1., 0.]);
+            assert!(r.active_ties);
+            assert_eq!(r.controllable[1].unwrap().hi, 1.);
+            assert_eq!(r.reachable[2].unwrap().hi, 1.);
+        }
+        assert_eq!(batch.results[1].status, Status::Infeasible);
+        assert!(batch.results[1].unresolved_predicates > 0);
+    }
+}
