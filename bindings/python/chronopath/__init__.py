@@ -96,9 +96,12 @@ class Problem:
     def outputs(self):
         return 2*len(self.nodes)
 
-    def _array(self, a, width):
-        if not isinstance(a, np.ndarray) or a.dtype != self.dtype:
-            raise TypeError(f"expected host numpy {self.dtype}")
+    def _array(self, a, width, dtype=None):
+        allowed = (dtype,) if dtype is not None else (
+            (np.float32, np.float64) if self.backend == "cuda" else (self.dtype,)
+        )
+        if not isinstance(a, np.ndarray) or a.dtype not in allowed:
+            raise TypeError(f"expected host numpy dtype in {allowed}")
         if a.ndim not in (1, 2) or a.shape[-1] != width or (a.ndim == 2 and not len(a)):
             raise ValueError(f"expected ({width},) or (batch,{width})")
         return a[None, :] if a.ndim == 1 else a
@@ -109,23 +112,26 @@ class Problem:
         a = self._array(p, self.inputs)
         if self.backend == "cuda" and not has_cuda():
             raise RuntimeError("CUDA unavailable, check the driver, device and NVRTC")
+        backend = ("cpu", "metal", "cuda").index(self.backend)
+        if self.backend == "cuda" and a.dtype == np.float64:
+            backend = 3
         lanes, handle = _native.prepare(
             self.nodes, tuple(("free", "stop", "fixed").index(k) for k in self.kinds),
             self.rows, a.tolist(), (self.mu, self.tolerance, self.iterations),
-            ("cpu", "metal", "cuda").index(self.backend), budget, scale_mu)
-        return Prepared(self, self._result(lanes, p.ndim, self.outputs), handle)
+            backend, budget, scale_mu)
+        return Prepared(self, self._result(lanes, p.ndim, self.outputs, a.dtype), handle)
 
     def prepare(self, p):
         """Solve once and retain the state for repeated fixed-mu products."""
         return self._prepare(p)
 
-    def _result(self, lanes, ndim, width):
+    def _result(self, lanes, ndim, width, dtype):
         values = np.full((len(lanes), width),
-                         np.nan, dtype=self.dtype)
+                         np.nan, dtype=dtype)
         statuses, diagnostics, budgets = [], [], []
         for i, (status, y, info, flag) in enumerate(lanes):
             if y:
-                if any(not np.isfinite(t) or abs(t) > float(np.finfo(self.dtype).max) for t in y):
+                if any(not np.isfinite(t) or abs(t) > float(np.finfo(dtype).max) for t in y):
                     status, flag = "Range", "Unverified"
                 else:
                     values[i] = y
@@ -163,11 +169,11 @@ class Prepared:
 
     def _product(self, mode, arg):
         spec = self.spec
-        v = spec._array(arg, spec.inputs if mode == 1 else spec.outputs)
+        v = spec._array(arg, spec.inputs if mode == 1 else spec.outputs, self.result.values.dtype)
         if arg.ndim != self.result.values.ndim or len(v) != len(self.result.status):
             raise ValueError("batch mismatch")
         lanes = self._handle.product(mode, v.tolist())
-        return spec._result(lanes, arg.ndim, spec.outputs if mode == 1 else spec.inputs)
+        return spec._result(lanes, arg.ndim, spec.outputs if mode == 1 else spec.inputs, v.dtype)
 
     def jvp(self, direction):
         return self._product(1, direction)

@@ -1,6 +1,6 @@
 """Eager first-order PyTorch autograd.
 
-FP32 inputs on MPS and CUDA use asynchronous device checks. Failed lanes return
+FP32 inputs on MPS and FP32/FP64 inputs on CUDA use asynchronous device checks. Failed lanes return
 NaN values and zero gradients for zero cotangents. Nonzero failed cotangents
 and unsuccessful products return NaN gradients. Use solve_with_status to mask
 losses, or audit=True for synchronous Rust Phase I, FP64 replay and exceptions.
@@ -55,13 +55,18 @@ class _Solve(torch.autograd.Function):
 def _dispatch(spec, p, strict, audit):
     if not isinstance(spec, Problem):
         raise TypeError("expected Problem")
+    if spec.backend == "cuda" and type(p) is not torch.Tensor and type(p) is not torch.nn.Parameter:
+        raise TypeError("expected an exact torch.Tensor or torch.nn.Parameter")
     if p.layout != torch.strided or p.device.type not in ("cpu", "mps", "cuda"):
         raise TypeError("expected strided CPU, CUDA or MPS inputs")
     if p.is_cuda != (spec.backend == "cuda"):
         raise TypeError("CUDA tensors require backend='cuda' and vice versa")
     if p.device.type == "mps" and spec.backend != "metal":
         raise TypeError("MPS requires backend='metal'")
-    if p.dtype != (torch.float64 if spec.backend == "cpu" else torch.float32):
+    if spec.backend == "cuda":
+        if p.dtype not in (torch.float32, torch.float64):
+            raise TypeError("CUDA requires float32 or float64")
+    elif p.dtype != (torch.float64 if spec.backend == "cpu" else torch.float32):
         raise TypeError("tensor dtype must match the selected backend")
     if p.is_cuda:
         with torch.cuda.device(p.device):

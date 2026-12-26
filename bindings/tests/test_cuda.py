@@ -108,7 +108,7 @@ def chain(n, graded=False, k=1):
 def test_cuda_contract():
     spec, p = chain(2)
     with pytest.raises(TypeError):
-        spec.prepare(p.astype(float))
+        spec.prepare(p.astype(np.float16))
     with pytest.raises(ValueError):
         replace(spec, tolerance=1e-6)
     if not cp.has_cuda():
@@ -362,3 +362,47 @@ def test_free_time_edges(spans, e, m, k, dv, dw, expected):
     if e == 86:
         w[1], w[-1] = np.finfo("f").tiny, 16
         close(spec.vjp(p, w).require()[3], -3.640549251906271e-9)
+
+
+def double_case(mu, graded):
+    spec, row = chain(8, graded)
+    spec = replace(spec, kinds=("fixed",) + ("free",) * 7 + ("fixed",), mu=mu)
+    p = np.tile(np.r_[0.13, 0.21, row.astype(float)], (2, 1))
+    p[1, 5::4] += 0.015
+    rng = np.random.default_rng(61)
+    d = rng.uniform(-0.1, 0.1, p.shape)
+    w = rng.uniform(-1, 1, (2, spec.outputs))
+    cpu = replace(spec, backend="cpu", tolerance=1e-10)
+    ref = cpu.prepare(p)
+    return (
+        spec,
+        p,
+        d,
+        w,
+        (ref.result.require(), ref.jvp(d).require(), ref.vjp(w).require()),
+    )
+
+
+@cuda
+@pytest.mark.parametrize("mu", [0.004, 0.001, 1e-6])
+@pytest.mark.parametrize("graded", [False, True])
+def test_double_prepared(mu, graded):
+    spec, p, d, w, ref = double_case(mu, graded)
+    prepared = spec.prepare(p)
+    for fn, arg in [(prepared.jvp, d), (prepared.vjp, w)]:
+        with pytest.raises(TypeError):
+            fn(arg.astype("f"))
+    y, j, v = (r.require() for r in (prepared.result, prepared.jvp(d), prepared.vjp(w)))
+    for a, b in zip((y, j, v), ref):
+        assert a.dtype == np.float64
+        np.testing.assert_allclose(a, b, atol=1e-8, rtol=1e-8)
+    assert prepared.result.diagnostics[0]["device_mu"] == mu
+    cpu = replace(spec, backend="cpu", tolerance=1e-10)
+    errors = []
+    for h in (1e-4, 1e-5, 1e-6):
+        fd = (cpu.solve(p + h * d).require() - cpu.solve(p - h * d).require()) / (2 * h)
+        errors.append(
+            (np.max(abs(j - fd)), np.max(abs((v * d).sum(1) - (w * fd).sum(1))))
+        )
+    print("double FD", mu, graded, errors)
+    assert np.min(np.max(errors, axis=1)) < 1e-6

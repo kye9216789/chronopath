@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import chronopath as cp
-from test_cuda import chain
+from test_cuda import chain, double_case
 
 jax = pytest.importorskip("jax")
 cj = import_module("chronopath.jax")
@@ -194,8 +194,8 @@ def test_device_transforms(monkeypatch):
     np.testing.assert_allclose(
         grad, ref.vjp(np.tile(np.eye(spec.outputs)[-1], (6, 1))).require(), atol=1e-5
     )
-    with jax.enable_x64(True), pytest.raises(TypeError):
-        f(p.astype(jnp.float64))
+    with pytest.raises(TypeError):
+        f(p.astype(jnp.float16))
     with pytest.raises(TypeError):
         f(jax.device_put(row, jax.devices("cpu")[0]))
     with pytest.raises(NotImplementedError, match="first-order"):
@@ -205,8 +205,11 @@ def test_device_transforms(monkeypatch):
         f(p)
 
 
-def test_device_loop():
+@pytest.mark.parametrize("dtype", ["f", "d"])
+@jax.enable_x64(True)
+def test_device_loop(dtype):
     spec, row = chain(16)
+    row = row.astype(dtype)
 
     @jax.jit
     def step(p):
@@ -225,3 +228,57 @@ def test_device_loop():
     assert device.memory_stats()["bytes_in_use"] <= before + 4096
     assert stats == cp.stats()
     assert np.isfinite(end) and end < start
+
+
+@pytest.mark.parametrize("mu", [0.004, 0.001, 1e-6])
+@pytest.mark.parametrize("graded", [False, True])
+@jax.enable_x64(True)
+def test_double(mu, graded):
+    spec, rows, d, w, ref = double_case(mu, graded)
+    rows = np.vstack((rows, rows[0]))
+    rows[-1, 4] = 2
+    p, direction, seed = map(
+        jnp.asarray, (rows, np.vstack((d, d[0])), np.vstack((w, w[0])))
+    )
+
+    def f(x):
+        return cj.solve(spec, x)
+
+    @jax.jit
+    def run(x, tangent, loss):
+        y, j = jax.jvp(f, (x,), (tangent,))
+        v = jax.vjp(f, x)[1](loss)[0]
+        return y, j, v
+
+    ir = run.lower(p, direction, seed).as_text()
+    assert "callback" not in ir.lower() and cj._CUDA_TARGET in ir
+    for actual, expected in zip(run(p, direction, seed), ref):
+        assert actual.dtype == np.float64 and actual.devices() == p.devices()
+        assert np.isnan(actual[-1]).all()
+        np.testing.assert_allclose(actual[:2], expected, atol=1e-8, rtol=1e-8)
+    assert not np.asarray(run(p, direction, seed.at[-1].set(0))[2][-1]).any()
+    assert jax.jit(lambda x: cj.solve_with_status(spec, x)[1])(p).tolist() == [
+        True,
+        True,
+        False,
+    ]
+    with pytest.raises(TypeError):
+        run(p, direction.astype("f"), seed)
+
+
+@jax.enable_x64(True)
+def test_alternating_precision():
+    spec, row = chain(8, graded=True)
+
+    def loss(x):
+        return cj.solve(spec, x)[-1]
+
+    fn = jax.jit(jax.vmap(jax.value_and_grad(loss)))
+    seen = {}
+    for dtype in ("f", "d") * 3:
+        p = jnp.asarray(np.tile(row.astype(dtype), (3, 1)))
+        values = fn(p)
+        assert all(a.dtype == p.dtype and a.devices() == p.devices() for a in values)
+        bits = tuple(np.asarray(a).tobytes() for a in values)
+        assert seen.setdefault(dtype, bits) == bits
+        assert all(np.isfinite(a).all() for a in values)
