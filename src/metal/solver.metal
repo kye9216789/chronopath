@@ -795,6 +795,7 @@ kernel void pack_and_phase_one(device float *state [[buffer(0)]],
         if(kind>0 && !(x>0))return;
         if(i && kind<0 && grid[i-1].kind<0)return;
         v[i].fixed=kind!=0;v[i].span=grid[i].span;
+        v[i].lower=0.0f;
         v[i].x=x;v[i].trial=kind!=0?x:INFINITY;
     }
     for(uint j=0;j<m;j++){
@@ -886,7 +887,10 @@ kernel void unpack_forward(device float *output [[buffer(0)]],device bool *mask 
                && abs(v[i].g)<=1e-4f*v[i].scale;
         }
     }
-    if(!ok)for(uint i=0;i<2*n;i++)y[i]=NAN;
+    if(!ok){
+        for(uint i=0;i<2*n;i++)y[i]=NAN;
+        for(uint i=0;i<p.stride;i++)state[lane*p.stride+i]=0;
+    }
     mask[lane]=ok;
 }
 

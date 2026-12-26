@@ -253,3 +253,53 @@ def test_parallel_strips_force_boundary():
     y, valid = solve_with_status(spec, p)
     assert valid.tolist() == [True, False, False]
     assert y[1:].isnan().all()
+
+
+@pytest.mark.parametrize("n,batch", [(16, 32), (64, 16)])
+def test_recycled_mps_buffers(monkeypatch, n, batch):
+    spec, row = chain(n)
+    p = parameter(np.tile(row, (batch, 1)))
+    seed = torch.ones((batch, spec.outputs), device="mps")
+    allocate = torch.Tensor.new_empty
+
+    def run(sentinel, failed):
+        def recycle(tensor, *args, **kwargs):
+            previous = allocate(tensor, *args, **kwargs)
+            value = bool(sentinel) if previous.dtype == torch.bool else sentinel
+            previous.fill_(value)
+            address = previous.data_ptr()
+            del previous
+            buffer = allocate(tensor, *args, **kwargs)
+            if buffer.data_ptr() != address:
+                buffer.fill_(value)
+            return buffer
+
+        with monkeypatch.context() as hooks:
+            hooks.setattr(torch.Tensor, "new_empty", recycle)
+            y, mask = solve_with_status(spec, p)
+            state = y.grad_fn.saved_tensors[2]
+            (g,) = torch.autograd.grad(y, p, seed, retain_graph=True)
+            (again,) = torch.autograd.grad(y, p, seed)
+        assert (state[:, 0] > 0).sum().item() == batch - failed
+        assert mask.sum().item() == batch - failed
+        assert y[failed:].isfinite().all() and g[failed:].isfinite().all()
+        if failed:
+            assert y[0].isnan().all() and g[0].isnan().all()
+            assert not state[0].any()
+        assert torch.equal(g.view(torch.int32), again.view(torch.int32))
+        return (
+            y.detach().view(torch.int32),
+            g.view(torch.int32),
+            mask,
+            state.view(torch.int32),
+        )
+
+    for failed in (0, 1):
+        if failed:
+            with torch.no_grad():
+                p[0, 0] = torch.nan
+        expected = run(0.0, failed)
+        for sentinel in (torch.nan, torch.inf, 1e-5, 1e5):
+            actual = run(sentinel, failed)
+            for a, b in zip(actual, expected):
+                assert torch.equal(a, b)
