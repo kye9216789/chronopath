@@ -127,6 +127,18 @@ def objective(x, data, s, hermite):
     return sum(jet.sum() for jet in path.jets(s))
 
 
+def reference_jet(coefficients, order):
+    if find_spec("scipy"):
+        from scipy.interpolate import PPoly
+
+        return PPoly(coefficients, X)(S, order)
+    from numpy.polynomial.polynomial import polyder, polyval
+
+    indices = np.searchsorted(X[1:-1], S, side="right")
+    derivative = polyder(coefficients[::-1], m=order)
+    return polyval((S - X[indices])[..., None], derivative[:, indices], tensor=False)
+
+
 def finite_difference(data, s, hermite):
     gradients = []
     for arg in (data, s):
@@ -180,15 +192,15 @@ if find_spec("torch"):
         assert values[1:].isnan().all()
         da, ds = torch.autograd.grad(values[0].sum(), (a, bad))
         assert da.isfinite().all() and (ds[1:] == 0).all()
-        if find_spec("scipy"):
-            from scipy.interpolate import PPoly
-
-            ref = PPoly(path.c.detach().cpu().numpy(), X)
-            for k, jet in enumerate(path.jets(s)):
-                assert jet.device == s.device
-                np.testing.assert_allclose(
-                    jet.detach().cpu().numpy(), ref(S, k), atol=2e-12, rtol=2e-13
-                )
+        coefficients = path.c.detach().cpu().numpy()
+        for k, jet in enumerate(path.jets(s)):
+            assert jet.device == s.device
+            np.testing.assert_allclose(
+                jet.detach().cpu().numpy(),
+                reference_jet(coefficients, k),
+                atol=2e-12,
+                rtol=2e-13,
+            )
 
     if torch.cuda.is_available():
 
@@ -243,11 +255,9 @@ if find_spec("jax"):
             _, tangent = jax.jvp(loss, (a, s), (jnp.ones_like(a), jnp.ones_like(s)))
             np.testing.assert_allclose(tangent, sum(g.sum() for g in ref), atol=2e-6)
             path = quintic_hermite(x, *a) if hermite else PiecewisePolynomial(x, a)
-            from scipy.interpolate import PPoly
-
-            oracle = PPoly(np.asarray(path.c), X)
             for k, value in enumerate(jax.jit(jax.vmap(path.jets))(s)):
-                np.testing.assert_allclose(value, oracle(S, k), atol=2e-12, rtol=2e-13)
+                expected = reference_jet(np.asarray(path.c), k)
+                np.testing.assert_allclose(value, expected, atol=2e-12, rtol=2e-13)
             bad = jnp.array([0.07, jnp.nan, -1, jnp.inf])
             assert jnp.isnan(path(bad)[1:]).all()
             ds = jax.grad(lambda t: path(t)[0].sum())(bad)
