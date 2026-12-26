@@ -538,15 +538,39 @@ mod _native {
     use super::*;
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[pyfunction]
+    fn cuda_capture_info(py: Python<'_>) -> PyResult<Option<u64>> {
+        let cuda = py.import(pyo3::intern!(py, "torch.cuda"))?;
+        let initialized: bool = cuda
+            .call_method0(pyo3::intern!(py, "is_initialized"))?
+            .extract()?;
+        if !initialized {
+            return Ok(None);
+        }
+        let stream_handle: usize = cuda
+            .call_method0(pyo3::intern!(py, "current_stream"))?
+            .getattr(pyo3::intern!(py, "cuda_stream"))?
+            .extract()?;
+        let (capturing, capture_id) =
+            unsafe { gpu::stream_capture_info(stream_handle as *mut std::ffi::c_void) }
+                .map_err(|e| PyRuntimeError::new_err(device_error(e)))?;
+        Ok(capturing.then_some(capture_id))
+    }
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
     fn cuda_launch(
         py: Python<'_>,
         backward: bool,
         dims: (u32, u32, u32, u32, u32),
-        buffers: [(usize, u64); 6],
-        stream: usize,
-        device_ordinal: i32,
-    ) -> PyResult<()> {
+        state: &Bound<'_, PyAny>,
+        io: &Bound<'_, PyAny>,
+        p: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        mask: &Bound<'_, PyAny>,
+        layout: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<u64>> {
         use gpu::Kernel::*;
+        use pyo3::exceptions::PyTypeError;
         use std::ffi::c_void;
 
         let (batch, n, m, fixed, k) = dims;
@@ -578,42 +602,140 @@ mod _native {
             lanes(1),
             u64::from(3 + 5 * n + m),
         ];
-        for (i, ((ptr, count), expected)) in buffers.iter().zip(sizes).enumerate() {
-            let alignment = if i == 4 { 1 } else { 4 };
-            if *count != expected || *ptr == 0 || ptr % alignment != 0 {
-                return Err(PyValueError::new_err(format!("invalid CUDA buffer {i}")));
+        let torch = py.import(pyo3::intern!(py, "torch"))?;
+        let tensor_type = torch.getattr(pyo3::intern!(py, "Tensor"))?;
+        let f32_dtype = torch.getattr(pyo3::intern!(py, "float32"))?;
+        let bool_dtype = torch.getattr(pyo3::intern!(py, "bool"))?;
+        let strided = torch.getattr(pyo3::intern!(py, "strided"))?;
+        let tensors = [state, io, p, y, mask, layout];
+        let mut addresses = [0_usize; 6];
+        let mut device_index: Option<i32> = None;
+        for (i, (&tensor, expected)) in tensors.iter().zip(sizes).enumerate() {
+            if !tensor.is_instance(&tensor_type)? {
+                return Err(PyTypeError::new_err(format!(
+                    "CUDA buffer {i} must be a torch.Tensor"
+                )));
             }
+            if !tensor
+                .getattr(pyo3::intern!(py, "is_cuda"))?
+                .extract::<bool>()?
+            {
+                return Err(PyTypeError::new_err(format!(
+                    "CUDA buffer {i} must be a CUDA tensor"
+                )));
+            }
+            if !tensor.getattr(pyo3::intern!(py, "layout"))?.eq(&strided)? {
+                return Err(PyTypeError::new_err(format!(
+                    "CUDA buffer {i} must have strided layout"
+                )));
+            }
+            let expected_dtype = if i == 4 { &bool_dtype } else { &f32_dtype };
+            if !tensor
+                .getattr(pyo3::intern!(py, "dtype"))?
+                .eq(expected_dtype)?
+            {
+                return Err(PyTypeError::new_err(format!(
+                    "CUDA buffer {i} has wrong dtype"
+                )));
+            }
+            let index: i32 = tensor
+                .getattr(pyo3::intern!(py, "device"))?
+                .getattr(pyo3::intern!(py, "index"))?
+                .extract()?;
+            if let Some(target) = device_index {
+                if index != target {
+                    return Err(PyValueError::new_err(format!(
+                        "CUDA buffer {i} must reside on cuda:{target}"
+                    )));
+                }
+            } else {
+                device_index = Some(index);
+            }
+            if !tensor
+                .call_method0(pyo3::intern!(py, "is_contiguous"))?
+                .extract::<bool>()?
+            {
+                return Err(PyValueError::new_err(format!(
+                    "CUDA buffer {i} must be contiguous"
+                )));
+            }
+            if tensor
+                .call_method0(pyo3::intern!(py, "is_neg"))?
+                .extract::<bool>()?
+                || tensor
+                    .call_method0(pyo3::intern!(py, "is_conj"))?
+                    .extract::<bool>()?
+            {
+                return Err(PyValueError::new_err(format!(
+                    "CUDA buffer {i} must not be negated or conjugated"
+                )));
+            }
+            let count: u64 = tensor.call_method0(pyo3::intern!(py, "numel"))?.extract()?;
+            if count != expected {
+                return Err(PyValueError::new_err(format!(
+                    "CUDA buffer {i} must have {expected} elements"
+                )));
+            }
+            let ptr: usize = tensor
+                .call_method0(pyo3::intern!(py, "data_ptr"))?
+                .extract()?;
+            let alignment = if i == 4 { 1 } else { 4 };
+            if ptr == 0 || ptr % alignment != 0 {
+                return Err(PyValueError::new_err(format!(
+                    "CUDA buffer {i} has invalid pointer"
+                )));
+            }
+            addresses[i] = ptr;
         }
-        let current: i32 = py
-            .import("torch.cuda")?
-            .call_method0("current_device")?
+        let target_device = device_index.unwrap();
+        let cuda = py.import(pyo3::intern!(py, "torch.cuda"))?;
+        let current: i32 = cuda
+            .call_method0(pyo3::intern!(py, "current_device"))?
             .extract()?;
-        if current != device_ordinal {
+        if current != target_device {
             return Err(PyValueError::new_err("wrong current CUDA device"));
         }
+        let stream = cuda.call_method1(pyo3::intern!(py, "current_stream"), (target_device,))?;
+        let stream_handle: usize = stream
+            .getattr(pyo3::intern!(py, "cuda_stream"))?
+            .extract()?;
+        let (capturing, capture_id) =
+            unsafe { gpu::stream_capture_info(stream_handle as *mut c_void) }
+                .map_err(|e| PyRuntimeError::new_err(device_error(e)))?;
         let engine = gpu::Cuda::new().map_err(|e| PyRuntimeError::new_err(device_error(e)))?;
         let mut params = [batch, n, stride, width];
         let dims = params.as_mut_ptr().cast::<c_void>();
-        let mut addresses = buffers.map(|(ptr, _)| ptr);
-        let [state, io, p, y, mask, layout] = addresses
+        let [state_ptr, io_ptr, p_ptr, y_ptr, mask_ptr, layout_ptr] = addresses
             .each_mut()
             .map(|ptr| std::ptr::from_mut(ptr).cast::<c_void>());
         let launch = |kernel, args: &mut [*mut c_void]| {
-            unsafe { engine.launch(kernel, batch, stream as *mut c_void, args) }
+            unsafe { engine.launch(kernel, batch, stream_handle as *mut c_void, args) }
                 .map_err(|e| PyRuntimeError::new_err(device_error(e)))
         };
         if backward {
-            launch(PackVjp, &mut [io, y, mask, dims])?;
-            launch(Products, &mut [state, io, dims])?;
-            launch(UnpackVjp, &mut [p, io, mask, layout, dims])
+            launch(PackVjp, &mut [io_ptr, y_ptr, mask_ptr, dims])?;
+            launch(Products, &mut [state_ptr, io_ptr, dims])?;
+            launch(UnpackVjp, &mut [p_ptr, io_ptr, mask_ptr, layout_ptr, dims])?;
         } else {
             match k {
-                0..=1 => launch(PackSingle, &mut [state, p, layout, dims])?,
-                2..=4 => launch(PackSmall, &mut [state, p, layout, dims])?,
-                _ => launch(PackAndPhaseOne, &mut [state, p, layout, dims, io])?,
+                0..=1 => launch(PackSingle, &mut [state_ptr, p_ptr, layout_ptr, dims])?,
+                2..=4 => launch(PackSmall, &mut [state_ptr, p_ptr, layout_ptr, dims])?,
+                _ => launch(
+                    PackAndPhaseOne,
+                    &mut [state_ptr, p_ptr, layout_ptr, dims, io_ptr],
+                )?,
             }
-            launch(Forward, &mut [state, io, dims])?;
-            launch(UnpackForward, &mut [y, mask, io, p, layout, dims, state])
+            launch(Forward, &mut [state_ptr, io_ptr, dims])?;
+            launch(
+                UnpackForward,
+                &mut [y_ptr, mask_ptr, io_ptr, p_ptr, layout_ptr, dims, state_ptr],
+            )?;
+        }
+        if capturing {
+            Ok(Some(capture_id))
+        } else {
+            layout.call_method1(pyo3::intern!(py, "record_stream"), (stream,))?;
+            Ok(None)
         }
     }
     #[pyfunction]

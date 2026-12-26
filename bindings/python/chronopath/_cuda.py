@@ -1,5 +1,5 @@
 from functools import lru_cache
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import torch
 
@@ -17,47 +17,44 @@ def _layout(spec, device):
     return torch.tensor(data, dtype=torch.float32, device=device), k
 
 
-_graphs = WeakValueDictionary()
+_active_graphs = WeakValueDictionary()
+_graph_capture_ids = WeakKeyDictionary()
 _unmanaged_layouts = {}
 
 
 def _capture_start(graph):
-    _graphs[torch.cuda.current_stream()] = graph
+    capture_id = _native.cuda_capture_info()
+    if capture_id is not None:
+        previous = _graph_capture_ids.pop(graph, None)
+        if previous is not None and _active_graphs.get(previous) is graph:
+            _active_graphs.pop(previous, None)
+        _graph_capture_ids[graph] = capture_id
+        _active_graphs[capture_id] = graph
 
 
-if hasattr(torch.cuda.graphs, "register_graph_capture_start_hook"):
+def _capture_end(graph):
+    capture_id = _graph_capture_ids.pop(graph, None)
+    if capture_id is not None and _active_graphs.get(capture_id) is graph:
+        _active_graphs.pop(capture_id, None)
+
+
+if (
+    hasattr(_native, "cuda_capture_info")
+    and hasattr(torch.cuda.graphs, "register_graph_capture_start_hook")
+    and hasattr(torch.cuda.graphs, "register_graph_capture_end_hook")
+):
     torch.cuda.graphs.register_graph_capture_start_hook(_capture_start)
+    torch.cuda.graphs.register_graph_capture_end_hook(_capture_end)
 
 
-def _launch(backward, dims, device, state, io, p, y, mask, layout):
-    b, n, m, fixed, k = dims
-    width = 1 + 3 * n + 4 * m if backward else max(n + 4, k)
-    sizes = (
-        b * (2 + 12 * n + 8 * m),
-        b * width,
-        b * (fixed + 4 * m),
-        b * 2 * n,
-        b,
-        3 + 5 * n + m,
-    )
-    buffers = []
-    for i, (tensor, size) in enumerate(zip((state, io, p, y, mask, layout), sizes)):
-        dtype = torch.bool if i == 4 else torch.float32
-        if not tensor.is_cuda or tensor.device != device or tensor.dtype != dtype:
-            raise TypeError(f"CUDA buffer {i} must be {dtype} on {device}")
-        if not tensor.is_contiguous() or tensor.numel() != size:
-            raise ValueError(f"CUDA buffer {i} must have {size} contiguous elements")
-        buffers.append((tensor.data_ptr(), size))
-    stream = torch.cuda.current_stream(device)
-    if torch.cuda.is_current_stream_capturing():
-        graph = _graphs.get(stream)
+def _launch(backward, dims, state, io, p, y, mask, layout):
+    capture_id = _native.cuda_launch(backward, dims, state, io, p, y, mask, layout)
+    if capture_id is not None:
+        graph = _active_graphs.get(capture_id)
         if graph is None:
             _unmanaged_layouts[layout.data_ptr()] = layout
         else:
             graph.retain_object(layout, synchronize_before_release=True)
-    else:
-        layout.record_stream(stream)
-    _native.cuda_launch(backward, dims, buffers, stream.cuda_stream, device.index)
 
 
 class Solve(torch.autograd.Function):
@@ -84,7 +81,7 @@ class Solve(torch.autograd.Function):
         io = p.new_empty((batch, max(n + 4, k))).zero_()
         y = p.new_empty((*p.shape[:-1], 2 * n))
         mask = p.new_empty(p.shape[:-1], dtype=torch.bool)
-        _launch(False, dims, p.device, state, io, snapshot, y, mask, layout)
+        _launch(False, dims, state, io, snapshot, y, mask, layout)
         ctx.mark_non_differentiable(mask)
         ctx.save_for_backward(p, mask.clone(), state)
         ctx.layout = layout
@@ -103,12 +100,11 @@ class Solve(torch.autograd.Function):
             _launch(
                 True,
                 ctx.dims,
-                p.device,
-                state.clone(),
+                state.resolve_neg().clone(memory_format=torch.contiguous_format),
                 io,
                 result,
                 grad.resolve_neg().contiguous(),
-                mask,
+                mask.contiguous(),
                 ctx.layout,
             )
         return result, None

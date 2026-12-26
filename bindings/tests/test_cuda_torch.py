@@ -1,3 +1,4 @@
+import ctypes
 from dataclasses import replace
 import weakref
 
@@ -313,6 +314,14 @@ def test_device_loop(monkeypatch):
     assert p.grad.isfinite().all() and not torch.equal(p, initial)
 
 
+def _hooks_available():
+    return (
+        hasattr(cp._native, "cuda_capture_info")
+        and hasattr(torch.cuda.graphs, "register_graph_capture_start_hook")
+        and hasattr(torch.cuda.graphs, "register_graph_capture_end_hook")
+    )
+
+
 def test_graph_layout_lifetime():
     spec, row = chain(8)
     stream = torch.cuda.Stream()
@@ -323,33 +332,232 @@ def test_graph_layout_lifetime():
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             actual = ct.solve(spec, p)
+        assert not ct._cuda._active_graphs
+        assert not ct._cuda._graph_capture_ids
         ct._cuda._layout.cache_clear()
         assert ref() is not None
         graph.replay()
         assert torch.equal(actual, expected)
         graph.reset()
-        if hasattr(torch.cuda.graphs, "register_graph_capture_start_hook"):
+        if _hooks_available():
             assert ref() is None
+
+
+def test_graph_fork_join_layout_lifetime():
+    spec_old, row_old = chain(6)
+    spec_active, row_active = chain(10, k=3)
+    s1 = torch.cuda.Stream()
+    s2 = torch.cuda.Stream()
+    ev_fork = torch.cuda.Event()
+    ev_join = torch.cuda.Event()
+    with torch.inference_mode():
+        p_old = parameter(row_old)
+        p_active = parameter(np.tile(row_active, (4, 1)))
+        with torch.cuda.stream(s2):
+            ct.solve(spec_old, p_old)
+            ct.solve(spec_active, p_active)
+        s1.synchronize()
+        s2.synchronize()
+        g_old = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_old, stream=s2):
+            ct.solve(spec_old, p_old)
+        assert not ct._cuda._active_graphs
+        assert not ct._cuda._graph_capture_ids
+        ref = weakref.ref(ct._cuda._layout(spec_active, p_active.device)[0])
+        g_active = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_active, stream=s1):
+            ev_fork.record(s1)
+            s2.wait_event(ev_fork)
+            with torch.cuda.stream(s2):
+                actual = ct.solve(spec_active, p_active)
+            ev_join.record(s2)
+            s1.wait_event(ev_join)
+        assert not ct._cuda._active_graphs
+        assert not ct._cuda._graph_capture_ids
+        ct._cuda._layout.cache_clear()
+        g_old.reset()
+        assert ref() is not None
+        for scale in (0.9, 1.2, 1.05):
+            p_active[:, 3::4].mul_(scale)
+            g_active.replay()
+            with torch.cuda.stream(s1):
+                expected = ct.solve(spec_active, p_active)
+            s1.synchronize()
+            assert actual.isfinite().all()
+            assert torch.equal(actual, expected)
+        g_active.reset()
+        if _hooks_available():
+            assert ref() is None
+
+
+def test_graph_managed_then_next_and_unmanaged_capture():
+    spec_old, row_old = chain(6)
+    spec_new, row_new = chain(8)
+    s2 = torch.cuda.Stream()
+    with torch.cuda.stream(s2), torch.inference_mode():
+        p_old = parameter(row_old)
+        p_new = parameter(row_new)
+        ct.solve(spec_old, p_old)
+        expected = ct.solve(spec_new, p_new)
+        s2.synchronize()
+        g_old = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_old, stream=s2):
+            ct.solve(spec_old, p_old)
+        ref_new = weakref.ref(ct._cuda._layout(spec_new, p_new.device)[0])
+        g_new = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_new, stream=s2):
+            actual_new = ct.solve(spec_new, p_new)
+        ct._cuda._layout.cache_clear()
+        g_old.reset()
+        assert ref_new() is not None
+        g_new.replay()
+        assert torch.equal(actual_new, expected)
+        g_new.reset()
+        if _hooks_available():
+            assert ref_new() is None
+
+        libcuda = ctypes.CDLL("libcuda.so.1")
+        libcuda.cuStreamBeginCapture_v2.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        libcuda.cuStreamBeginCapture_v2.restype = ctypes.c_int
+        libcuda.cuStreamEndCapture.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        libcuda.cuStreamEndCapture.restype = ctypes.c_int
+        libcuda.cuGraphInstantiateWithFlags.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.c_ulonglong,
+        ]
+        libcuda.cuGraphInstantiateWithFlags.restype = ctypes.c_int
+        libcuda.cuGraphLaunch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        libcuda.cuGraphLaunch.restype = ctypes.c_int
+        libcuda.cuGraphExecDestroy.argtypes = [ctypes.c_void_p]
+        libcuda.cuGraphDestroy.argtypes = [ctypes.c_void_p]
+
+        ct.solve(spec_old, p_old)
+        ct.solve(spec_new, p_new)
+        s2.synchronize()
+        g_prev = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_prev, stream=s2):
+            ct.solve(spec_old, p_old)
+        layout_tensor = ct._cuda._layout(spec_new, p_new.device)[0]
+        layout_ptr = layout_tensor.data_ptr()
+        ref_unmanaged = weakref.ref(layout_tensor)
+        del layout_tensor
+        raw_graph = ctypes.c_void_p()
+        raw_exec = ctypes.c_void_p()
+        stream_ptr = ctypes.c_void_p(s2.cuda_stream)
+        assert libcuda.cuStreamBeginCapture_v2(stream_ptr, 0) == 0
+        try:
+            actual_unmanaged = ct.solve(spec_new, p_new)
+        finally:
+            assert libcuda.cuStreamEndCapture(stream_ptr, ctypes.byref(raw_graph)) == 0
+        try:
+            assert (
+                libcuda.cuGraphInstantiateWithFlags(
+                    ctypes.byref(raw_exec), raw_graph, 0
+                )
+                == 0
+            )
+            ct._cuda._layout.cache_clear()
+            g_prev.reset()
+            assert ref_unmanaged() is not None
+            assert layout_ptr in ct._cuda._unmanaged_layouts
+            actual_unmanaged.zero_()
+            assert libcuda.cuGraphLaunch(raw_exec, stream_ptr) == 0
+            s2.synchronize()
+            assert torch.equal(actual_unmanaged, expected)
+        finally:
+            s2.synchronize()
+            if raw_exec.value:
+                libcuda.cuGraphExecDestroy(raw_exec)
+            if raw_graph.value:
+                libcuda.cuGraphDestroy(raw_graph)
+            ct._cuda._unmanaged_layouts.pop(layout_ptr, None)
+
+
+def test_graph_exception_clears_active_hooks():
+    s = torch.cuda.Stream()
+    g = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="abort"), torch.cuda.graph(g, stream=s):
+        raise RuntimeError("abort")
+    assert not ct._cuda._active_graphs
+    assert not ct._cuda._graph_capture_ids
+
+
+def test_saved_tensors_hooks_noncontiguous_unpack():
+    spec, row = chain(6, k=2)
+    p = parameter(np.tile(row, (4, 1)))
+    ref_p = p.detach().clone().requires_grad_()
+    expected = ct.solve(spec, ref_p)
+    seed = torch.arange(expected.numel(), device="cuda", dtype=torch.float32).reshape(
+        expected.shape
+    ) / 100
+    (expected_grad,) = torch.autograd.grad(expected, ref_p, seed)
+
+    def pack(tensor):
+        return tensor
+
+    def unpack(tensor):
+        if tensor.ndim == 2:
+            return tensor.t().contiguous().t()
+        return tensor.repeat_interleave(2)[::2]
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        actual = ct.solve(spec, p)
+        (actual_grad,) = torch.autograd.grad(actual, p, seed)
+    assert torch.equal(actual, expected)
+    assert torch.equal(actual_grad, expected_grad)
 
 
 def test_buffer_contract(monkeypatch):
     spec, row = chain(2)
-    p = parameter(row)
+    p = parameter(np.tile(row, (2, 1)))
     launch = cp._native.cuda_launch
+    checked = []
 
-    def check(backward, dims, buffers, stream, ordinal):
-        assert stream == torch.cuda.current_stream().cuda_stream
-        for address, size in [
-            (0, buffers[0][1]),
-            (buffers[0][0] + 1, buffers[0][1]),
-            (buffers[0][0], buffers[0][1] - 1),
-        ]:
-            with pytest.raises(ValueError, match="buffer"):
-                launch(backward, dims, [(address, size), *buffers[1:]], stream, ordinal)
-        with pytest.raises(ValueError, match="device"):
-            launch(backward, dims, buffers, stream, ordinal + 1)
-        launch(backward, dims, buffers, stream, ordinal)
+    def check(backward, dims, *tensors):
+        checked.append(backward)
+        for i, tensor in enumerate(tensors):
+            args = list(tensors)
+            args[i] = tensor.data_ptr()
+            with pytest.raises(TypeError):
+                launch(backward, dims, *args)
+            args[i] = tensor.cpu()
+            with pytest.raises(TypeError):
+                launch(backward, dims, *args)
+            wrong_dtype = torch.float32 if i == 4 else torch.float64
+            args[i] = tensor.to(dtype=wrong_dtype)
+            with pytest.raises(TypeError):
+                launch(backward, dims, *args)
+            args[i] = tensor.to(dtype=torch.int32)
+            with pytest.raises(TypeError):
+                launch(backward, dims, *args)
+            if tensor.ndim >= 2:
+                args[i] = tensor.t().contiguous().t()
+            else:
+                args[i] = tensor.repeat_interleave(2)[::2]
+            assert not args[i].is_contiguous()
+            with pytest.raises(ValueError, match="contiguous"):
+                launch(backward, dims, *args)
+            if i != 4:
+                args[i] = (-tensor)._neg_view()
+                with pytest.raises(ValueError, match="negated"):
+                    launch(backward, dims, *args)
+            args[i] = tensor.reshape(-1)[:-1].contiguous()
+            with pytest.raises(ValueError, match="elements"):
+                launch(backward, dims, *args)
+            args[i] = torch.cat((tensor.reshape(-1), tensor.reshape(-1)[:1]))
+            with pytest.raises(ValueError, match="elements"):
+                launch(backward, dims, *args)
+        return launch(backward, dims, *tensors)
 
     monkeypatch.setattr(cp._native, "cuda_launch", check)
     ct.solve(spec, p).sum().backward()
+    assert checked == [False, True]
     assert p.grad.isfinite().all()
+    with torch.no_grad():
+        actual = ct.solve(spec, p)
+        expected = ct.solve(spec, p, audit=True)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)

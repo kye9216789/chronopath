@@ -32,6 +32,7 @@ typedef uint64_t Address;
     X(cuEventRecord, Handle, Handle) \
     X(cuEventElapsedTime, float *, Handle, Handle) \
     X(cuEventDestroy_v2, Handle) \
+    X(cuStreamGetCaptureInfo_v2, Handle, int *, unsigned long long *, Handle *, const Handle **, size_t *) \
     X(cuLaunchKernel, Handle, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, Handle, void **, void **)
 #define COMPILER(X) \
     X(nvrtcCreateProgram, Handle *, const char *, const char *, int, const char **, const char **) \
@@ -94,12 +95,19 @@ static Handle discover(const char *wheel) {
     return h;
 }
 
+static int ensure_driver(void) {
+    if (driver) return 1;
+    Handle lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return 0;
+#define LOAD_DRIVER(name, ...) if (!(name = dlsym(lib, #name))) { dlclose(lib); return 0; }
+    DRIVER(LOAD_DRIVER)
+    driver = lib;
+    return 1;
+}
+
 static int initialize(const char *wheel) {
     if (compiler) return 1;
-    if (!driver) driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!driver) return 0;
-#define LOAD_DRIVER(name, ...) if (!(name = dlsym(driver, #name))) return 0;
-    DRIVER(LOAD_DRIVER)
+    if (!ensure_driver()) return 0;
     int count;
     if (cuInit(0) || cuDeviceGetCount(&count) || !count) return 0;
     Handle lib = discover(wheel);
@@ -111,6 +119,26 @@ static int initialize(const char *wheel) {
     compiler = lib;
     atexit(cleanup);
     return 1;
+}
+
+int cpc_capture_info(Handle stream, int *capturing, unsigned long long *id) {
+    pthread_mutex_lock(&lock);
+    int ok = ensure_driver();
+    pthread_mutex_unlock(&lock);
+    if (!ok) return -1;
+    Handle ctx = NULL;
+    if (cuCtxGetCurrent(&ctx) || !ctx) {
+        *capturing = 0;
+        *id = 0;
+        return 0;
+    }
+    int status = 0;
+    unsigned long long capture_id = 0;
+    int rc = cuStreamGetCaptureInfo_v2(stream, &status, &capture_id, NULL, NULL, NULL);
+    if (rc) return rc;
+    *capturing = status != 0;
+    *id = status != 0 ? capture_id : 0;
+    return 0;
 }
 
 int cpc_available(const char *wheel) {

@@ -14,6 +14,7 @@ use std::{
 
 unsafe extern "C" {
     fn cpc_available(path: *const c_char) -> i32;
+    fn cpc_capture_info(stream: *mut c_void, capturing: *mut i32, id: *mut u64) -> i32;
     fn cpc_launch(
         engine: *mut c_void,
         kernel: u32,
@@ -71,6 +72,16 @@ pub fn has_cuda() -> bool {
 }
 pub fn load_nvrtc(path: &CStr) -> bool {
     unsafe { cpc_available(path.as_ptr()) != 0 }
+}
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn stream_capture_info(stream: *mut c_void) -> Result<(bool, u64), Error> {
+    let mut capturing = 0;
+    let mut id = 0;
+    if unsafe { cpc_capture_info(stream, &mut capturing, &mut id) } == 0 {
+        Ok((capturing != 0, id))
+    } else {
+        Err(Error::Dispatch)
+    }
 }
 
 static INITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
