@@ -344,12 +344,22 @@ impl Adjacent {
             let y = r.b * state;
             return Some([y - r.bounds.lower, r.bounds.upper - y]);
         }
-        let d = Compensated::of;
-        let u = d(right).add(d(-left)).div(d(span));
-        let y = d(r.a).mul(u).add(d(r.b).mul(d(state)));
-        let low = y.add(d(-r.bounds.lower));
-        let high = d(r.bounds.upper).add(y.neg());
-        if let (Some(l), Some(h)) = (low.certified(), high.certified()) {
+        let (delta, delta_error) = Compensated::sum(right, -left);
+        let u = delta / span;
+        let slope = r.a * u;
+        let offset = r.b * state;
+        let (center, addition_error) = Compensated::sum(slope, offset);
+        let remainder = (-u).mul_add(span, delta) + delta_error;
+        let correction = addition_error
+            + (r.a.mul_add(u, -slope) + r.b.mul_add(state, -offset))
+            + r.a * (remainder / span);
+        let (low, low_error) = Compensated::sum(center, -r.bounds.lower);
+        let (high, high_error) = Compensated::sum(r.bounds.upper, -center);
+        let l = low + (correction + low_error);
+        let h = high + (high_error - correction);
+        let error = 32. * f64::EPSILON * f64::EPSILON * slope.abs().max(offset.abs())
+            + 16. * f64::from_bits(1) * (1. + r.a.abs() + (r.a / span).abs());
+        if error <= f64::EPSILON * l.min(h) {
             return Some([l, h]);
         }
         let exact = q(r.a) * ((q(right) - q(left)) / q(span)) + q(r.b) * q(state);
