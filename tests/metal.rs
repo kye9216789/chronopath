@@ -296,3 +296,61 @@ fn invalid_products() {
     };
     assert!(b.vjp(&[w]).unwrap().results[0].is_err());
 }
+
+#[test]
+fn long_chain_products() {
+    let gpu = Metal::new().unwrap();
+    for n in [154, 192, 256, 512] {
+        let t: Vec<_> = (0..=n).map(|i| i as f64 / n as f64).collect();
+        let nodes: Vec<_> = t.iter().map(|s| s * (0.65 + 0.35 * s)).collect();
+        let mut fixed = vec![None; n + 1];
+        fixed[0] = Some(0.);
+        fixed[n] = Some(0.);
+        let mut graded = Grid::new(&nodes, &fixed).unwrap();
+        for i in 0..n {
+            for (end, a, b) in [(Left, 1., 0.), (Right, 0.4, 0.25)] {
+                graded
+                    .add(
+                        i,
+                        end,
+                        Row::new(a, b, Bounds::new(-1., 1.).unwrap()).unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        let grids = [grid(n, 1.), graded];
+        let batch = gpu.solve(&grids, &[0.02; 2]).unwrap();
+        let cpu = grids.each_ref().map(|g| {
+            g.linearize(Options {
+                mu: 0.02,
+                ..Options::default()
+            })
+            .unwrap()
+        });
+        let directions = cpu.each_ref().map(|l| {
+            let mut d = l.zeros();
+            d.rows.fill([1., 0., 0., 0.]);
+            d
+        });
+        let losses = vec![
+            Profile {
+                x: vec![1.; n + 1],
+                u: t[..n].to_vec(),
+                seconds: 1.
+            };
+            2
+        ];
+        let j = batch.jvp(&directions).unwrap();
+        let v = batch.vjp(&losses).unwrap();
+        for i in 0..2 {
+            let reference = cpu[i].jvp(&directions[i]).unwrap();
+            for (a, b) in flat(j.results[i].as_ref().unwrap()).zip(flat(&reference)) {
+                assert!((a - b).abs() < 5e-4, "JVP n={n} lane={i} {a} vs {b}");
+            }
+            let reference = cpu[i].vjp(&losses[i]).unwrap();
+            for (a, b) in params(v.results[i].as_ref().unwrap()).zip(params(&reference)) {
+                assert!((a - b).abs() < 2e-4, "VJP n={n} lane={i} {a} vs {b}");
+            }
+        }
+    }
+}

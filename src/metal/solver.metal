@@ -219,6 +219,11 @@ bool ordinary_factors(device Node *v,device ProductRow *rows,uint n,uint m,float
     return fast;
 }
 
+bool local_step(device Node *v,uint n){
+    for(uint i=0;i<n;i++)if(!(abs(v[i].step)<=0x1p-12f*v[i].x))return false;
+    return true;
+}
+
 kernel void forward(device float *state [[buffer(0)]],device float *output [[buffer(1)]],
                     constant Params& p [[buffer(2)]],uint lane [[thread_position_in_grid]]){
     device float *s=state+lane*p.stride,*out=output+lane*p.width;
@@ -240,13 +245,17 @@ kernel void forward(device float *state [[buffer(0)]],device float *output [[buf
             out[0]=0;out[1]=t;out[2]=res;out[3]=float(it);
             for(uint i=0;i<n;i++)out[4+i]=v[i].x;
             solve(v,n);
-            // Limit the optional polish to local steps (about six
-            // times the convergence threshold). Keep the rounded
-            // iterate for reconstructing the original row slacks.
+            bool local=local_step(v,n);
+            if(!local && search(v,rows,n,m,mu,1)){
+                for(uint i=0;i<n;i++)v[i].x=v[i].trial;
+                if(!assemble(v,rows,n,m,mu,t,false)||!factor(v,n)){out[0]=2;return;}
+                for(uint i=0;i<n;i++)v[i].step=-v[i].g;
+                solve(v,n);
+                local=local_step(v,n);
+            }
             for(uint i=0;i<n;i++){
                 v[i].trial=v[i].x;
-                if(!isfinite(v[i].step) || abs(v[i].step)>0x1p-12f*v[i].x)
-                    v[i].step=0;
+                if(!local)v[i].step=0;
                 v[i].x+=v[i].step;
             }
             if(!assemble(v,rows,n,m,mu,t,true)||!factor(v,n))out[0]=2;
@@ -264,7 +273,7 @@ kernel void forward(device float *state [[buffer(0)]],device float *output [[buf
     out[0]=4;
 }
 
-bool conditioned(device Node *v,uint n){
+bool conditioned(device Node *v,uint n,thread float &inverse_bound){
     float sign=1,norm=0,inv=0;
     for(uint i=0;i<n;i++){
         float sum=1;
@@ -278,15 +287,30 @@ bool conditioned(device Node *v,uint n){
         if(!isfinite(v[i].step))return false;
         inv=max(inv,abs(v[i].step)*sqrt(v[i].diag));
     }
-    return norm*inv<=2896;
+    inverse_bound=0;
+    if(norm*inv<=2896)return true;
+    if(!(norm*inv*FLT_EPSILON<=0x1p-7f))return false;
+    for(uint i=0;i<n;i++){
+        if(v[i].fixed)continue;
+        float root=sqrt(v[i].diag);
+        float margin=root*abs(v[i].step);
+        if(i)margin-=abs(v[i-1].off)*abs(v[i-1].step)/root;
+        if(i+1<n){
+            float edge=abs(v[i].off)/root;
+            float coupling=edge/sqrt(v[i+1].diag);
+            if(1+coupling>2896*(1-coupling))return false;
+            margin-=edge*abs(v[i+1].step);
+        }
+        if(!(margin>=0.75f && isfinite(margin)))return false;
+    }
+    inverse_bound=2*inv;
+    return true;
 }
 // Check each independent solve in its own units.
-bool checked_solve(device Node *v,uint n){
-    for(uint i=0;i<n;i++)v[i].trial=v[i].step;
-    solve(v,n);
+bool checked_residual(device Node *v,uint n,bool ordinary){
     float err=0,size=0;
     for(uint i=0;i<n;i++){
-        if(v[i].step && (abs(v[i].step)<0x1p-32f || abs(v[i].step)>0x1p32f))return false;
+        if(ordinary && v[i].step && (abs(v[i].step)<0x1p-32f || abs(v[i].step)>0x1p32f))return false;
         float t=v[i].diag*v[i].step,b=v[i].trial;
         float z=t-b,d=abs(t)+abs(b);
         if(i){float a=v[i-1].off*v[i-1].step;z+=a;d+=abs(a);}
@@ -303,6 +327,12 @@ bool checked_solve(device Node *v,uint n){
         }
     }
     return err<=1.526e-5f*size;
+}
+
+bool checked_solve(device Node *v,uint n){
+    for(uint i=0;i<n;i++)v[i].trial=v[i].step;
+    solve(v,n);
+    return checked_residual(v,n,true);
 }
 
 template<typename T> T number(float x);
@@ -345,6 +375,75 @@ bool extended_solve(device Node *v,uint n){
             err=size=wide(0);
         }
     }
+    return true;
+}
+
+float2 subtract_product(float2 sum,float a,float b){
+    float p=a*b;
+    float hi=sum.x-p;
+    float z=hi-sum.x;
+    float lo=(sum.x-(hi-z))-(p+z);
+    return float2(hi,sum.y+(lo-fma(a,b,-p)));
+}
+
+float residual(device Node *v,uint i,uint n,bool corrected){
+    float2 r=float2(v[i].trial,0);
+    for(uint j=i?i-1:i;j<=min(i+1,n-1);j++){
+        float a=i==j?v[i].diag:v[min(i,j)].off;
+        r=subtract_product(r,a,v[j].step);
+        if(corrected)r=subtract_product(r,a,v[j].g);
+    }
+    return r.x+r.y;
+}
+
+template<bool extended>
+bool refined_solve(device Node *v,uint n,float inverse_bound){
+    int shift=0;
+    if(extended){
+        bool nonzero=false;
+        for(uint i=0;i<n;i++)if(v[i].step){
+            shift=nonzero?max(shift,int(v[i].scale)):int(v[i].scale);
+            nonzero=true;
+        }
+    }
+    for(uint i=0;i<n;i++){
+        device Node &p=v[i];
+        if(!(p.diag>=0x1p-32f && p.diag<=0x1p48f))return false;
+        if(extended && p.step){
+            int e=int(p.scale)-shift;
+            if(e < -64)return false;
+            p.step*=as_type<float>(uint(127+e)<<23);
+        }
+        p.trial=p.step;
+    }
+    solve(v,n);
+    for(uint i=0;i<n;i++)v[i].g=residual(v,i,n,false);
+    for(uint i=0;i<n;i++){
+        float x=v[i].step;
+        v[i].step=v[i].g;
+        v[i].g=x;
+    }
+    solve(v,n);
+    float err=0,size=0,terms=0;
+    for(uint i=0;i<n;i++){
+        float root=sqrt(v[i].diag);
+        float r=residual(v,i,n,true)/root;
+        float y=(v[i].g+v[i].step)*root;
+        if(!isfinite(r)||!isfinite(y))return false;
+        err=max(err,abs(r));
+        size=max(size,abs(y));
+        terms=max(terms,(abs(v[i].g)+abs(v[i].step))*root+abs(v[i].trial)/root);
+        if(!v[i].off){
+            float rounding=128*FLT_EPSILON*FLT_EPSILON*terms;
+            if(inverse_bound*(err+rounding)>0x1p-15f*size)return false;
+            err=size=terms=0;
+        }
+    }
+    for(uint i=0;i<n;i++){
+        v[i].step+=v[i].g;
+    }
+    if(!checked_residual(v,n,!extended))return false;
+    if(extended)for(uint i=0;i<n;i++)save(v[i],wide(v[i].step,shift));
     return true;
 }
 
@@ -407,7 +506,7 @@ template<> Wide correction<Wide>(device float *pair){return wide(pair[0],int(pai
 // Both directions use the same mixed columns. In particular, varying a
 // zero primal coefficient still differentiates the row's spatial gradient.
 template<typename T,bool extended>
-bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
+bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,float inverse_bound,
              device float *f,device float *dr,device float *x,device float *u,bool reverse,uint corrected=0){
     T zero=number<T>(0),mu=number<T>(barrier);
     for(uint i=0;i<n;i++){
@@ -484,7 +583,9 @@ bool product(device Node *v,device ProductRow *rows,uint n,uint m,float barrier,
             }
         }
         if(pass==0){
-            if(!(extended?extended_solve(v,n):checked_solve(v,n)))return false;
+            if(inverse_bound){
+                if(!refined_solve<extended>(v,n,inverse_bound))return false;
+            }else if(!(extended?extended_solve(v,n):checked_solve(v,n)))return false;
         }
     }
     T dt=zero,prev=zero;
@@ -524,14 +625,15 @@ kernel void products(device float *state [[buffer(0)]],device float *output [[bu
     device Node *v=(device Node *)(s+2);
     device ProductRow *rows=(device ProductRow *)(v+n);
     device float *f=io+1,*dr=f+n,*x=io+p.width-2*n,*u=x+n;
-    if(!conditioned(v,n)){io[0]=-2;return;}
+    float inverse_bound;
+    if(!conditioned(v,n,inverse_bound)){io[0]=-2;return;}
     bool fast=s[0]>0 && ordinary;
     if(!reverse)for(uint i=0;i<n;i++)
         if(f[i]!=0 && (!v[i].fixed || v[i].x==0))return;
     if(fast){
-        bool ok=reverse?product<float,false>(v,rows,n,m,mu,f,dr,x,u,true)
-                       :product<float,false>(v,rows,n,m,mu,f,dr,x,u,false);
+        bool ok=reverse?product<float,false>(v,rows,n,m,mu,inverse_bound,f,dr,x,u,true)
+                       :product<float,false>(v,rows,n,m,mu,inverse_bound,f,dr,x,u,false);
         if(ok){io[0]=1;return;}
     }
-    if(product<Wide,true>(v,rows,n,m,mu,f,dr,x,u,reverse,corrected))io[0]=1;
+    if(product<Wide,true>(v,rows,n,m,mu,inverse_bound,f,dr,x,u,reverse,corrected))io[0]=1;
 }
