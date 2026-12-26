@@ -533,6 +533,50 @@ fn device(
     Ok((out, State::Device(Box::new(state))))
 }
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn launch_device(
+    engine: &gpu::Cuda,
+    stream: *mut std::ffi::c_void,
+    mode: u32,
+    [batch, n, stride, width]: [u32; 4],
+    k: u32,
+    mut addresses: [usize; 6],
+) -> Result<(), gpu::Error> {
+    use gpu::Kernel::*;
+    use std::ffi::c_void;
+    let mut params = [batch, n, stride, width];
+    let dims = params.as_mut_ptr().cast::<c_void>();
+    let [state_ptr, io_ptr, p_ptr, y_ptr, mask_ptr, layout_ptr] = addresses
+        .each_mut()
+        .map(|ptr| std::ptr::from_mut(ptr).cast::<c_void>());
+    let launch =
+        |kernel, args: &mut [*mut c_void]| unsafe { engine.launch(kernel, batch, stream, args) };
+    if mode == 1 {
+        launch(PackJvp, &mut [io_ptr, p_ptr, mask_ptr, layout_ptr, dims])?;
+        launch(Products, &mut [state_ptr, io_ptr, dims])?;
+        launch(UnpackJvp, &mut [y_ptr, io_ptr, dims])?;
+    } else if mode == 2 {
+        launch(PackVjp, &mut [io_ptr, y_ptr, mask_ptr, dims])?;
+        launch(Products, &mut [state_ptr, io_ptr, dims])?;
+        launch(UnpackVjp, &mut [p_ptr, io_ptr, mask_ptr, layout_ptr, dims])?;
+    } else {
+        match k {
+            0..=1 => launch(PackSingle, &mut [state_ptr, p_ptr, layout_ptr, dims])?,
+            2..=4 => launch(PackSmall, &mut [state_ptr, p_ptr, layout_ptr, dims])?,
+            _ => launch(
+                PackAndPhaseOne,
+                &mut [state_ptr, p_ptr, layout_ptr, dims, io_ptr],
+            )?,
+        }
+        launch(Forward, &mut [state_ptr, io_ptr, dims])?;
+        launch(
+            UnpackForward,
+            &mut [y_ptr, mask_ptr, io_ptr, p_ptr, layout_ptr, dims, state_ptr],
+        )?;
+    }
+    Ok(())
+}
+
 #[pymodule]
 mod _native {
     use super::*;
@@ -569,7 +613,6 @@ mod _native {
         mask: &Bound<'_, PyAny>,
         layout: &Bound<'_, PyAny>,
     ) -> PyResult<Option<u64>> {
-        use gpu::Kernel::*;
         use pyo3::exceptions::PyTypeError;
         use std::ffi::c_void;
 
@@ -705,34 +748,15 @@ mod _native {
             unsafe { gpu::stream_capture_info(stream_handle as *mut c_void) }
                 .map_err(|e| PyRuntimeError::new_err(device_error(e)))?;
         let engine = gpu::Cuda::new().map_err(|e| PyRuntimeError::new_err(device_error(e)))?;
-        let mut params = [batch, n, stride, width];
-        let dims = params.as_mut_ptr().cast::<c_void>();
-        let [state_ptr, io_ptr, p_ptr, y_ptr, mask_ptr, layout_ptr] = addresses
-            .each_mut()
-            .map(|ptr| std::ptr::from_mut(ptr).cast::<c_void>());
-        let launch = |kernel, args: &mut [*mut c_void]| {
-            unsafe { engine.launch(kernel, batch, stream_handle as *mut c_void, args) }
-                .map_err(|e| PyRuntimeError::new_err(device_error(e)))
-        };
-        if backward {
-            launch(PackVjp, &mut [io_ptr, y_ptr, mask_ptr, dims])?;
-            launch(Products, &mut [state_ptr, io_ptr, dims])?;
-            launch(UnpackVjp, &mut [p_ptr, io_ptr, mask_ptr, layout_ptr, dims])?;
-        } else {
-            match k {
-                0..=1 => launch(PackSingle, &mut [state_ptr, p_ptr, layout_ptr, dims])?,
-                2..=4 => launch(PackSmall, &mut [state_ptr, p_ptr, layout_ptr, dims])?,
-                _ => launch(
-                    PackAndPhaseOne,
-                    &mut [state_ptr, p_ptr, layout_ptr, dims, io_ptr],
-                )?,
-            }
-            launch(Forward, &mut [state_ptr, io_ptr, dims])?;
-            launch(
-                UnpackForward,
-                &mut [y_ptr, mask_ptr, io_ptr, p_ptr, layout_ptr, dims, state_ptr],
-            )?;
-        }
+        launch_device(
+            &engine,
+            stream_handle as *mut c_void,
+            if backward { 2 } else { 0 },
+            [batch, n, stride, width],
+            k,
+            addresses,
+        )
+        .map_err(|e| PyRuntimeError::new_err(device_error(e)))?;
         if capturing {
             Ok(Some(capture_id))
         } else {
@@ -812,6 +836,17 @@ mod _native {
             Bound::from_owned_ptr_or_err(
                 py,
                 pyo3::ffi::PyCapsule_New(ffi::handler as *mut _, std::ptr::null(), None),
+            )
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[pyfunction]
+    fn ffi_cuda_handler(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        unsafe {
+            Bound::from_owned_ptr_or_err(
+                py,
+                pyo3::ffi::PyCapsule_New(ffi::cuda_handler as *mut _, std::ptr::null(), None),
             )
         }
     }

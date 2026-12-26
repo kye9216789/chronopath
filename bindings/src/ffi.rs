@@ -25,9 +25,13 @@ macro_rules! abi {
 abi!(Version, 24, {size: usize => 0, extension: Ptr => 8, major: i32 => 16, minor: i32 => 20});
 abi!(Metadata, 48, {size: usize => 0, version: Version => 8, traits: u32 => 32, state: i64 => 40});
 abi!(Extension, 32, {size: usize => 0, kind: i32 => 8, next: Ptr => 16, metadata: *mut Metadata => 24});
-abi!(Api, 216, {
+abi!(StreamArgs, 32, {size: usize => 0, extension: Ptr => 8, context: Ptr => 16, stream: Ptr => 24});
+abi!(OrdinalArgs, 32, {size: usize => 0, extension: Ptr => 8, context: Ptr => 16, ordinal: i32 => 24});
+abi!(Api, 192, {
     size: usize => 0, extension: Ptr => 8, version: Version => 16, internal: Ptr => 40,
-    create: Option<CreateError> => 48, rest: [Ptr; 20] => 56
+    create: Option<CreateError> => 48, rest: [Ptr; 3] => 56,
+    stream_get: Option<unsafe extern "C" fn(*mut StreamArgs)->Ptr> => 80,
+    middle: [Ptr; 12] => 88, ordinal_get: Option<unsafe extern "C" fn(*mut OrdinalArgs)->Ptr> => 184
 });
 abi!(ErrorArgs, 32, {size: usize => 0, extension: Ptr => 8, message: *const c_char => 16, code: i32 => 24});
 abi!(Array, 24, {dtype: i32 => 0, len: usize => 8, data: Ptr => 16});
@@ -80,20 +84,20 @@ impl FramePrefix {
         Ok(unsafe { std::slice::from_raw_parts(p, len) })
     }
 
-    fn attribute<T>(&self, index: usize, name: &[u8], dtype: i32) -> Checked<&[T]> {
+    fn attribute<T>(&self, index: usize, name: &[u8], dtype: i32, count: usize) -> Checked<&[T]> {
         let a = &self.attrs;
         if a.size < size_of::<Attrs>()
-            || a.len != 5
-            || index >= 5
-            || self.slice(a.types, 5)?[index] != ARRAY
+            || a.len != count as i64
+            || index >= count
+            || self.slice(a.types, count)?[index] != ARRAY
         {
-            return Err("expected five XLA array attributes");
+            return Err("invalid XLA array attributes");
         }
-        let key = &self.slice(self.slice(a.names, 5)?[index], 1)?[0];
+        let key = &self.slice(self.slice(a.names, count)?[index], 1)?[0];
         if key.len != name.len() || self.slice(key.data, key.len)? != name {
             return Err("unexpected XLA attribute name");
         }
-        let value = &self.slice(self.slice(a.values, 5)?[index], 1)?[0];
+        let value = &self.slice(self.slice(a.values, count)?[index], 1)?[0];
         if value.dtype != dtype {
             return Err("unexpected XLA attribute dtype");
         }
@@ -102,7 +106,7 @@ impl FramePrefix {
 
     fn buffer(&self, list: &Buffers, index: usize, dtype: i32) -> Checked<(&Buffer, &[i64])> {
         if list.size < size_of::<Buffers>()
-            || !(1..=2).contains(&list.len)
+            || !(1..=4).contains(&list.len)
             || index >= list.len as usize
             || self.slice(list.types, list.len as usize)?[index] != BUFFER
         {
@@ -214,13 +218,13 @@ fn write_result(out: &Buffer, lanes: &[Lane], width: usize, product: bool) {
 
 impl FramePrefix {
     fn execute(&self) -> Result<(), String> {
-        let kinds = self.attribute::<u8>(0, b"kinds", 6)?;
-        let nodes = self.attribute::<f64>(1, b"nodes", F64)?;
-        let [mu, tolerance] = *self.attribute::<f64>(2, b"options", F64)? else {
+        let kinds = self.attribute::<u8>(0, b"kinds", 6, 5)?;
+        let nodes = self.attribute::<f64>(1, b"nodes", F64, 5)?;
+        let [mu, tolerance] = *self.attribute::<f64>(2, b"options", F64, 5)? else {
             return Err("expected mu and tolerance".into());
         };
-        let rows = self.attribute::<i64>(3, b"rows", 5)?;
-        let [mode, backend, iterations] = *self.attribute::<u64>(4, b"settings", 9)? else {
+        let rows = self.attribute::<i64>(3, b"rows", 5, 5)?;
+        let [mode, backend, iterations] = *self.attribute::<u64>(4, b"settings", 9, 5)? else {
             return Err("invalid settings".into());
         };
         if mode > 3
@@ -340,7 +344,133 @@ impl FramePrefix {
     }
 }
 
-unsafe fn dispatch(frame: *const Frame) -> Result<(), String> {
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl FramePrefix {
+    fn execute_cuda(&self) -> Result<Ptr, String> {
+        use super::gpu;
+        let [mode, n, m, fixed, k] = *self.attribute::<u32>(0, b"settings", 8, 1)? else {
+            return Err("invalid CUDA settings".into());
+        };
+        if mode > 2
+            || !(2..=1024).contains(&n)
+            || m > 8192
+            || fixed > n
+            || fixed + 4 * m == 0
+            || k > m
+            || k * (n - 1) < m
+            || self.args.len != if mode == 0 { 2 } else { 4 }
+            || self.rets.len != if mode == 0 { 4 } else { 3 }
+        {
+            return Err("invalid CUDA dimensions or arity".into());
+        }
+        let (_, dims) = self.buffer(&self.args, 0, F32)?;
+        let &[batch, _] = dims else {
+            return Err("expected a CUDA matrix".into());
+        };
+        if !(1..=65536).contains(&batch) {
+            return Err("invalid CUDA batch".into());
+        }
+        let stride = 2 + 12 * n + 8 * m;
+        let width = match mode {
+            0 => k.max(n + 4),
+            1 => 1 + 3 * n + 6 * m,
+            _ => 1 + 3 * n + 4 * m,
+        };
+        if batch * i64::from(stride + width.max(1 + 3 * n + 4 * m)) > 1 << 26 {
+            return Err("CUDA allocation limit exceeded".into());
+        }
+        let ptr = |list: &Buffers, i, dtype, shape: &[i64]| -> Checked<usize> {
+            let (b, dims) = self.buffer(list, i, dtype)?;
+            if dims != shape
+                || b.data.is_null()
+                || (dtype == F32 && !b.data.cast::<f32>().is_aligned())
+            {
+                return Err("invalid CUDA buffer shape or pointer");
+            }
+            Ok(b.data as usize)
+        };
+        let inputs = i64::from(fixed + 4 * m);
+        let outputs = i64::from(2 * n);
+        let (input, output) = if mode == 2 {
+            (outputs, inputs)
+        } else {
+            (inputs, outputs)
+        };
+        let src = ptr(&self.args, 0, F32, &[batch, input])?;
+        let layout = ptr(&self.args, 1, F32, &[i64::from(3 + 5 * n + m)])?;
+        let dst = ptr(&self.rets, 0, F32, &[batch, output])?;
+        let state_shape = [batch, i64::from(stride)];
+        let state = ptr(&self.rets, 1, F32, &state_shape)?;
+        let io = ptr(&self.rets, 2, F32, &[batch, i64::from(width)])?;
+        let mask = ptr(
+            if mode == 0 { &self.rets } else { &self.args },
+            3,
+            1,
+            &[batch],
+        )?;
+        let residual = if mode != 0 {
+            Some(ptr(&self.args, 2, F32, &state_shape)?)
+        } else {
+            None
+        };
+        if self.context.is_null() || !unsafe { sized(self.api, size_of::<Api>()) } {
+            return Err("missing CUDA execution context".into());
+        }
+        let api = unsafe { &*self.api };
+        let stream_get = api.stream_get.ok_or("missing Stream_Get")?;
+        let ordinal_get = api.ordinal_get.ok_or("missing DeviceOrdinal_Get")?;
+        let mut stream = StreamArgs {
+            size: size_of::<StreamArgs>(),
+            extension: null_mut(),
+            context: self.context,
+            stream: null_mut(),
+        };
+        let mut device = OrdinalArgs {
+            size: offset_of!(OrdinalArgs, ordinal) + 4,
+            extension: null_mut(),
+            context: self.context,
+            ordinal: -1,
+        };
+        let error = unsafe { stream_get(&mut stream) };
+        if !error.is_null() {
+            return Ok(error);
+        }
+        let error = unsafe { ordinal_get(&mut device) };
+        if !error.is_null() {
+            return Ok(error);
+        }
+        let stream = stream.stream;
+        let engine = unsafe { gpu::Cuda::for_stream(stream, device.ordinal) }
+            .map_err(super::device_error)?;
+        if let Some(saved) = residual {
+            if saved == state {
+                return Err("aliased CUDA residual".into());
+            }
+            unsafe {
+                engine.copy_async(state, saved, batch as usize * stride as usize * 4, stream)
+            }
+            .map_err(super::device_error)?;
+        }
+        let (p, y) = if mode == 2 { (dst, src) } else { (src, dst) };
+        super::launch_device(
+            &engine,
+            stream,
+            mode,
+            [batch as u32, n, stride, width],
+            k,
+            [state, io, p, y, mask, layout],
+        )
+        .map_err(super::device_error)?;
+        Ok(null_mut())
+    }
+}
+
+unsafe fn dispatch(frame: *const Frame, cuda: bool) -> Result<Ptr, String> {
+    let api = unsafe { (*frame).prefix.api };
+    let (major, minor) = unsafe { ((*api).version.major, (*api).version.minor) };
+    if major != 0 || !matches!(minor, 5 | 6) {
+        return Err("unsupported XLA FFI API".into());
+    }
     if !unsafe { sized(frame, offset_of!(Frame, future)) }
         || unsafe { (*frame).prefix.stage } != EXECUTE
     {
@@ -358,15 +488,32 @@ unsafe fn dispatch(frame: *const Frame) -> Result<(), String> {
             return Err("invalid metadata".into());
         }
         unsafe {
-            (*meta).version.major = 0;
-            (*meta).version.minor = 6;
+            (*meta).version.major = major;
+            (*meta).version.minor = minor;
+            (*meta).traits = 0;
         }
-        return Ok(());
+        return Ok(null_mut());
     }
-    unsafe { &(*frame).prefix }.execute()
+    let prefix = unsafe { &(*frame).prefix };
+    if cuda {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        return prefix.execute_cuda();
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        return Err("CUDA unavailable".into());
+    }
+    prefix.execute().map(|()| null_mut())
 }
 
 pub(super) unsafe extern "C" fn handler(frame: *const Frame) -> Ptr {
+    unsafe { handle(frame, false) }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub(super) unsafe extern "C" fn cuda_handler(frame: *const Frame) -> Ptr {
+    unsafe { handle(frame, true) }
+}
+
+unsafe fn handle(frame: *const Frame, cuda: bool) -> Ptr {
     if !unsafe { sized(frame, offset_of!(FramePrefix, context)) } {
         return null_mut();
     }
@@ -377,8 +524,8 @@ pub(super) unsafe extern "C" fn handler(frame: *const Frame) -> Ptr {
     let Some(create) = (unsafe { (*api).create }) else {
         return null_mut();
     };
-    let (code, message) = match std::panic::catch_unwind(|| unsafe { dispatch(frame) }) {
-        Ok(Ok(())) => return null_mut(),
+    let (code, message) = match std::panic::catch_unwind(|| unsafe { dispatch(frame, cuda) }) {
+        Ok(Ok(error)) => return error,
         Ok(Err(e)) => (3, e),
         Err(_) => (13, "ChronoPath native handler panicked".into()),
     };

@@ -27,6 +27,8 @@ typedef uint64_t Address;
     X(cuMemAlloc_v2, Address *, size_t) \
     X(cuMemFree_v2, Address) \
     X(cuMemcpyHtoD_v2, Address, const void *, size_t) \
+    X(cuStreamGetCtx, Handle, Handle *) \
+    X(cuMemcpyDtoDAsync_v2, Address, Address, size_t, Handle) \
     X(cuMemcpyDtoH_v2, void *, Address, size_t) \
     X(cuEventCreate, Handle *, unsigned) \
     X(cuEventRecord, Handle, Handle) \
@@ -51,13 +53,14 @@ DECLARE(nvrtcGetCUBIN, Handle, char *)
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static Handle driver, compiler;
 static const char *names[] = {"forward", "products", "pack_and_phase_one", "pack_small",
-                              "pack_single", "unpack_forward", "pack_vjp", "unpack_vjp"};
+                              "pack_single", "unpack_forward", "pack_vjp", "unpack_vjp",
+                              "pack_jvp", "unpack_jvp"};
 enum { KERNELS = sizeof(names) / sizeof(*names) };
 
 typedef struct Engine {
     Handle ctx, module, functions[KERNELS];
     unsigned long long id;
-    int device, retained;
+    int device, retained, kernel_count;
     struct Engine *next;
 } Engine;
 static Engine *cache;
@@ -166,7 +169,7 @@ static int compile(Engine *e, const char *src, int cc, int binary) {
                && (data = malloc(n)) && !(binary ? nvrtcGetCUBIN : nvrtcGetPTX)(program, data)
                && !cuModuleLoadData(&e->module, data)) {
         ok = 1;
-        for (int i = 0; i < KERNELS; i++) {
+        for (int i = 0; i < e->kernel_count; i++) {
             if (cuModuleGetFunction(&e->functions[i], e->module, names[i])) {
                 cuModuleUnload(e->module);
                 ok = 0;
@@ -179,24 +182,30 @@ static int compile(Engine *e, const char *src, int cc, int binary) {
     return ok;
 }
 
-Engine *cpc_open(const char *src, char *name, size_t capacity, uint64_t *limit, int *created) {
+Engine *cpc_open_stream(const char *src, char *name, size_t capacity, uint64_t *limit, int *created,
+                 Handle stream, int ordinal, int kernel_count) {
+    if (kernel_count < 1 || kernel_count > KERNELS) return NULL;
     pthread_mutex_lock(&lock);
     Handle ctx = NULL, popped;
     Engine *result = NULL;
     int device = 0, retained = 0, major, minor;
     unsigned long long id;
     size_t memory;
-    if (!initialize(NULL) || cuCtxGetCurrent(&ctx)) goto done;
+    if (!initialize(NULL)) goto done;
+    if (stream) {
+        if (cuStreamGetCtx(stream, &ctx) || !ctx) goto done;
+    } else if (cuCtxGetCurrent(&ctx)) goto done;
     if (!ctx) {
         if (cuDevicePrimaryCtxRetain(&ctx, device)) goto done;
         retained = 1;
     }
     if (cuCtxPushCurrent_v2(ctx)) goto release;
     if (cuCtxGetId(ctx, &id) || cuCtxGetDevice(&device)
+        || (stream && device != ordinal)
         || cuDeviceGetName(name, capacity, device) || cuDeviceTotalMem_v2(&memory, device)) goto pop;
     *limit = memory;
     for (Engine *e = cache; e; e = e->next) {
-        if (e->ctx == ctx && e->device == device && e->id == id) {
+        if (e->ctx == ctx && e->device == device && e->id == id && e->kernel_count == kernel_count) {
             result = e;
             if (!e->retained && retained) {
                 e->retained = 1;
@@ -209,6 +218,7 @@ Engine *cpc_open(const char *src, char *name, size_t capacity, uint64_t *limit, 
     Engine *e = calloc(1, sizeof *e);
     if (!e) goto pop;
     e->ctx = ctx;
+    e->kernel_count = kernel_count;
     e->device = device;
     e->id = id;
     int cc = 10 * major + minor;
@@ -230,6 +240,10 @@ done:
     return result;
 }
 
+Engine *cpc_open(const char *src, char *name, size_t capacity, uint64_t *limit, int *created) {
+    return cpc_open_stream(src, name, capacity, limit, created, NULL, -1, 8);
+}
+
 static int enter(Engine *e) {
     unsigned long long id;
     return !cuCtxGetId(e->ctx, &id) && id == e->id && !cuCtxPushCurrent_v2(e->ctx);
@@ -241,9 +255,17 @@ static int launch(Engine *e, unsigned kernel, unsigned batch, Handle stream, voi
                           threads, 1, 1, 0, stream, args, NULL);
 }
 
+int cpc_copy(Engine *e, Address dst, Address src, size_t bytes, Handle stream) {
+    Handle popped;
+    if (!enter(e)) return -1;
+    int rc = cuMemcpyDtoDAsync_v2(dst, src, bytes, stream);
+    cuCtxPopCurrent_v2(&popped);
+    return rc;
+}
+
 int cpc_launch(Engine *e, unsigned kernel, unsigned batch, Handle stream, void **args) {
     Handle popped;
-    if (kernel >= KERNELS || !batch || batch > 65536 || !enter(e)) return -1;
+    if (kernel >= (unsigned)e->kernel_count || !batch || batch > 65536 || !enter(e)) return -1;
     int rc = launch(e, kernel, batch, stream, args);
     cuCtxPopCurrent_v2(&popped);
     return rc;

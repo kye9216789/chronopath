@@ -15,6 +15,13 @@ use std::{
 unsafe extern "C" {
     fn cpc_available(path: *const c_char) -> i32;
     fn cpc_capture_info(stream: *mut c_void, capturing: *mut i32, id: *mut u64) -> i32;
+    fn cpc_copy(
+        engine: *mut c_void,
+        dst: usize,
+        src: usize,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
     fn cpc_launch(
         engine: *mut c_void,
         kernel: u32,
@@ -22,12 +29,15 @@ unsafe extern "C" {
         stream: *mut c_void,
         args: *mut *mut c_void,
     ) -> i32;
-    fn cpc_open(
+    fn cpc_open_stream(
         src: *const c_char,
         name: *mut c_char,
         capacity: usize,
         limit: *mut u64,
         created: *mut i32,
+        stream: *mut c_void,
+        ordinal: i32,
+        kernel_count: i32,
     ) -> *mut c_void;
     fn cpc_drop(p: *mut c_void);
     fn cpc_state(p: *mut c_void, data: *const f32, bytes: usize) -> *mut c_void;
@@ -65,6 +75,8 @@ pub enum Kernel {
     UnpackForward,
     PackVjp,
     UnpackVjp,
+    PackJvp,
+    UnpackJvp,
 }
 
 pub fn has_cuda() -> bool {
@@ -260,17 +272,95 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32], inexact: &mut Vec<(usize, f64)>) ->
 }
 impl Cuda {
     pub fn new() -> Result<Self, Error> {
-        let src = concat!(include_str!("solver.cu"), "\0");
+        Self::open(std::ptr::null_mut(), -1)
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn for_stream(stream: *mut c_void, ordinal: i32) -> Result<Self, Error> {
+        if stream.is_null() || ordinal < 0 {
+            return Err(Error::Shape);
+        }
+        Self::open(stream, ordinal)
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn copy_async(
+        &self,
+        dst: usize,
+        src: usize,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> Result<(), Error> {
+        if unsafe { cpc_copy(self.ctx.device.as_ptr(), dst, src, bytes, stream) } == 0 {
+            Ok(())
+        } else {
+            Err(Error::Dispatch)
+        }
+    }
+
+    fn open(stream: *mut c_void, ordinal: i32) -> Result<Self, Error> {
+        let src = concat!(
+            include_str!("solver.cu"),
+            r#"
+extern "C" __global__ void pack_jvp(float *scratch,const float *seed,const bool *mask,
+                                    const Layout& layout,Params p){
+    uint lane=blockIdx.x*blockDim.x+threadIdx.x;
+    if(lane>=p.batch)return;
+    float *io=scratch+lane*p.width;
+    io[0]=0;
+    if(!mask[lane])return;
+    const GridPoint *grid=(const GridPoint *)(&layout+1);
+    const float *ends=(const float *)(grid+p.n);
+    const float *data=seed+lane*uint(layout.inputs);
+    bool ordinary=true;
+    for(uint i=0;i<uint(layout.inputs);i++){
+        if(!representable(data[i]))return;
+        ordinary=ordinary && modest(data[i]);
+    }
+    for(uint i=0;i<p.n;i++)io[1+i]=grid[i].kind>0?data[uint(grid[i].kind)-1]:0;
+    uint m=(p.stride-2-12*p.n)/8,corrected=0;
+    float *dr=io+1+p.n,*pairs=dr+4*m;
+    for(uint i=0;i<4*m;i++)dr[i]=data[uint(layout.fixed_count)+i];
+    for(uint j=0;j<m;j++){
+        uint endpoint=uint(ends[j]);
+        const GridPoint& g=grid[endpoint>>1];
+        float a=dr[4*j],b=dr[4*j+1];
+        pairs[2*j+1]=0;
+        if(g.tail && a && b){
+            Wide d=selected_derivative(endpoint&1?a:-a,b,g);
+            if(abs(rounded(d))<=abs(b)){
+                pairs[2*j]=d.m;
+                pairs[2*j+1]=float(d.e+512);
+                corrected=j+1;
+            }
+        }
+    }
+    io[0]=corrected?-float(2+corrected):(ordinary?1:-1);
+}
+extern "C" __global__ void unpack_jvp(float *result,const float *scratch,Params p){
+    uint lane=blockIdx.x*blockDim.x+threadIdx.x;
+    if(lane>=p.batch)return;
+    const float *io=scratch+lane*p.width,*y=io+p.width-2*p.n;
+    bool ok=io[0]==1;
+    for(uint i=0;i<2*p.n && ok;i++)ok=isfinite(y[i]);
+    for(uint i=0;i<2*p.n;i++)result[lane*2*p.n+i]=ok?y[i]:NAN;
+}
+"#,
+            "\0"
+        );
         let mut created = 0;
         let mut name = [0; 256];
         let mut limit = 0;
         let ctx = NonNull::new(unsafe {
-            cpc_open(
+            cpc_open_stream(
                 src.as_ptr().cast(),
                 name.as_mut_ptr(),
                 name.len(),
                 &mut limit,
                 &mut created,
+                stream,
+                ordinal,
+                Kernel::UnpackJvp as i32 + 1,
             )
         })
         .ok_or(Error::Unavailable)?;
@@ -292,8 +382,8 @@ impl Cuda {
         arguments: &mut [*mut c_void],
     ) -> Result<(), Error> {
         let count = match kernel {
-            Kernel::Forward | Kernel::Products => 3,
-            Kernel::PackAndPhaseOne | Kernel::UnpackVjp => 5,
+            Kernel::Forward | Kernel::Products | Kernel::UnpackJvp => 3,
+            Kernel::PackAndPhaseOne | Kernel::UnpackVjp | Kernel::PackJvp => 5,
             Kernel::PackSingle | Kernel::PackSmall | Kernel::PackVjp => 4,
             Kernel::UnpackForward => 7,
         };

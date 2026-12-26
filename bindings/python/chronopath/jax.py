@@ -1,9 +1,11 @@
-"""First-order JAX transforms on CPU PJRT via native XLA FFI.
+"""First-order JAX transforms on CPU and CUDA PJRT via native XLA FFI.
 
 On macOS with JAX 0.12.2, backend="metal" dispatches the native Metal
 solver from CPU FFI. JAX arrays remain on CPU and require no Metal plugin.
 """
 
+from functools import partial
+from math import prod
 from types import SimpleNamespace
 import numpy as np
 import jax
@@ -11,7 +13,8 @@ import jax.numpy as jnp
 from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 
-from . import Problem, _native
+from . import Problem, _native, has_cuda
+from ._torch_layout import layout_data
 
 _TARGET = "chronopath_solve_v1"
 jax.ffi.register_ffi_target(
@@ -103,6 +106,112 @@ ad.primitive_jvps[_product] = _higher
 ad.primitive_transposes[_product] = _transpose
 
 
+_CUDA_TARGET = "chronopath_cuda_v1"
+if hasattr(_native, "ffi_cuda_handler"):
+    jax.ffi.register_ffi_target(
+        _CUDA_TARGET, _native.ffi_cuda_handler(), platform="CUDA", api_version=1
+    )
+
+
+def _device_call(seed, *residual, spec, mode):
+    n, m = len(spec.nodes), len(spec.rows)
+    batch = prod(seed.shape[:-1])
+    stride = 2 + 12 * n + 8 * m
+    if not spec.inputs or n > 1024 or m > 8192 or not 1 <= batch <= 65536:
+        raise ValueError("invalid CUDA problem dimensions")
+    data, k = layout_data(spec)
+    width = max(n + 4, k) if not mode else 1 + 3 * n + (6 if mode == 1 else 4) * m
+    if batch * (stride + max(width, 1 + 3 * n + 4 * m)) > 1 << 26:
+        raise ValueError("CUDA allocation limit exceeded")
+    result = spec.inputs if mode == 2 else spec.outputs
+    shapes = [
+        jax.ShapeDtypeStruct((batch, size), spec.dtype)
+        for size in (result, stride, width)
+    ]
+    args = [seed.reshape(batch, -1), jnp.asarray(np.asarray(data, np.float32))]
+    if mode:
+        state, mask = residual
+        args.extend((state.reshape(batch, stride), mask.reshape(batch)))
+    else:
+        shapes.append(jax.ShapeDtypeStruct((batch,), jnp.bool_))
+    settings = np.array([mode, n, m, spec.kinds.count("fixed"), k], np.uint32)
+    outputs = jax.ffi.ffi_call(_CUDA_TARGET, shapes, vmap_method="broadcast_all")(
+        *args, settings=settings
+    )
+    leading = seed.shape[:-1]
+    y = outputs[0].reshape(*leading, result)
+    if mode:
+        return y
+    return y, outputs[1].reshape(*leading, stride), outputs[3].reshape(leading)
+
+
+_cuda_forward = core.Primitive("chronopath_cuda_forward")
+_cuda_forward.multiple_results = True
+_cuda_product = core.Primitive("chronopath_cuda_product")
+
+
+def _cuda_abstract(seed, *args, spec, mode):
+    y = _abstract(seed, spec=spec, mode=mode)
+    if mode:
+        return y
+    stride = 2 + 12 * len(spec.nodes) + 8 * len(spec.rows)
+    return (
+        y,
+        seed.update(shape=seed.shape[:-1] + (stride,)),
+        seed.update(shape=seed.shape[:-1], dtype=np.dtype("bool")),
+    )
+
+
+def _cuda_lower(ctx, *args, spec, mode):
+    fn = partial(_device_call, spec=spec, mode=mode)
+    return mlir.lower_fun(fn, multiple_results=not mode)(ctx, *args)
+
+
+def _cuda_batch(args, dims, *, spec, mode):
+    if mode and dims[1:] == (None, None):
+        return jax.lax.map(
+            lambda seed: _cuda_product.bind(seed, *args[1:], spec=spec, mode=mode),
+            jnp.moveaxis(args[0], dims[0], 0),
+        ), 0
+    size = next(a.shape[d] for a, d in zip(args, dims) if d is not None)
+    inputs = [batching.bdim_at_front(a, d, size) for a, d in zip(args, dims)]
+    primitive = _cuda_product if mode else _cuda_forward
+    return primitive.bind(*inputs, spec=spec, mode=mode), 0 if mode else (0, 0, 0)
+
+
+def _cuda_jvp(primals, tangents, *, spec, mode):
+    y, state, mask = _cuda_forward.bind(*primals, spec=spec, mode=mode)
+    dy = _cuda_product.bind(
+        ad.instantiate_zeros(tangents[0]), state, mask, spec=spec, mode=1
+    )
+    return (y, state, mask), (
+        dy,
+        ad.Zero.from_primal_value(state),
+        ad.Zero.from_primal_value(mask),
+    )
+
+
+def _cuda_transpose(ct, tangent, state, mask, *, spec, mode):
+    if (
+        mode != 1
+        or not ad.is_undefined_primal(tangent)
+        or any(ad.is_undefined_primal(a) for a in (state, mask))
+    ):
+        _higher()
+    grad = _cuda_product.bind(ad.instantiate_zeros(ct), state, mask, spec=spec, mode=2)
+    return grad, None, None
+
+
+for primitive in (_cuda_forward, _cuda_product):
+    primitive.def_impl(jax.jit(_device_call, static_argnames=("spec", "mode")))
+    primitive.def_abstract_eval(_cuda_abstract)
+    mlir.register_lowering(primitive, _cuda_lower, platform="cuda")
+    batching.primitive_batchers[primitive] = _cuda_batch
+ad.primitive_jvps[_cuda_forward] = _cuda_jvp
+ad.primitive_jvps[_cuda_product] = _higher
+ad.primitive_transposes[_cuda_product] = _cuda_transpose
+
+
 def solve(spec, p):
     """Return x,u,T. Failed forward or product lanes return NaNs."""
     if not isinstance(spec, Problem) or not isinstance(p, (jax.Array, jax.core.Tracer)):
@@ -111,13 +220,18 @@ def solve(spec, p):
         raise TypeError("JAX dtype must match the backend, enable x64 for CPU")
     if p.ndim < 1 or p.shape[-1] != spec.inputs or 0 in p.shape[:-1]:
         raise ValueError("invalid parameter layout")
-    if jax.default_backend() != "cpu" or (
-        not isinstance(p, jax.core.Tracer)
-        and any(d.platform != "cpu" for d in p.devices())
+    if spec.backend == "cuda":
+        if not has_cuda() or not any(d.platform == "gpu" for d in jax.devices()):
+            raise RuntimeError("CUDA PJRT unavailable")
+        if not isinstance(p, jax.core.Tracer) and any(
+            d.platform != "gpu" for d in p.devices()
+        ):
+            raise TypeError("expected a CUDA JAX array")
+        return _cuda_forward.bind(p, spec=spec, mode=0)[0]
+    if not isinstance(p, jax.core.Tracer) and any(
+        d.platform != "cpu" for d in p.devices()
     ):
         raise TypeError("only CPU JAX arrays are supported")
-    if spec.backend == "cuda":
-        raise TypeError("CUDA JAX arrays are unsupported")
     if spec.backend == "metal":
         from . import has_metal
 
