@@ -1,8 +1,11 @@
 import ctypes as ct
 import gc
+import os
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from importlib.util import find_spec
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +14,83 @@ import pytest
 import chronopath as cp
 
 cuda = pytest.mark.skipif(not cp.has_cuda(), reason="requires CUDA and NVRTC")
+
+
+def nvrtc_wheel(major):
+    package = find_spec("nvidia")
+    module = "cu13" if major == 13 else "cuda_nvrtc"
+    if package:
+        for root in package.submodule_search_locations or ():
+            path = Path(root) / module / "lib" / f"libnvrtc.so.{major}"
+            if path.is_file():
+                return str(path)
+    pytest.skip(f"requires NVRTC {major} wheel")
+
+
+@cuda
+@pytest.mark.parametrize(
+    "resident,override,expected",
+    [
+        (None, "missing", None),
+        (13, "missing", None),
+        (13, 12, 12),
+        (12, 13, 13),
+        (12, "", 12),
+    ],
+)
+def test_nvrtc_selection(resident, override, expected):
+    path = (
+        "/nonexistent/libnvrtc.so"
+        if override == "missing"
+        else (nvrtc_wheel(override) if override else "")
+    )
+    probe = """
+import ctypes
+from pathlib import Path
+import sys
+
+root, resident, expected = sys.argv[1:]
+sys.path.insert(0, root)
+if resident:
+    ctypes.CDLL(resident, mode=ctypes.RTLD_LOCAL)
+import chronopath as cp
+import numpy as np
+
+spec = cp.Problem((0, 0.5, 1), ("stop", "free", "stop"), ((0, False), (1, False)), 0.02, "cuda")
+p = np.tile(np.array([1, 0, -1, 1], "f"), 2)
+if expected:
+    assert cp.has_cuda()
+    spec.solve(p).require()
+    maps = Path("/proc/self/maps").read_text()
+    assert f"libnvrtc-builtins.so.{expected}." in maps
+else:
+    assert not cp.has_cuda()
+    try:
+        spec.solve(p)
+    except RuntimeError as error:
+        assert "CUDA unavailable" in str(error)
+    else:
+        raise AssertionError("invalid NVRTC override accepted")
+    assert cp.stats()["cuda_solves"] == 0
+assert cp.stats()["cpu_solves"] == 0
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-IB",
+            "-c",
+            probe,
+            Path(cp.__file__).resolve().parents[1],
+            nvrtc_wheel(resident) if resident else "",
+            str(expected or ""),
+        ],
+        env={**os.environ, "CHRONOPATH_NVRTC_PATH": path},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    if expected is None:
+        assert f"CHRONOPATH_NVRTC_PATH={path}" in result.stderr
 
 
 def chain(n, graded=False, k=1):

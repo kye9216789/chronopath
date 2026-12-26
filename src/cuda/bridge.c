@@ -77,12 +77,17 @@ static void cleanup(void) {
 }
 
 static Handle discover(const char *wheel) {
+    const char *path = getenv("CHRONOPATH_NVRTC_PATH");
+    if (path && *path) {
+        Handle selected = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!selected)
+            fprintf(stderr, "CHRONOPATH_NVRTC_PATH=%s failed to load: %s\n", path, dlerror());
+        return selected;
+    }
     const char *libs[] = {"libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so", NULL};
     Handle h = NULL;
     for (int i = 0; libs[i] && !h; i++)
         h = dlopen(libs[i], RTLD_NOW | RTLD_NOLOAD);
-    const char *path = getenv("CHRONOPATH_NVRTC_PATH");
-    if (!h && path && *path) h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h && wheel) h = dlopen(wheel, RTLD_NOW | RTLD_LOCAL);
     for (int i = 0; libs[i] && !h; i++)
         h = dlopen(libs[i], RTLD_NOW | RTLD_LOCAL);
