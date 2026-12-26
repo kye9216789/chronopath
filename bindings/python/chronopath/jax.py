@@ -114,6 +114,8 @@ if hasattr(_native, "ffi_cuda_handler"):
 
 
 def _device_call(seed, *residual, spec, mode):
+    if mode == 3:
+        mode = 0
     n, m = len(spec.nodes), len(spec.rows)
     batch = prod(seed.shape[:-1])
     stride = 2 + 12 * n + 8 * m
@@ -152,7 +154,7 @@ _cuda_product = core.Primitive("chronopath_cuda_product")
 
 def _cuda_abstract(seed, *args, spec, mode):
     y = _abstract(seed, spec=spec, mode=mode)
-    if mode:
+    if mode in (1, 2):
         return y
     stride = 2 + 12 * len(spec.nodes) + 8 * len(spec.rows)
     return (
@@ -164,30 +166,33 @@ def _cuda_abstract(seed, *args, spec, mode):
 
 def _cuda_lower(ctx, *args, spec, mode):
     fn = partial(_device_call, spec=spec, mode=mode)
-    return mlir.lower_fun(fn, multiple_results=not mode)(ctx, *args)
+    return mlir.lower_fun(fn, multiple_results=mode in (0, 3))(ctx, *args)
 
 
 def _cuda_batch(args, dims, *, spec, mode):
-    if mode and dims[1:] == (None, None):
+    product = mode in (1, 2)
+    if product and all(d is None for d in dims[1:]):
         return jax.lax.map(
             lambda seed: _cuda_product.bind(seed, *args[1:], spec=spec, mode=mode),
             jnp.moveaxis(args[0], dims[0], 0),
         ), 0
     size = next(a.shape[d] for a, d in zip(args, dims) if d is not None)
     inputs = [batching.bdim_at_front(a, d, size) for a, d in zip(args, dims)]
-    primitive = _cuda_product if mode else _cuda_forward
-    return primitive.bind(*inputs, spec=spec, mode=mode), 0 if mode else (0, 0, 0)
+    primitive = _cuda_product if product else _cuda_forward
+    return primitive.bind(*inputs, spec=spec, mode=mode), 0 if product else (0, 0, 0)
 
 
 def _cuda_jvp(primals, tangents, *, spec, mode):
-    y, state, mask = _cuda_forward.bind(*primals, spec=spec, mode=mode)
+    if mode == 3:
+        _higher()
+    y, state, mask = _cuda_forward.bind(*primals, spec=spec, mode=3)
     dy = _cuda_product.bind(
         ad.instantiate_zeros(tangents[0]), state, mask, spec=spec, mode=1
     )
     return (y, state, mask), (
         dy,
-        ad.Zero.from_primal_value(state),
-        ad.Zero.from_primal_value(mask),
+        ad.Zero(jax.typeof(state).to_tangent_aval()),
+        ad.Zero(jax.typeof(mask).to_tangent_aval()),
     )
 
 
@@ -217,6 +222,8 @@ def solve(spec, p):
     if not isinstance(spec, Problem) or not isinstance(p, (jax.Array, jax.core.Tracer)):
         raise TypeError("expected Problem and a JAX array")
     if p.dtype != spec.dtype:
+        if spec.backend == "cuda":
+            raise TypeError("CUDA JAX requires float32")
         raise TypeError("JAX dtype must match the backend, enable x64 for CPU")
     if p.ndim < 1 or p.shape[-1] != spec.inputs or 0 in p.shape[:-1]:
         raise ValueError("invalid parameter layout")
