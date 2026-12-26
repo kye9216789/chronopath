@@ -42,7 +42,7 @@ def raw_fixture(right):
         .require()
     )
     # Independent Decimal central re-solves of the scalar optimum at
-    # unit row scale (80 digits, h=2^-50, see PHASE5). Convert to raw units.
+    # unit row scale (80 digits, h=2^-50). Convert to raw units.
     columns = (
         [
             0.0007064297729056295,

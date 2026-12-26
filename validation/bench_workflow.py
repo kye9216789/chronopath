@@ -1,4 +1,4 @@
-"""Paired macOS regression benchmark. See PHASE8.md for setup and record schema."""
+"""Paired macOS regression benchmark."""
 
 import argparse
 from collections import Counter

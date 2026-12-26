@@ -9,15 +9,14 @@
 <p>
   <a href="Cargo.toml"><img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-111827?style=flat-square&labelColor=1f2937"></a>
   <a href="bindings/pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-111827?style=flat-square&labelColor=1f2937"></a>
-  <a href="PHASE9.md"><img alt="CUDA FP32" src="https://img.shields.io/badge/CUDA-FP32-111827?style=flat-square&labelColor=1f2937"></a>
-  <a href="PHASE8.md"><img alt="Apple Silicon Metal" src="https://img.shields.io/badge/Apple_Silicon-Metal-111827?style=flat-square&labelColor=1f2937"></a>
+  <a href="#benchmarks"><img alt="CUDA FP32" src="https://img.shields.io/badge/CUDA-FP32-111827?style=flat-square&labelColor=1f2937"></a>
+  <a href="#installation"><img alt="Apple Silicon Metal" src="https://img.shields.io/badge/Apple_Silicon-Metal-111827?style=flat-square&labelColor=1f2937"></a>
 </p>
 
 <p>
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#installation">Installation</a> ·
-  <a href="#quickstart">Quickstart</a> ·
-  <a href="#documentation">Documentation</a>
+  <a href="#quickstart">Quickstart</a>
 </p>
 
 </div>
@@ -71,7 +70,6 @@ maturin develop --release --locked -m bindings/Cargo.toml --features cuda   # Li
 CUDA loads `libcuda.so.1` and `libnvrtc` dynamically. No `nvcc` required.
 Set `CHRONOPATH_NVRTC_PATH` if NVRTC is outside the library search path.
 Use a CUDA build of PyTorch or JAX with CUDA PJRT in separate processes.
-See the [tested environments](PHASE9.md) and [macOS build notes](PHASE6.md).
 
 ## Quickstart
 
@@ -157,8 +155,3 @@ with torch.no_grad():
 > [!IMPORTANT]
 > Failed resident solves or gradients can return NaNs. Check each lane’s time
 > and gradient before reducing a new batch. Validate between nodes before execution.
-
-## Documentation
-
-- [CUDA benchmarks and scorecard](PHASE9.md) · RTX 4090 traces, FP32 limits, FP64 CUDA roadmap (CP-53) and [raw measurements](validation/cuda_workflow.txt)
-- [CPU and Metal stabilization](PHASE8.md) · precision, verification and Apple Silicon benchmarks
