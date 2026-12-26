@@ -24,6 +24,25 @@ def chain(n, graded=False):
     return spec, np.tile(stage, n).astype(np.float32)
 
 
+@pytest.mark.parametrize("n", [15, 17, 31, 33, 63, 65, 129])
+def test_odd_midpoint_products(n):
+    spec, p = chain(n)
+    cpu = replace(spec, backend="cpu")
+    d = np.tile(np.array([0.1, 0.2, -0.3, 0.4], np.float32), n)
+    w = np.zeros(spec.outputs, np.float32)
+    w[-1] = 1
+    j = spec.jvp(p, d).require()
+    g = spec.vjp(p, w).require()
+    x = p.astype(float)
+    v = d.astype(float)
+    np.testing.assert_allclose(j, cpu.jvp(x, v).require(), atol=3e-5)
+    np.testing.assert_allclose(g, cpu.vjp(x, w.astype(float)).require(), atol=1e-5)
+    h = 1e-4
+    fd = (cpu.solve(x + h * v).require() - cpu.solve(x - h * v).require()) / (2 * h)
+    np.testing.assert_allclose(j, fd, atol=3e-5)
+    np.testing.assert_allclose(g @ v, w @ fd, atol=5e-5)
+
+
 @pytest.mark.parametrize("n", [154, 192, 256, 512])
 @pytest.mark.parametrize("graded", [False, True])
 def test_long_products(n, graded):

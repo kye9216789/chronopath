@@ -49,6 +49,240 @@ fn speed(x: f64) -> Option<[Q; 2]> {
     (&l * &l <= q(x) && &h * &h >= q(x)).then_some([l, h])
 }
 
+#[derive(Clone, Copy)]
+struct Interval {
+    lo: f64,
+    hi: f64,
+}
+
+fn ordinary(v: f64) -> bool {
+    (2f64.powi(-100)..=2f64.powi(100)).contains(&v.abs())
+}
+
+impl Interval {
+    fn point(v: f64) -> Self {
+        Self { lo: v, hi: v }
+    }
+
+    fn outward(lo: f64, hi: f64) -> Option<Self> {
+        let lo = lo.next_down();
+        let hi = hi.next_up();
+        (lo.is_normal() && hi.is_normal()).then_some(Self { lo, hi })
+    }
+
+    fn neg(self) -> Self {
+        Self {
+            lo: -self.hi,
+            hi: -self.lo,
+        }
+    }
+
+    fn add(self, r: Self) -> Option<Self> {
+        let lo = if self.lo == -r.lo {
+            0.
+        } else {
+            (self.lo + r.lo).next_down()
+        };
+        let hi = if self.hi == -r.hi {
+            0.
+        } else {
+            (self.hi + r.hi).next_up()
+        };
+        ((lo == 0. || lo.is_normal()) && (hi == 0. || hi.is_normal())).then_some(Self { lo, hi })
+    }
+
+    fn scale(self, v: f64) -> Option<Self> {
+        if v < 0. {
+            return self.neg().scale(-v);
+        }
+        Self::outward(self.lo * v, self.hi * v)
+    }
+
+    fn divide(self, r: Self) -> Option<Self> {
+        if r.lo <= 0. {
+            return None;
+        }
+        Self::outward(
+            self.lo / if self.lo < 0. { r.lo } else { r.hi },
+            self.hi / if self.hi < 0. { r.hi } else { r.lo },
+        )
+    }
+
+    fn magnitude(self) -> f64 {
+        self.lo.abs().max(self.hi.abs())
+    }
+}
+
+impl Grid {
+    fn upper_ranges(&self, side: usize, upper: &mut [f64]) -> Option<()> {
+        let n = self.spans.len();
+        let mut neighbor = self.fixed[(1 - side) * n].unwrap_or(f64::INFINITY);
+        for t in 0..n {
+            let i = if side == 0 { n - 1 - t } else { t };
+            let mut limit = self.fixed[i + side].unwrap_or(f64::INFINITY);
+            if limit.is_infinite() {
+                for row in &self.stages[i] {
+                    let mut c = [-row.row.a, row.row.a];
+                    let at = usize::from(matches!(row.at, crate::grid::Endpoint::Right));
+                    c[at] = row.row.b.mul_add(self.spans[i], c[at]);
+                    if !ordinary(c[1 - side]) {
+                        return None;
+                    }
+                    let denominator = c[side].abs().next_down();
+                    if !ordinary(denominator) {
+                        return None;
+                    }
+                    let offset = if neighbor == 0. {
+                        0.
+                    } else {
+                        (c[1 - side].abs().next_up() * neighbor).next_up()
+                    };
+                    let bounds = row.bounds();
+                    let rhs =
+                        (bounds.lower.abs().max(bounds.upper.abs()) * self.spans[i]).next_up();
+                    let bound = ((rhs + offset).next_up() / denominator).next_up();
+                    if !bound.is_normal() {
+                        return None;
+                    }
+                    limit = limit.min(bound);
+                }
+            }
+            neighbor = limit;
+            upper[i + side] = upper[i + side].min(limit);
+        }
+        Some(())
+    }
+
+    fn enclosed_gap(
+        &self,
+        x: &[f64],
+        elapsed: f64,
+        mu: f64,
+        count: Option<usize>,
+        seconds: f64,
+    ) -> Option<Gap> {
+        if x.len() != self.fixed.len()
+            || !ordinary(mu)
+            || mu <= 0.
+            || !ordinary(elapsed)
+            || elapsed <= 0.
+            || x.iter()
+                .zip(&self.fixed)
+                .any(|(&v, f)| f.map_or(v <= 0., |t| t != v) || (v != 0. && !ordinary(v)))
+            || !self.physical_feasible(x)
+        {
+            return None;
+        }
+        let point = Interval::point;
+        let mut grad = vec![point(0.); x.len()];
+        let mut m = 0usize;
+        for (j, f) in self.fixed.iter().enumerate() {
+            if f.is_none() {
+                grad[j] = point(-mu).divide(point(x[j]))?;
+                m += 1;
+            }
+        }
+        let mut time = point(0.);
+        for (i, &span) in self.spans.iter().enumerate() {
+            if !ordinary(span) {
+                return None;
+            }
+            let speeds = [x[i], x[i + 1]].map(|z| {
+                let v = z.sqrt();
+                if v == 0. {
+                    point(0.)
+                } else {
+                    Interval {
+                        lo: v.next_down(),
+                        hi: v.next_up(),
+                    }
+                }
+            });
+            let sum = speeds[0].add(speeds[1])?;
+            let duration = point(span).divide(sum)?;
+            time = time.add(duration)?;
+            let factor = duration.scale(-0.5)?.divide(sum)?;
+            for k in 0..2 {
+                if self.fixed[i + k].is_none() {
+                    grad[i + k] = grad[i + k].add(factor.divide(speeds[k])?)?;
+                }
+            }
+        }
+        for (i, rows) in self.stages.iter().enumerate() {
+            let span = self.spans[i];
+            for &row in rows {
+                let (_, lo, hi) = row.row_enclosure(x[i], x[i + 1], span)?;
+                let value = Interval { lo, hi };
+                let bounds = row.bounds();
+                let l = value.add(point(-bounds.lower))?;
+                let h = value.neg().add(point(bounds.upper))?;
+                if ![l.lo, l.hi, h.lo, h.hi].into_iter().all(ordinary) || l.lo <= 0. || h.lo <= 0. {
+                    return None;
+                }
+                let slope = point(row.row.a).divide(point(span))?;
+                let mut c = [slope.neg(), slope];
+                let at = usize::from(matches!(row.at, crate::grid::Endpoint::Right));
+                c[at] = c[at].add(point(row.row.b))?;
+                let mut active = false;
+                for k in 0..2 {
+                    if self.fixed[i + k].is_some() {
+                        continue;
+                    }
+                    if !ordinary(c[k].lo)
+                        || !ordinary(c[k].hi)
+                        || c[k].lo.signum() != c[k].hi.signum()
+                    {
+                        return None;
+                    }
+                    active = true;
+                    let g = grad[i + k].add(c[k].divide(l)?.scale(-mu)?)?;
+                    grad[i + k] = g.add(c[k].divide(h)?.scale(mu)?)?;
+                }
+                if !active {
+                    return None;
+                }
+                m += 2;
+            }
+        }
+        if count.is_some_and(|v| v != m) || m == 0 || m as u64 > 1 << 53 {
+            return None;
+        }
+        let mut upper = vec![f64::INFINITY; x.len()];
+        self.upper_ranges(0, &mut upper)?;
+        self.upper_ranges(1, &mut upper)?;
+        let mut roundoff = (elapsed - time.lo)
+            .abs()
+            .max((time.hi - elapsed).abs())
+            .next_up();
+        let mut finite_iteration = 0.;
+        for (i, g) in grad.iter().enumerate() {
+            if self.fixed[i].is_some() {
+                continue;
+            }
+            let radius = x[i].max((upper[i] - x[i]).next_up());
+            let delta = (g.hi - g.lo).next_up();
+            roundoff = (roundoff + (delta * radius).next_up()).next_up();
+            finite_iteration = (finite_iteration + (g.magnitude() * radius).next_up()).next_up();
+        }
+        let rounded = mu * m as f64;
+        let barrier = if mu.mul_add(m as f64, -rounded) > 0. {
+            rounded.next_up()
+        } else {
+            rounded
+        };
+        let total = ((barrier + finite_iteration).next_up() + roundoff).next_up();
+        if !total.is_normal() || (barrier <= seconds && seconds < total) {
+            return None;
+        }
+        Some(Gap {
+            barrier,
+            finite_iteration,
+            roundoff,
+            total,
+        })
+    }
+}
+
 impl Problem<'_> {
     fn gap(&self, x: &[f64], mu: f64, elapsed: f64) -> Option<Gap> {
         if x.len() != self.grid.fixed.len()
@@ -151,11 +385,14 @@ impl Grid {
         if !seconds.is_finite() || seconds < 0. {
             return Budget::Unverified;
         }
-        match Problem::new(self)
-            .ok()
-            .filter(|model| count.is_none_or(|m| model.m == m))
-            .and_then(|model| model.gap(x, mu, elapsed))
-        {
+        match self
+            .enclosed_gap(x, elapsed, mu, count, seconds)
+            .or_else(|| {
+                Problem::new(self)
+                    .ok()
+                    .filter(|model| count.is_none_or(|m| model.m == m))
+                    .and_then(|model| model.gap(x, mu, elapsed))
+            }) {
             Some(g) if g.total <= seconds => Budget::Met(g),
             Some(g) => Budget::BoundExceeded(g),
             None => Budget::Unverified,
@@ -246,5 +483,70 @@ mod tests {
             grid.assess(&solution, gap.total.next_down()),
             Budget::BoundExceeded(_)
         ));
+    }
+    #[test]
+    fn interval_audit_dominates_rational_gap_and_defers_close_calls() {
+        let mut seed = 0x33a5_u64;
+        let mut worst = 0f64;
+        for case in 0..32 {
+            let mut draw = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let n = 3 + case % 5;
+            let mut nodes: Vec<_> = (0..=n).map(|i| i as f64 / n as f64).collect();
+            nodes[1] = nodes[1].next_up();
+            let mut fixed = vec![None; n + 1];
+            fixed[0] = Some(0.);
+            fixed[n] = Some(0.);
+            let mut grid = Grid::new(&nodes, &fixed).unwrap();
+            for i in 0..n {
+                let a = 0.8 + 0.4 * draw();
+                let b = 0.4 * draw() - 0.2;
+                let row = Row::new(a, b, Bounds::new(-1., 1. + draw()).unwrap()).unwrap();
+                grid.add(
+                    i,
+                    if i % 2 == 0 {
+                        Endpoint::Left
+                    } else {
+                        Endpoint::Right
+                    },
+                    row,
+                )
+                .unwrap();
+            }
+            let mu = [0.02, 1e-7, 0.001, 1e-5][case % 4];
+            let mut p = grid
+                .barrier(Options {
+                    mu,
+                    ..Options::default()
+                })
+                .unwrap();
+            p.x[1] = p.x[1].next_down();
+            let model = Problem::new(&grid).unwrap();
+            let exact = model.gap(&p.x, mu, p.seconds).unwrap();
+            let upper = grid
+                .enclosed_gap(&p.x, p.seconds, mu, Some(model.m), 1e30)
+                .unwrap();
+            assert!(
+                upper.roundoff >= exact.roundoff
+                    && upper.finite_iteration >= exact.finite_iteration
+            );
+            assert!(upper.total >= exact.total);
+            worst = worst.max(upper.total - exact.total);
+            if case < 4 {
+                assert!(
+                    grid.enclosed_gap(&p.x, p.seconds, mu, None, exact.total)
+                        .is_none()
+                );
+                assert!(
+                    matches!(grid.assess(&p,exact.total),Budget::Met(g) if g.total==exact.total)
+                );
+                assert!(
+                    matches!(grid.assess(&p,exact.total.next_down()),Budget::BoundExceeded(g) if g.total==exact.total)
+                );
+            }
+        }
+        println!("max_gap_excess={worst:e}");
     }
 }

@@ -194,7 +194,12 @@ impl Grid {
                 let (mixed, opposite) = if let Some(mixed) = point.fast(&mut cross[i]) {
                     (mixed, None)
                 } else {
-                    point.exact(&mut cross[i])?
+                    #[cfg(test)]
+                    FALLBACKS.set(FALLBACKS.get() + 1);
+                    match point.compensated() {
+                        Some(block) => block,
+                        None => point.exact(&mut cross[i])?,
+                    }
                 };
                 blocks.push(Block {
                     row: r.row,
@@ -244,17 +249,93 @@ fn guarded_sum(a: f64, b: f64) -> Option<f64> {
 
 const MAX_RELATIVE_SLACK_ERROR: f64 = 128. * f64::EPSILON;
 
+#[derive(Clone, Copy)]
+struct Compensated {
+    hi: f64,
+    lo: f64,
+    error: f64,
+}
+
+impl Compensated {
+    fn of(hi: f64) -> Self {
+        Self {
+            hi,
+            lo: 0.,
+            error: 0.,
+        }
+    }
+
+    fn sum(a: f64, b: f64) -> (f64, f64) {
+        let hi = a + b;
+        let z = hi - a;
+        (hi, (a - (hi - z)) + (b - z))
+    }
+
+    fn normalize(a: f64, b: f64, error: f64) -> Self {
+        let (hi, lo) = Self::sum(a, b);
+        Self {
+            hi,
+            lo,
+            error: error * (1. + 32. * f64::EPSILON) + f64::MIN_POSITIVE,
+        }
+    }
+
+    fn add(self, r: Self) -> Self {
+        let (hi, tail) = Self::sum(self.hi, r.hi);
+        let lo = tail + (self.lo + r.lo);
+        let error =
+            self.error + r.error + 4. * f64::EPSILON * (tail.abs() + self.lo.abs() + r.lo.abs());
+        Self::normalize(hi, lo, error)
+    }
+
+    fn neg(self) -> Self {
+        Self {
+            hi: -self.hi,
+            lo: -self.lo,
+            ..self
+        }
+    }
+
+    fn mul(self, r: Self) -> Self {
+        let hi = self.hi * r.hi;
+        let tail = self.hi.mul_add(r.hi, -hi);
+        let a = self.lo * r.hi;
+        let b = self.hi * r.lo;
+        let error = self.error * (r.hi.abs() + r.lo.abs() + r.error)
+            + r.error * (self.hi.abs() + self.lo.abs())
+            + (self.lo * r.lo).abs()
+            + 8. * f64::EPSILON * (tail.abs() + a.abs() + b.abs());
+        Self::normalize(hi, tail + (a + b), error)
+    }
+
+    fn div(self, r: Self) -> Self {
+        let hi = self.hi / r.hi;
+        let tail = (-hi).mul_add(r.hi, self.hi);
+        let a = hi * r.lo;
+        let lo = ((tail + self.lo) - a) / r.hi;
+        let error = self.error
+            + (hi.abs() + lo.abs()) * r.error
+            + (lo * r.lo).abs()
+            + 8. * f64::EPSILON * (tail.abs() + self.lo.abs() + a.abs())
+            + f64::MIN_POSITIVE;
+        let denominator = r.hi.abs() * 0.5;
+        let radius = if r.lo.abs() + r.error < denominator && denominator.is_normal() {
+            error / denominator
+        } else {
+            f64::NAN
+        };
+        Self::normalize(hi, lo, radius)
+    }
+
+    fn certified(self) -> Option<f64> {
+        (self.hi.is_normal() && self.lo.abs() + self.error <= 4. * f64::EPSILON * self.hi.abs())
+            .then_some(self.hi)
+    }
+}
+
 impl RowPoint {
-    fn fast(self, cross: &mut [f64; 2]) -> Option<Mixed> {
-        let Self {
-            r,
-            at,
-            span,
-            x,
-            mu,
-            fixed,
-        } = self;
-        let c = r.fast_coefficients(span)?;
+    fn certified_slacks(self) -> Option<(f64, f64)> {
+        let Self { r, x, span, .. } = self;
         let (value, lo, hi) = r.row_enclosure(x[0], x[1], span)?;
         let bounds = r.bounds();
         let l = value - bounds.lower;
@@ -272,6 +353,83 @@ impl RowPoint {
                 return None;
             }
         }
+        Some((l, t))
+    }
+
+    fn compensated(self) -> Option<(Mixed, Option<f64>)> {
+        let Self {
+            r,
+            at,
+            span,
+            x,
+            mu,
+            fixed,
+        } = self;
+        if fixed.iter().flatten().any(|&v| v != 0.) {
+            return None;
+        }
+        r.fast_coefficients(span)?;
+        self.certified_slacks()?;
+        let d = Compensated::of;
+        let u = d(x[1]).add(d(-x[0])).div(d(span));
+        let y = d(r.row.a).mul(u).add(d(r.row.b).mul(d(x[at])));
+        let bounds = r.bounds();
+        let l = y.add(d(-bounds.lower));
+        let t = d(bounds.upper).add(y.neg());
+        let center = d(bounds.lower).add(d(bounds.upper));
+        let w = d(mu).mul(y.add(y).add(center.neg())).div(l.mul(t));
+        let low = d(mu).div(l.mul(l));
+        let high = d(mu).div(t.mul(t));
+        let curvature = low.add(high);
+        let inv = d(1.).div(d(span));
+        let mut mixed = [[0.; 4]; 2];
+        let mut opposite = None;
+        for k in 0..2 {
+            if fixed[k].is_some() {
+                continue;
+            }
+            let da = if k == 0 { inv.neg() } else { inv };
+            let slope = d(r.row.a).mul(da);
+            let c = if k == at {
+                slope.add(d(r.row.b))
+            } else {
+                slope
+            };
+            let a = curvature.mul(c);
+            let state = a.mul(d(x[at]));
+            mixed[k] = [
+                if x[0] == x[1] && r.row.b == 0. && bounds.lower == -bounds.upper {
+                    0.
+                } else {
+                    a.mul(u).add(w.mul(da)).certified()?
+                },
+                if k == at { state.add(w) } else { state }.certified()?,
+                low.neg().mul(c).certified()?,
+                high.neg().mul(c).certified()?,
+            ];
+            if k != at {
+                let signed_span = if at == 1 { span } else { -span };
+                let state = Wide::of(mixed[k][1]);
+                let difference = Wide::of(mixed[k][0]) * signed_span - state;
+                if difference.loses_bits(state, CANCELLATION_BITS - 2) {
+                    opposite = Some(a.mul(d(x[k])).add(w).neg().certified()?);
+                }
+            }
+        }
+        Some((mixed, opposite))
+    }
+
+    fn fast(self, cross: &mut [f64; 2]) -> Option<Mixed> {
+        let Self {
+            r,
+            at,
+            span,
+            x,
+            mu,
+            fixed,
+        } = self;
+        let c = r.fast_coefficients(span)?;
+        let (l, t) = self.certified_slacks()?;
         let u = (x[1] - x[0]) / span;
         let inv = 1. / span;
         let (ml, mt) = (mu / l, mu / t);
@@ -324,8 +482,6 @@ impl RowPoint {
             mu,
             fixed,
         } = self;
-        #[cfg(test)]
-        FALLBACKS.set(FALLBACKS.get() + 1);
         let u = (q(x[1]) - q(x[0])) / q(span);
         let y = q(r.row.a) * &u + q(r.row.b) * q(x[at]);
         let l = &y - q(r.bounds().lower);
@@ -666,6 +822,7 @@ mod tests {
             fixed: [None, None],
         };
         assert!(point.fast(&mut [0.; 2]).is_none());
+        assert!(point.compensated().is_none());
         assert!(point.exact(&mut [0.; 2]).is_ok());
     }
 
@@ -850,5 +1007,69 @@ mod tests {
         let mut d = lin.zeros();
         d.rows.fill([0.1, 0.2, -0.3, 0.4]);
         assert!((lin.jvp(&d).unwrap().x[1] / 0.3992884224745608 - 1.).abs() <= 8. * f64::EPSILON);
+    }
+    #[test]
+    fn uncertain_zero_mixed_entry_retries_rationals() {
+        let mut grid = Grid::new(&[0., 0.5], &[None, None]).unwrap();
+        grid.add(0, Endpoint::Left, row(1., 0.5, -0.5, 1.5))
+            .unwrap();
+        let point = RowPoint {
+            r: grid.stages[0][0],
+            at: 0,
+            span: 1.,
+            x: [1., 1.],
+            mu: 0.02,
+            fixed: [None, None],
+        };
+        assert!(point.certified_slacks().is_some());
+        assert!(point.fast(&mut [0.; 2]).is_none());
+        assert!(point.compensated().is_none());
+        assert_eq!(point.exact(&mut [0.; 2]).unwrap().0[0][0], 0.);
+    }
+
+    #[test]
+    fn certified_cruise_and_nonuniform_rows_match_rational_columns() {
+        let mut worst = 0f64;
+        let mut certified = 0;
+        for n in [15, 17, 33, 65, 129] {
+            for i in [0, n / 2, n - 1] {
+                let node = |j| 0.5 * (1. - (std::f64::consts::PI * j as f64 / n as f64).cos());
+                let span = 2. * (node(i + 1) - node(i));
+                for (a, b) in [
+                    (1., 0.),
+                    (1., 1e-15),
+                    (1., 0.3),
+                    (
+                        1. + 0.35 * (2.3 * node(i)).sin(),
+                        0.25 * (3.1 * node(i)).cos(),
+                    ),
+                ] {
+                    let mut grid = Grid::new(&[0., span / 2.], &[None, None]).unwrap();
+                    grid.add(0, Endpoint::Left, row(a, b, -2., 2.)).unwrap();
+                    for right in [1., 1f64.next_up(), 1. - span * b / a] {
+                        let point = RowPoint {
+                            r: grid.stages[0][0],
+                            at: 0,
+                            span,
+                            x: [1., right],
+                            mu: 0.02,
+                            fixed: [None, None],
+                        };
+                        let (reference, _) = point.exact(&mut [0.; 2]).unwrap();
+                        let (actual, _) = point.compensated().unwrap();
+                        for (&v, &e) in actual.iter().flatten().zip(reference.iter().flatten()) {
+                            if e == 0. {
+                                assert_eq!(v, e);
+                            } else {
+                                worst = worst.max(((v - e) / e).abs());
+                            }
+                        }
+                        certified += 1;
+                    }
+                }
+            }
+        }
+        println!("certified={certified} max_relative={worst:e}");
+        assert!(worst <= 8. * f64::EPSILON);
     }
 }

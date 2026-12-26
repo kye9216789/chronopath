@@ -82,6 +82,7 @@ float reciprocal_gap(device Row &r,float y,float l,float h,float a,float b,devic
             : wide(r.a)*wide(a)+wide(r.b)*wide(b);
         z=(value+value-wide(center))/wide(l)/wide(h);
     }else z=wide(1)/wide(h)-wide(1)/wide(l);
+    if(z.e>=-32 && z.e<12)return rounded(z);
     r.endpoint+=float((z.e+1024)*2048);
     return z.m;
 }
@@ -203,6 +204,18 @@ bool search(device Node *v,device Row *rows,uint n,uint m,float mu,float alpha){
     }
     return slope<0 && isfinite(change) && change<=1e-4f*slope;
 }
+bool ordinary_row_products(device ProductRow &r,float mu,float span){
+    if(modest(r.slope) && modest(r.gap))return true;
+    if(!(abs(r.slope)<0x1p12f && abs(r.gap)<0x1p12f))return false;
+    float d=min(r.left_d?abs(r.left_d):1.0f,r.right_d?abs(r.right_d):1.0f);
+    float slack=max(1.0f,max(r.l,r.h));
+    float common=mu*min(1.0f,r.scale);
+    float slope_factor=common*min(1.0f,d)/slack/slack;
+    float gap_factor=common/max(1.0f,span);
+    return (!r.slope || abs(r.slope)*slope_factor>=0x1p-68f)
+        && (!r.gap || abs(r.gap)*gap_factor>=0x1p-68f);
+}
+
 // Classify the immutable factors once. A negative stored barrier marks
 // an exceptional lane after convergence. The host retains the original mu.
 bool ordinary_factors(device Node *v,device ProductRow *rows,uint n,uint m,float mu){
@@ -216,8 +229,9 @@ bool ordinary_factors(device Node *v,device ProductRow *rows,uint n,uint m,float
     }
     for(uint j=0;j<m && fast;j++){
         device ProductRow &r=rows[j];
-        fast=r.endpoint<2048 && r.scale>0 && modest(r.scale) && modest(r.slope) && modest(r.gap)
-            && modest(r.l) && modest(r.h) && modest(r.left_d) && modest(r.right_d);
+        fast=r.endpoint<2048 && r.scale>0 && modest(r.scale)
+            && modest(r.l) && modest(r.h) && modest(r.left_d) && modest(r.right_d)
+            && ordinary_row_products(r,mu,v[uint(r.endpoint)>>1].span);
     }
     return fast;
 }

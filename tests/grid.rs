@@ -44,3 +44,32 @@ fn short_step_and_fixed() {
     assert!(Grid::new(&[0., 1.], &[Some(0.), Some(0.)]).is_err());
     assert!(Grid::new(&[0., 1.], &[None, Some(-1.)]).is_err());
 }
+
+#[test]
+fn fixed_pair_decisions_match_rationals_at_both_bounds() {
+    use num_rational::BigRational;
+    let q = |v| BigRational::from_float(v).unwrap();
+    for step in [0.1, 0.1f64.next_up(), 0.1f64.next_down()] {
+        let (l, r) = (0.7f64, 0.8f64);
+        for (at, state) in [(Left, l), (Right, r)] {
+            let exact = (q(r) - q(l)) / q(2. * step) + q(0.3) * q(state);
+            let y = (r - l) / (2. * step) + 0.3 * state;
+            for bound in [y.next_down(), y, y.next_up()] {
+                for (lo, hi) in [(-1., bound), (bound, 2.)] {
+                    let mut g = Grid::new(&[0., step], &[Some(l), Some(r)]).unwrap();
+                    let row = Row::new(1., 0.3, Bounds::new(lo, hi).unwrap()).unwrap();
+                    let valid = q(lo) <= exact && exact <= q(hi);
+                    assert_eq!(
+                        g.add(0, at, row),
+                        if valid {
+                            Ok(())
+                        } else {
+                            Err(Error::Infeasible)
+                        }
+                    );
+                    assert_eq!(g.stage(0).unwrap().len(), usize::from(valid));
+                }
+            }
+        }
+    }
+}
