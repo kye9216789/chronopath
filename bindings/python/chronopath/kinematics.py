@@ -30,10 +30,19 @@ def joint_parameters(q_s, q_ss, v_max, a_max, *, xp):
     zero = xp.zeros_like(q_s)
     tangent = q_s
     if q_s.dtype == xp.float32:
-        tiny = (xp.abs(q_s) < 2.0**-63) & (q_s != 0)
-        scale = xp.where(tiny & (xp.abs(v_max) < 2.0**31), zero + 2.0**32, zero + 1)
-        tangent = q_s * scale
-        v_max = v_max * scale
+        scale = xp.maximum(xp.abs(q_s), xp.abs(v_max))
+        if xp.__name__ == "torch":
+            scale = scale.detach()
+        elif xp.__name__ == "jax.numpy":
+            from jax import lax
+
+            scale = lax.stop_gradient(scale)
+        tangent = q_s / scale
+        v_max = v_max / scale
+        ratio = xp.abs(tangent)
+        subnormal_square = (ratio >= 2.0**-75) & (ratio < 2.0**-63)
+        tangent = xp.where(subnormal_square, tangent * 2.0**12, tangent)
+        v_max = xp.where(subnormal_square, v_max * 2.0**12, v_max)
     squared_speed_limit = zero + v_max * xp.abs(v_max)
     acceleration = zero + a_max
     velocity_rows = xp.stack(

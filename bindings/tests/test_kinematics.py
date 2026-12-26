@@ -263,3 +263,84 @@ def test_raw_rows(backend):
     w = np.zeros_like(y.detach().cpu().numpy())
     w[:3, -1] = 1
     check_rows(spec, p, spec.solve(p).values, spec.vjp(p, w).values)
+
+
+VELOCITY_CASES = [
+    (-96, -94),
+    (-120, -95),
+    (-126, -126),
+    (-120, -120),
+    (-96, -96),
+    (0, 0),
+    (80, 80),
+    (-64, 0),
+    (-95, 21),
+    (0, -70),
+]
+
+
+def velocity_case(backend, e, f):
+    k = 2 * (f - e) if e < f < 0 else 0
+    spec = rest_to_rest([0, 0.5, 1], 2, backend=backend, mu=0.02 * 2.0 ** (-k / 2))
+    t = np.tile(np.array([2.0 ** (-k - 2), 2.0**e], "f"), (1, 3, 1))
+    v = np.array([16, 2.0**f], "f")
+    a = np.array([1, max(1, 2.0**e)], "f")
+    return spec, t, v, a
+
+
+def check_velocity(case, y, ok, rows, gt, gv):
+    spec, t, v, a = case
+    row = rows.reshape(-1, 4)[5]
+    if v[1] < t[0, 1, 1]:
+        assert not ok.item() and np.isnan(y).all()
+        return
+    assert ok.item()
+    ratio = float(t[0, 1, 1]) / float(v[1])
+    if ratio == 2.0**-64:
+        assert float(row[1]) / float(row[3]) == ratio**2
+    else:
+        assert row[3] == 1 and row[1] == np.float32(ratio**2)
+    assert np.sqrt(float(y[0, 1])) * float(t[0, 1, 1]) <= float(v[1])
+    cpu = replace(spec, backend="cpu", tolerance=1e-11)
+    scaled = [float(gt[0, 1, 1]) * float(t[0, 1, 1]), float(gv[1]) * float(v[1])]
+    t = t.astype(float) / a
+    v = v.astype(float) / a
+
+    def solve(dt, dv):
+        tangent = t.copy()
+        tangent[0, 1, 1] *= 1 + dt
+        limits = v * [1, 1 + dv]
+        p = joint_parameters(tangent, np.zeros_like(t), limits, np.ones(2), xp=np)
+        return cpu.solve(p).require()[0]
+
+    np.testing.assert_allclose(y[0], solve(0, 0), rtol=2e-5)
+    h = 1e-5
+    fd = np.array(
+        [(solve(h, 0)[-1] - solve(-h, 0)[-1]), (solve(0, h)[-1] - solve(0, -h)[-1])]
+    ) / (2 * h)
+    print("velocity", case[1][0, 1, 1], case[2][1], scaled, fd)
+    np.testing.assert_allclose(scaled, fd, atol=1e-10, rtol=2e-5)
+
+
+def check_velocity_torch(backend, device, e, f):
+    import torch
+    from chronopath.torch import solve_with_status
+
+    case = velocity_case(backend, e, f)
+    t, v, a = (torch.tensor(x, device=device) for x in case[1:])
+    t.requires_grad_()
+    v.requires_grad_()
+    p = joint_parameters(t, torch.zeros_like(t), v, a, xp=torch)
+    y, ok = solve_with_status(case[0], p)
+    gt, gv = torch.autograd.grad(y[0, -1], (t, v))
+    check_velocity(case, *(x.detach().cpu().numpy() for x in (y, ok, p, gt, gv)))
+
+
+@pytest.mark.parametrize("e,f", VELOCITY_CASES)
+def test_velocity_mps(e, f):
+    import chronopath as cp
+
+    if not cp.has_metal():
+        pytest.skip("requires native Metal")
+    pytest.importorskip("torch")
+    check_velocity_torch("metal", "mps", e, f)

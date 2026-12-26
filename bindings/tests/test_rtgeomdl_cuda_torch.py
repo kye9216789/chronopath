@@ -6,6 +6,8 @@ from test_kinematics import (
     KNOTS,
     RATE,
     STEPS,
+    VELOCITY_CASES,
+    check_velocity_torch,
     check_gradients,
     check_training,
     curve_case,
@@ -127,3 +129,8 @@ def test_graph_replay():
             torch.testing.assert_close(times, step(expected_p, expected_w))
             torch.testing.assert_close(p, expected_p)
             torch.testing.assert_close(w, expected_w)
+
+
+@pytest.mark.parametrize("e,f", VELOCITY_CASES)
+def test_velocity(e, f):
+    check_velocity_torch("cuda", "cuda", e, f)

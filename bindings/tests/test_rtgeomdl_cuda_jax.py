@@ -7,6 +7,9 @@ from test_kinematics import (
     KNOTS,
     RATE,
     STEPS,
+    VELOCITY_CASES,
+    check_velocity,
+    velocity_case,
     check_gradients,
     check_training,
     curve_case,
@@ -132,3 +135,21 @@ def test_raw_rows_jax():
 
     (_, y), grad = jax.jit(jax.value_and_grad(loss, has_aux=True))(p)
     check_rows(spec, p, np.asarray(y), np.asarray(grad))
+
+
+@pytest.mark.parametrize("e,f", VELOCITY_CASES)
+def test_velocity(e, f):
+    case = velocity_case("cuda", e, f)
+    spec, t, v, a = case
+
+    def objective(t, v, a):
+        p = joint_parameters(t, jnp.zeros_like(t), v, a, xp=jnp)
+        y, ok = cj.solve_with_status(spec, p)
+        return y[0, -1], (y, ok, p)
+
+    compiled = jax.jit(jax.value_and_grad(objective, (0, 1), has_aux=True)).lower(
+        t, v, a
+    )
+    assert "callback" not in compiled.as_text().lower()
+    (_, values), grads = compiled.compile()(t, v, a)
+    check_velocity(case, *map(np.asarray, (*values, *grads)))
