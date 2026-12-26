@@ -271,6 +271,84 @@ def test_rounded_subnormal_product(dtype, exponent):
     )
 
 
+def endpoint_cases(dtype, at_end):
+    speed = 2.0 ** (-60 if dtype == np.float32 else -500)
+    unit = float(np.finfo(dtype).smallest_subnormal)
+    step = unit / speed
+    cases = [
+        (step, 2 * unit, 1.0, False),
+        (-step, -1.0, -2 * unit, False),
+        (step, 0.0, 1.0, True),
+        (-step, -1.0, 0.0, True),
+        (step, 0.0, 0.0, False),
+        (0.0, 2 * unit, 1.0, False),
+        (-0.0, -1.0, -2 * unit, False),
+        (unit, -1.0, 0.0, False),
+        (-unit, 0.0, 1.0, False),
+        (1.0, -1.0, 1.0, True),
+    ]
+    for k in (1, 2, 3):
+        cases.extend(
+            [(2 * step, k * unit, 1.0, k <= 2), (-2 * step, -1.0, -k * unit, k <= 2)]
+        )
+    q = np.ones((len(cases), 3, 1), dtype=dtype)
+    lo, hi = -5 * q, 5 * q
+    i = -1 if at_end else 0
+    q[:, i, 0], lo[:, i, 0], hi[:, i, 0], expected = zip(*cases)
+    return (q, lo, hi), speed, expected
+
+
+def endpoint_status(q, lo, hi, speed, at_end, xp, backend, solve):
+    options = {"end" if at_end else "start": speed}
+    spec, p = joint_constraints(
+        NODES,
+        q,
+        xp.zeros_like(q),
+        lo,
+        hi,
+        -10.0,
+        10.0,
+        backend=backend,
+        xp=xp,
+        **options,
+    )
+    rows = p[..., 1:].reshape((*q.shape[:-2], -1, 4))
+    return rows[..., -1 if at_end else 0, :], xp.isfinite(solve(spec, p)[..., -1])
+
+
+def check_endpoint_status(rows, ok, expected):
+    expected_rows = np.zeros_like(rows)
+    expected_rows[:, 2] = np.where(expected, -1, 1)
+    expected_rows[:, 3] = 2
+    np.testing.assert_array_equal(rows, expected_rows)
+    np.testing.assert_array_equal(ok, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_exact_endpoint_products(dtype):
+    eps = float(np.finfo(dtype).eps)
+    q = np.array(
+        [1 + eps, 1 + eps, 1 + eps, -(1 + eps), np.inf, -np.inf, np.nan, 1.0, 1.0],
+        dtype,
+    )
+    bound = 1 + 2 * eps
+    lo = np.array([0.0, bound, 0.0, -bound, -1.0, -1.0, -1.0, -np.inf, 0.0], dtype)
+    hi = np.array([bound, 2.0, bound + eps, 0.0, 1.0, 1.0, 1.0, 1.0, np.inf], dtype)
+    _, p = compile_constraints(
+        NODES,
+        velocity=(
+            np.broadcast_to(q[:, None, None], (len(q), 3, 1)),
+            lo[:, None, None],
+            hi[:, None, None],
+        ),
+        start=1 + eps,
+        xp=np,
+    )
+    np.testing.assert_array_equal(
+        p[:, 3] < 0, [False, True, True, False, False, False, False, False, False]
+    )
+
+
 def mixed_points():
     points = np.tile(POINT, (5, 1))
     points[1, 0] = 0
@@ -302,6 +380,28 @@ def check_tiny(rows, grad):
 if find_spec("torch"):
     import torch
     from chronopath.torch import solve as torch_solve, solve_with_status
+
+    @pytest.mark.parametrize(
+        "backend",
+        ["cpu"]
+        + (["metal"] if cp.has_metal() else [])
+        + (["cuda"] if torch.cuda.is_available() else []),
+    )
+    @pytest.mark.parametrize("at_end", [False, True])
+    def test_torch_endpoint_bits(backend, at_end):
+        dtype = np.float64 if backend == "cpu" else np.float32
+        fields, speed, expected = endpoint_cases(dtype, at_end)
+        device = "mps" if backend == "metal" else backend
+        args = [torch.tensor(x, device=device) for x in fields]
+        rows, ok = endpoint_status(
+            *args,
+            speed,
+            at_end,
+            torch,
+            backend,
+            lambda s, p: solve_with_status(s, p)[0],
+        )
+        check_endpoint_status(rows.cpu().numpy(), ok.cpu().numpy(), expected)
 
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
     def test_torch_isolation(dtype):
@@ -372,6 +472,23 @@ if find_spec("jax"):
         if jax.default_backend() == "gpu":
             return ["cuda"]
         return ["cpu", "metal"] if cp.has_metal() else ["cpu"]
+
+    @pytest.mark.parametrize("backend", jax_backends())
+    @pytest.mark.parametrize("at_end", [False, True])
+    def test_jax_endpoint_bits(backend, at_end):
+        with jax.enable_x64(True):
+            dtype = np.float64 if backend == "cpu" else np.float32
+            fields, speed, expected = endpoint_cases(dtype, at_end)
+
+            def evaluate(q, lo, hi):
+                return endpoint_status(
+                    q, lo, hi, speed, at_end, jnp, backend, jax_solve
+                )
+
+            args = tuple(map(jnp.asarray, fields))
+            for run in (evaluate, jax.jit(jax.vmap(evaluate))):
+                rows, ok = run(*args)
+                check_endpoint_status(np.asarray(rows), np.asarray(ok), expected)
 
     @pytest.mark.parametrize("backend", jax_backends())
     def test_failed_pullbacks(backend):
