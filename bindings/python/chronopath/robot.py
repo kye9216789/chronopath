@@ -1,6 +1,7 @@
 """Fixed-base SI trees. Joint coordinates follow parent-before-child traversal."""
 
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -33,6 +34,33 @@ def _name(value):
     return value
 
 
+def _principal_minors(a, b, c, d, e, f):
+    ab = a * b - d * d
+    det = ab * c + 2 * d * e * f - a * f * f - b * e * e
+    return a, ab, det, b, c, a * c - e * e, b * c - f * f
+
+
+def _inertia_entries(matrix):
+    return tuple(map(Fraction, matrix[[0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]]))
+
+
+def _physical_inertia(matrix):
+    a, b, c, d, e, f = _inertia_entries(matrix)
+    half_trace = (a + b + c) / 2
+    second_moments = (half_trace - a, half_trace - b, half_trace - c, -d, -e, -f)
+    return (
+        min(_principal_minors(a, b, c, d, e, f)) >= 0
+        and min(_principal_minors(*second_moments)) >= 0
+    )
+
+
+def _above_mj_minval(matrix):
+    a, b, c, d, e, f = _inertia_entries(matrix)
+    eps = Fraction(MJ_MINVAL)
+    leading = _principal_minors(a - eps, b - eps, c - eps, d, e, f)[:3]
+    return min(leading) > 0
+
+
 @dataclass(frozen=True, eq=False)
 class Link:
     """COM and inertia about the COM, both in link coordinates."""
@@ -50,11 +78,8 @@ class Link:
         matrix = _array(self.inertia, (3, 3), "inertia")
         if not np.array_equal(matrix, matrix.T):
             raise ValueError("expected symmetric inertia")
-        scale = np.max(abs(matrix))
-        if scale:
-            a, b, c = np.linalg.eigvalsh(matrix / scale)
-            if not mass or a < 0 or c > a + b + 1e-14:
-                raise ValueError("nonphysical principal moments of inertia")
+        if matrix.any() and (not mass or not _physical_inertia(matrix)):
+            raise ValueError("nonphysical principal moments of inertia")
         object.__setattr__(self, "mass", mass)
         object.__setattr__(self, "com", _array(self.com, (3,), "COM"))
         object.__setattr__(self, "inertia", matrix)
@@ -246,15 +271,18 @@ class RobotModel:
                 if {"quat", "diaginertia"} & inertial.attrib.keys():
                     raise ValueError("fullinertia requires body axes")
                 inertia = _tensor(_vec(inertial, "fullinertia", size=6), np.eye(3))
-                minimum = np.linalg.eigvalsh(inertia)[0]
+                moments = None
             else:
                 moments = _vec(inertial, "diaginertia")
-                minimum = moments.min()
                 inertia = _tensor([*moments, 0, 0, 0], _quat(inertial))
             link = Link(
                 name, _required(inertial, "mass"), _vec(inertial, "pos"), inertia
             )
-            if moving and (link.mass <= MJ_MINVAL or minimum <= MJ_MINVAL):
+            if moving and (
+                link.mass <= MJ_MINVAL
+                or (moments is not None and moments.min() <= MJ_MINVAL)
+                or not _above_mj_minval(inertia)
+            ):
                 raise ValueError(
                     f"moving body {name} requires mass and principal moments above {MJ_MINVAL}"
                 )
@@ -366,7 +394,12 @@ def _quat(node):
 
 def _tensor(values, R):
     a, b, c, d, e, f = values
-    matrix = R @ np.array([[a, d, e], [d, b, f], [e, f, c]]) @ R.T
+    source = np.array([[a, d, e], [d, b, f], [e, f, c]])
+    if np.array_equal(R, np.eye(3)):
+        return source
+    if not np.isfinite(source).all() or not _physical_inertia(source):
+        raise ValueError("nonphysical inertia in local frame")
+    matrix = R @ source @ R.T
     return np.triu(matrix) + np.triu(matrix, 1).T
 
 

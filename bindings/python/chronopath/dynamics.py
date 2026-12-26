@@ -243,12 +243,12 @@ def verify_torques(
     return TorqueReplay(tau, ratios.max(0), feasible)
 
 
-def _finite_sides(nodes, topology, params, stops):
+def _finite_sides(spans, topology, params, stops):
     """Enclose missing sides using nonnegative x and endpoint reachability."""
     caps = [0 if stop else None for stop in stops]
     linear = []
     for (i, right), (a, b, lo, hi) in zip(topology, params):
-        slope = Fraction(a) / Fraction(2 * (nodes[i + 1] - nodes[i]))
+        slope = Fraction(a) / Fraction(spans[i])
         left = -slope + (0 if right else Fraction(b))
         right_coeff = slope + (Fraction(b) if right else 0)
         linear.append((i, left, right_coeff, lo, hi))
@@ -309,6 +309,10 @@ def torque_problem(nodes, rows, *, stops=None, **options):
         or not np.isfinite(rows[..., :2]).all()
     ):
         raise ValueError("expected (nodes,dof,4) torque rows")
+    with np.errstate(over="ignore", invalid="ignore"):
+        spans = 2.0 * np.diff(nodes)
+    if not np.isfinite(spans).all():
+        raise ValueError("expected finite doubled grid spans")
     _limits(rows.shape[:-1], rows[..., 2], rows[..., 3])
     stops = _stop_mask(stops, len(nodes))
     if not (stops[0] and stops[-1]) or (stops[:-1] & stops[1:]).any():
@@ -331,5 +335,5 @@ def torque_problem(nodes, rows, *, stops=None, **options):
     )
     params = np.array(params, dtype=float).reshape(-1, 4)
     if not np.isfinite(params).all():
-        _finite_sides(nodes, topology, params, stops)
+        _finite_sides(spans, topology, params, stops)
     return spec, params.ravel()

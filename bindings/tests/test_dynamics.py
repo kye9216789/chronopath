@@ -1,4 +1,5 @@
 from dataclasses import replace
+from itertools import combinations_with_replacement
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -422,3 +423,71 @@ def test_one_sided_overflow():
     rows = np.tile([[1.0, 0, -10, 10], [0, 1.0e308, -1, np.inf]], (5, 1, 1))
     with pytest.raises(ValueError, match="one-sided bound exceeds FP64 range"):
         torque_problem(np.linspace(0, 1, 5), rows)
+
+
+def full_inertia_model(axis, moments):
+    return RobotModel.from_mjcf_string(f"""<mujoco><worldbody><body name="arm">
+    <joint name="j" axis="{axis}"/>
+    <inertial mass="2" pos="0 0 0" fullinertia="{moments}"/>
+    </body></worldbody></mujoco>""")
+
+
+@pytest.mark.parametrize(
+    "axis,moments",
+    [
+        (
+            "0.457495710997814 0.457495710997814 0.7624928516630234",
+            "34 34 18 -9 -15 -15",
+        ),
+        (
+            "0.0827605888602368 0.6620847108818944 0.7448452997421311",
+            "144.99999999999997 82 65 -8 -9 -72",
+        ),
+    ],
+)
+def test_nonpositive_full_inertia(axis, moments):
+    with pytest.raises(ValueError, match="principal moments"):
+        full_inertia_model(axis, moments)
+
+
+def test_rank_two_inertia_sweep():
+    for triple in combinations_with_replacement(range(1, 10), 3):
+        v = np.array(triple)
+        matrix = (v @ v) * np.eye(3, dtype=int) - np.outer(v, v)
+        np.testing.assert_array_equal(matrix @ v, np.zeros(3, dtype=int))
+        Link("stationary", 2, [0] * 3, matrix)
+        axis = " ".join(map(str, v / np.linalg.norm(v)))
+        entries = matrix[[0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]]
+        with pytest.raises(ValueError, match="moving body"):
+            full_inertia_model(axis, " ".join(map(str, entries)))
+
+
+def test_indefinite_link_and_urdf_before_rotation():
+    matrix = np.array([[144.99999999999997, -8, -9], [-8, 82, -72], [-9, -72, 65]])
+    with pytest.raises(ValueError, match="principal moments"):
+        Link("bad", 2, [0] * 3, matrix)
+    root = ET.fromstring(example_urdf("spatial3"))
+    tensor = root.find("link/inertial/inertia")
+    tensor.attrib.update(
+        ixx="144.99999999999997", iyy="82", izz="65", ixy="-8", ixz="-9", iyz="-72"
+    )
+    with pytest.raises(ValueError, match="local frame"):
+        RobotModel.from_urdf_string(ET.tostring(root))
+
+
+def test_full_inertia_at_threshold_and_triangle_boundary():
+    with pytest.raises(ValueError, match="moving body"):
+        full_inertia_model("1 0 0", "1e-15 1 1 0 0 0")
+    above = np.nextafter(1e-15, np.inf)
+    full_inertia_model("1 0 0", f"{above} 1 1 0 0 0")
+    Link("planar", 1, [0] * 3, np.diag([1.0, 1.0, 2.0]))
+    with pytest.raises(ValueError, match="principal moments"):
+        Link("impossible", 1, [0] * 3, np.diag([1.0, 1.0, np.nextafter(2.0, np.inf)]))
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("nodes", [[0.0, 1e308, 1.5e308], [-1e308, 1e308, 1.1e308]])
+def test_doubled_span_overflow(nodes):
+    rows = np.tile([[1.0, 0, -10, 10], [0, 0, 0, np.inf]], (3, 1, 1))
+    with pytest.raises(ValueError, match="finite doubled grid spans"):
+        torque_problem(nodes, rows)
