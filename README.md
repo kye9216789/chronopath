@@ -2,8 +2,11 @@
 
 ChronoPath computes finite-grid timing for prescribed robot paths.
 The default Rust solver uses FP64 and a log barrier with strict
-feasibility checks. Native Metal FP32 and Python integrations are
-optional. This is a local research build. No hardware safety, hard
+feasibility checks. CUDA is the primary training target. The optional
+CUDA backend runs FP32 solves and first-order products through the
+NVIDIA Driver API and runtime NVRTC compilation, with no `nvcc` build
+step. Metal and MPS are secondary targets for local verification and
+inference. This is a local research build. No hardware safety, hard
 real-time performance or bounded jerk is certified.
 
 ## Build and run locally
@@ -11,6 +14,9 @@ real-time performance or bounded jerk is certified.
 ```sh
 cargo test --locked
 cargo run --locked --example barrier
+# On Linux with the NVIDIA driver and a discoverable NVRTC shared library
+cargo test --release --locked --features cuda
+maturin build --release --locked -m bindings/Cargo.toml --features cuda
 # On a Metal-capable Mac
 cargo test --release --locked --features metal
 ```
@@ -26,17 +32,28 @@ directory. No package registry release is required.
 | Interface | Tested placement | Precision and restrictions |
 |---|---|---|
 | Rust and NumPy | CPU | FP64, strict interior required for barrier |
+| Native CUDA | RTX 4090, WSL2 Linux x86_64 | FP32, host-staged NumPy inputs and outputs |
+| PyTorch CUDA | CUDA tensors, current stream, CUDA Graph replay | FP32 resident first-order autograd, `audit=True` stages through the host |
+| JAX CUDA | CUDA PJRT, native XLA FFI | FP32 `jit`, `vmap` and first-order products |
 | Native Metal | Apple M1 Pro | FP32 Newton and products, CPU seed and replay, explicit lane errors |
-| PyTorch | eager CPU, explicit Metal via CPU or MPS tensors | FP64 CPU or FP32 Metal, device-resident MPS, first-order backward |
-| JAX | CPU arrays and CPU lowering | FP64 with x64 enabled, optional FP32 Metal through native CPU XLA FFI, first order |
+| PyTorch CPU and MPS | eager CPU, explicit Metal via CPU or MPS tensors | FP64 CPU or FP32 Metal, resident MPS without audit |
+| JAX CPU | CPU arrays and CPU lowering | FP64 with x64 enabled, optional FP32 Metal through CPU XLA FFI |
 
-Only arm64 macOS was release-tested. No CUDA, distributed transforms,
-higher derivatives or implicit device fallback. See [Phase 7](PHASE7.md)
-for historical artifact checks. [Phase 8](PHASE8.md) compares two pinned
-Metal wheels on one M1 Pro. Only eager PyTorch MPS without audit keeps
-the training loop on the accelerator. JAX arrays stay on CPU even when
-the native solver uses Metal. Physical checks and time certificates run
-on CPU.
+Select `backend="cuda"` explicitly and use FP32 CUDA arrays. Set
+`CHRONOPATH_NVRTC_PATH` to the matching shared library when needed.
+Run Torch and JAX in separate processes for the tested CUDA 13 and 12
+environments. See [Phase 9](PHASE9.md) for reproduction and crossover
+measurements, [Phase 8](PHASE8.md) for Apple results and
+[Phase 7](PHASE7.md) for historical macOS installation checks.
+
+For fixed-grid training, use rtgeomdl’s `NurbsCurveLayer` with explicit
+`dtype=torch.float32` and `device="cuda"`, or JAX `make_curve_eval_fn`,
+with `deriv_order=2`. Pass the first and second path derivatives to
+`chronopath.kinematics.joint_parameters` for a matching `rest_to_rest`
+problem. Both frameworks updated control points and weights on CUDA.
+Dynamic Torch `eval_curve_ders` incurs host transfers in rtgeomdl.
+Physical validation, refinement and time certificates remain on CPU.
+No automatic CPU fallback, higher derivatives or multi-GPU qualification.
 
 ## Read results before using a trajectory
 
@@ -122,6 +139,7 @@ use `Problem.solve_budget` with a host array, then reuse the reported
 - [Python API, devices and transform coverage](PHASE6.md)
 - [Simulation, jerk study and release checks](PHASE7.md)
 - [Paired kernel and learning workflows, device placement and CP-1–46 scorecard](PHASE8.md)
+- [CUDA workflows, accuracy and CP-1–53 scorecard](PHASE9.md)
 
 # Phase 0 research reference
 
