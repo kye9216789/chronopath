@@ -1,9 +1,10 @@
 from functools import lru_cache
+from weakref import WeakValueDictionary
 
 import torch
 
 from . import _native, has_cuda
-from ._mps import layout_data
+from ._torch_layout import layout_data
 
 
 @lru_cache(maxsize=64)
@@ -16,7 +17,16 @@ def _layout(spec, device):
     return torch.tensor(data, dtype=torch.float32, device=device), k
 
 
-_captured_layouts = {}
+_graphs = WeakValueDictionary()
+_unmanaged_layouts = {}
+
+
+def _capture_start(graph):
+    _graphs[torch.cuda.current_stream()] = graph
+
+
+if hasattr(torch.cuda.graphs, "register_graph_capture_start_hook"):
+    torch.cuda.graphs.register_graph_capture_start_hook(_capture_start)
 
 
 def _launch(backward, dims, device, state, io, p, y, mask, layout):
@@ -40,7 +50,11 @@ def _launch(backward, dims, device, state, io, p, y, mask, layout):
         buffers.append((tensor.data_ptr(), size))
     stream = torch.cuda.current_stream(device)
     if torch.cuda.is_current_stream_capturing():
-        _captured_layouts[layout.data_ptr()] = layout
+        graph = _graphs.get(stream)
+        if graph is None:
+            _unmanaged_layouts[layout.data_ptr()] = layout
+        else:
+            graph.retain_object(layout, synchronize_before_release=True)
     else:
         layout.record_stream(stream)
     _native.cuda_launch(backward, dims, buffers, stream.cuda_stream, device.index)

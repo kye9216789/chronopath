@@ -1,4 +1,5 @@
 from dataclasses import replace
+import weakref
 
 import numpy as np
 import pytest
@@ -118,6 +119,10 @@ def test_recycled(n, k, monkeypatch):
         with pytest.raises(RuntimeError, match=status):
             ct.solve(spec, p, audit=True).sum().backward()
 
+    if n == 16:
+        with pytest.raises(RuntimeError, match="failed lane"):
+            ct.solve_with_status(spec, p, audit=True)[0].sum().backward()
+
     def run():
         y, mask = ct.solve_with_status(spec, p)
         assert mask.tolist() == [True, n == 3, True]
@@ -192,15 +197,25 @@ def test_views(audit):
     spec, row = chain(12)
     raw = torch.empty((3, 7, 16, 3), device="cuda").permute(0, 2, 3, 1)
     assert raw.stride() == (336, 3, 1, 48)
-    raw.copy_(parameter(row).detach().reshape(1, 16, 3, 1))
     w = (
         torch.arange(3 * spec.outputs, device="cuda", dtype=torch.float32).reshape(
             3, -1
         )
         / 100
     )
+    component_spec, component_row = chain(4)
+    components = parameter(component_row).detach().view(1, 16, 1)
     for q in raw.unbind(2):
         assert q.stride() == (336, 3, 48)
+        q.copy_(components)
+        x = q[:, :, 3].detach().requires_grad_()
+        torch.testing.assert_close(
+            ct.solve(component_spec, x, audit=audit),
+            ct.solve(component_spec, x, audit=True),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+    raw.copy_(parameter(row).detach().reshape(1, 16, 3, 1))
     batch = raw[:, :, :, 2].view(3, -1)
     for x, seed in zip((batch, *views(batch)), (w, *views(w))):
         p = x.detach().requires_grad_()
@@ -209,7 +224,10 @@ def test_views(audit):
         (g,) = torch.autograd.grad(expected, ref, seed.resolve_neg().contiguous())
         y = ct.solve(spec, p, audit=audit)
         torch.testing.assert_close(y, expected, atol=1e-5, rtol=1e-5)
-        for alias in (p.data, torch.from_dlpack(p.detach().resolve_neg())):
+        storage_alias = torch.empty(0, device=p.device).set_(
+            p.untyped_storage(), p.storage_offset(), p.size(), p.stride()
+        )
+        for alias in (p.data, storage_alias, torch.from_dlpack(storage_alias)):
             alias[0, 3].add_(0.25)
             (got,) = torch.autograd.grad(y, p, seed, retain_graph=True)
             torch.testing.assert_close(got, g, atol=1e-5, rtol=1e-5)
@@ -293,3 +311,45 @@ def test_device_loop(monkeypatch):
     assert torch.cuda.memory_stats()["num_device_alloc"] == alloc
     assert cp.stats() == before
     assert p.grad.isfinite().all() and not torch.equal(p, initial)
+
+
+def test_graph_layout_lifetime():
+    spec, row = chain(8)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream), torch.inference_mode():
+        p = parameter(row)
+        expected = ct.solve(spec, p)
+        ref = weakref.ref(ct._cuda._layout(spec, p.device)[0])
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            actual = ct.solve(spec, p)
+        ct._cuda._layout.cache_clear()
+        assert ref() is not None
+        graph.replay()
+        assert torch.equal(actual, expected)
+        graph.reset()
+        if hasattr(torch.cuda.graphs, "register_graph_capture_start_hook"):
+            assert ref() is None
+
+
+def test_buffer_contract(monkeypatch):
+    spec, row = chain(2)
+    p = parameter(row)
+    launch = cp._native.cuda_launch
+
+    def check(backward, dims, buffers, stream, ordinal):
+        assert stream == torch.cuda.current_stream().cuda_stream
+        for address, size in [
+            (0, buffers[0][1]),
+            (buffers[0][0] + 1, buffers[0][1]),
+            (buffers[0][0], buffers[0][1] - 1),
+        ]:
+            with pytest.raises(ValueError, match="buffer"):
+                launch(backward, dims, [(address, size), *buffers[1:]], stream, ordinal)
+        with pytest.raises(ValueError, match="device"):
+            launch(backward, dims, buffers, stream, ordinal + 1)
+        launch(backward, dims, buffers, stream, ordinal)
+
+    monkeypatch.setattr(cp._native, "cuda_launch", check)
+    ct.solve(spec, p).sum().backward()
+    assert p.grad.isfinite().all()

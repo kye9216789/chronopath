@@ -567,6 +567,9 @@ mod _native {
             k.max(n + 4)
         };
         let lanes = |size: u32| u64::from(batch) * u64::from(size);
+        if lanes(stride + 1 + 3 * n + 4 * m) > 1 << 26 {
+            return Err(PyValueError::new_err("CUDA allocation limit exceeded"));
+        }
         let sizes = [
             lanes(stride),
             lanes(width),
