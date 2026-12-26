@@ -25,8 +25,8 @@ def problem(right, grid=(0, 0.5, 1, 1.5)):
     )
 
 
-# Decimal(190) stationary solutions for represented inputs. See PHASE5
-# for the equations. Mirror by reversing the states and negating b.
+# Decimal(190) stationary solutions for represented inputs.
+# Mirror by reversing the states and negating b.
 @pytest.mark.parametrize("right", [False, True])
 @pytest.mark.parametrize(
     "small,large,b,x,axis,joint",
@@ -84,7 +84,7 @@ def test_rounded_reciprocal_seed():
 
 
 # Decimal(210), original binary64 grid and represented FP32 rows. The CPU
-# JVP loses the residual in the last case (CP-39). See PHASE5 for replay.
+# JVP loses the residual in the last case (CP-39).
 @pytest.mark.parametrize("right", [False, True])
 @pytest.mark.parametrize(
     "e,h,joint,axis",

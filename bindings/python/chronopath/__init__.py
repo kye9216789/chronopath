@@ -1,4 +1,4 @@
-"""Host arrays for fixed-grid ChronoPath. See PHASE6.md for the layout."""
+"""Host arrays for fixed-grid ChronoPath."""
 from dataclasses import dataclass
 from numbers import Real
 import numpy as np
