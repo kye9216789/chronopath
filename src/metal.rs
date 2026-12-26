@@ -9,6 +9,7 @@ pub enum Error {
     Numerical,
     IllConditioned,
     Stalled,
+    PrecisionLimit,
     IterationLimit,
     Audit,
 }

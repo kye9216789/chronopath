@@ -94,8 +94,18 @@ def test_metal():
     hard=cp.Problem(tuple(np.linspace(0,1,n+1)),('stop',)+('free',)*(n-1)+('stop',),
                     tuple((i,False) for i in range(n)),1e-6,'metal')
     a=np.tile(p,n//2)
-    assert hard.solve(a).status == ('Stalled',)
-    assert hard.jvp(a,a).status == ('Stalled',)
+    result = hard.solve(a, budget=.04)
+    assert result.status == ("PrecisionLimit",)
+    assert result.budget == ("Met",)
+    assert result.diagnostics[0]["mu_used"] == hard.mu
+    assert result.diagnostics[0]["device_residual"] > 4e-5
+    assert result.diagnostics[0]["iterations"] < 50
+    assert 0 < result.values[-1] - 2 < result.diagnostics[0]["total"]
+    with pytest.raises(RuntimeError, match="PrecisionLimit"):
+        result.require()
+    for product in (hard.jvp(a, a), hard.vjp(a, np.ones(hard.outputs, 'f'))):
+        assert product.status == ("PrecisionLimit",)
+        assert np.isnan(product.values).all()
 
 
 @pytest.mark.skipif(not cp.has_metal(), reason="Metal wheel required")

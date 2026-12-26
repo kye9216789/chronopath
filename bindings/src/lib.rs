@@ -23,6 +23,25 @@ fn failed(e: impl std::fmt::Debug) -> Lane {
     )
 }
 
+fn budget_info(diag: &mut BTreeMap<String, f64>, budget: Option<Budget>) -> &'static str {
+    if let Some(Budget::Met(gap) | Budget::BoundExceeded(gap)) = budget {
+        for (key, value) in [
+            ("barrier", gap.barrier),
+            ("finite_iteration", gap.finite_iteration),
+            ("roundoff", gap.roundoff),
+            ("total", gap.total),
+        ] {
+            diag.insert(key.into(), value);
+        }
+    }
+    match budget {
+        Some(Budget::Met(_)) => "Met",
+        Some(Budget::BoundExceeded(_)) => "BoundExceeded",
+        Some(Budget::Unverified) => "Unverified",
+        None => "Unrequested",
+    }
+}
+
 struct Layout {
     nodes: Vec<f64>,
     kinds: Vec<u8>,
@@ -113,25 +132,8 @@ impl Layout {
             if let Some(v) = p.min_slack {
                 diag.insert("min_slack".into(), v);
             }
-            let mut budget = "Unrequested";
-            if let Some(t) = target {
-                let result = g.assess(&p, t);
-                budget = match result {
-                    Budget::Met(_) => "Met",
-                    Budget::BoundExceeded(_) => "BoundExceeded",
-                    Budget::Unverified => "Unverified",
-                };
-                if let Budget::Met(gap) | Budget::BoundExceeded(gap) = result {
-                    for (k, v) in [
-                        ("barrier", gap.barrier),
-                        ("finite_iteration", gap.finite_iteration),
-                        ("roundoff", gap.roundoff),
-                        ("total", gap.total),
-                    ] {
-                        diag.insert(k.into(), v);
-                    }
-                }
-            }
+            diag.insert("mu_used".into(), p.mu);
+            let budget = budget_info(&mut diag, target.map(|t| g.assess(&p, t)));
             return (
                 format!("{:?}", p.status),
                 self.forward(&p.x, p.seconds),
@@ -166,6 +168,8 @@ fn device(
     mu: f64,
     mode: u8,
     args: &[Vec<f64>],
+    target: Option<f64>,
+    scale_mu: bool,
 ) -> PyResult<Vec<Lane>> {
     use chronopath::metal::Metal;
     let err = |e| PyRuntimeError::new_err(format!("Metal {e:?}"));
@@ -183,7 +187,15 @@ fn device(
         return Ok(out);
     }
     let inputs: Vec<_> = grids.drain(..).flatten().collect();
-    let batch = gpu.solve(&inputs, &vec![mu; inputs.len()]).map_err(err)?;
+    let (batch, budgets) = if let Some(t) = target.filter(|_| scale_mu) {
+        let (b, audit) = gpu.solve_budget(&inputs, t).map_err(err)?;
+        (b, Some(audit))
+    } else {
+        (
+            gpu.solve(&inputs, &vec![mu; inputs.len()]).map_err(err)?,
+            None,
+        )
+    };
     let products = match mode {
         1 => Some(
             batch
@@ -211,28 +223,36 @@ fn device(
         _ => None,
     };
     for (k, &i) in valid.iter().enumerate() {
-        out[i] = match &batch.results()[k] {
-            Err(e) => failed(e),
-            Ok(p) => {
-                let diag = BTreeMap::from([
-                    ("iterations".into(), p.iterations as f64),
-                    ("scaled_residual".into(), p.residual),
-                    ("device_residual".into(), p.device_residual),
-                ]);
-                match &products {
-                    None => (
-                        "Converged".into(),
-                        l.forward(&p.x, p.seconds),
-                        diag,
-                        "Unrequested".into(),
-                    ),
-                    Some(values) => match &values[k] {
-                        Ok(v) => ("Ok".into(), v.clone(), diag, "Unrequested".into()),
-                        Err(e) => failed(e),
-                    },
-                }
+        let Some(p) = batch.profile(k) else {
+            out[i] = failed(batch.results()[k].as_ref().unwrap_err());
+            continue;
+        };
+        let mut diag = BTreeMap::from([
+            ("iterations".into(), p.iterations as f64),
+            ("mu_used".into(), p.mu),
+            ("device_mu".into(), f64::from(p.mu as f32)),
+            ("scaled_residual".into(), p.residual),
+            ("device_residual".into(), p.device_residual),
+        ]);
+        out[i] = match &products {
+            None => {
+                let audit = target.map(|t| {
+                    budgets
+                        .as_ref()
+                        .map_or_else(|| p.assess(&inputs[k], t), |b| b[k])
+                });
+                let flag = budget_info(&mut diag, audit);
+                let status = match &batch.results()[k] {
+                    Ok(_) => "Converged".into(),
+                    Err(e) => format!("{e:?}"),
+                };
+                (status, l.forward(&p.x, p.seconds), diag, flag.into())
             }
-        }
+            Some(values) => match &values[k] {
+                Ok(v) => ("Ok".into(), v.clone(), diag, "Unrequested".into()),
+                Err(e) => failed(e),
+            },
+        };
     }
     Ok(out)
 }
@@ -256,6 +276,7 @@ mod _native {
         args: Vec<Vec<f64>>,
         metal: bool,
         target: Option<f64>,
+        scale_mu: bool,
     ) -> PyResult<Vec<Lane>> {
         let moving: Vec<_> = kinds
             .iter()
@@ -291,14 +312,19 @@ mod _native {
             max_iterations: options.2,
         };
         let grids: Vec<_> = params.iter().map(|p| l.build(p)).collect();
+        if (scale_mu && target.is_none())
+            || target.is_some_and(|t| {
+                mode != 0 || !t.is_finite() || t <= 0. || (scale_mu && !t.is_normal())
+            })
+        {
+            return Err(PyValueError::new_err("invalid solve budget"));
+        }
         if metal {
-            if target.is_some() || options.1 != 1e-9 || options.2 != 100 {
-                return Err(PyValueError::new_err(
-                    "Metal uses fixed solver settings and has no time budget audit",
-                ));
+            if options.1 != 1e-9 || options.2 != 100 {
+                return Err(PyValueError::new_err("Metal uses fixed solver settings"));
             }
             #[cfg(all(feature = "metal", target_os = "macos"))]
-            return device(&l, grids, op.mu, mode, &args);
+            return device(&l, grids, op.mu, mode, &args, target, scale_mu);
             #[cfg(not(all(feature = "metal", target_os = "macos")))]
             return Err(PyRuntimeError::new_err("Metal not compiled"));
         }
@@ -306,7 +332,16 @@ mod _native {
             .into_iter()
             .zip(args)
             .map(|(g, a)| match g {
-                Ok(g) => l.cpu(&g, op, mode, &a, target),
+                Ok(g) => {
+                    let mut options = op;
+                    if let Some(t) = target.filter(|_| scale_mu) {
+                        options.mu = match g.budget_mu(t) {
+                            Ok(mu) => mu,
+                            Err(e) => return failed(e),
+                        };
+                    }
+                    l.cpu(&g, options, mode, &a, target)
+                }
                 Err(e) => failed(e),
             })
             .collect())

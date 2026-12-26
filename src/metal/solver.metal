@@ -17,6 +17,16 @@ float value(device Row& r,device Node *v,bool trial){
     if(endpoints(r))return fma(r.left_d,x,r.right_d*y);
     return fma(r.a,(y-x)/v[i].span,r.b*((uint(r.endpoint)&1)?y:x));
 }
+float2 slacks(device Row& r,device Node *v,bool trial){
+    if(r.b!=0){
+        float y=value(r,v,trial);
+        return float2(y-r.lo,r.hi-y);
+    }
+    uint i=uint(r.endpoint)>>1;
+    float slope=trial ? (v[i+1].trial-v[i].trial)/v[i].span
+                      : (v[i+1].x-v[i].x)/v[i].span;
+    return float2(fma(r.a,slope,-r.lo),fma(-r.a,slope,r.hi));
+}
 bool valid_slacks(float l,float h){
     return l>0 && h>0 && isfinite(l) && isfinite(h);
 }
@@ -107,16 +117,8 @@ bool assemble(device Node *v,device Row *rows,uint n,uint m,float mu,thread floa
     }
     for(uint j=0;j<m;j++){
         device Row &r=rows[j]; uint i=(uint(r.endpoint)>>1);
-        float y=value(r,v,product),l=y-r.lo,h=r.hi-y;
-        // A separately rounded product can move a narrow slack by
-        // many ulps even when x is accurate. Fuse the bound subtraction
-        // on acceleration-only rows, including nonbinary row scales.
-        if(r.b==0){
-            float slope=product ? (v[i+1].trial-v[i].trial)/v[i].span
-                                : (v[i+1].x-v[i].x)/v[i].span;
-            l=fma(r.a,slope,-r.lo);
-            h=fma(-r.a,slope,r.hi);
-        }
+        float2 bounds=slacks(r,v,product);
+        float l=bounds.x,h=bounds.y;
         if(product){
             float2 dx=float2(v[i].step,v[i+1].step);
             float shift=dot(float2(r.left_d,r.right_d),dx);
@@ -128,7 +130,7 @@ bool assemble(device Node *v,device Row *rows,uint n,uint m,float mu,thread floa
             // polished numerator if the quotient exceeds the ALU range.
             bool deferred=r.a==0 && (!isfinite(a) || (a==0 && delta!=0));
             float b=v[i+(uint(r.endpoint)&1)].x;
-            float gap=reciprocal_gap(r,y+shift,l,h,deferred?0:a,b,v,i);
+            float gap=reciprocal_gap(r,value(r,v,true)+shift,l,h,deferred?0:a,b,v,i);
             if(!isfinite(gap) || !isfinite(delta) || (!deferred && !isfinite(a)))return false;
             // Scale is a positive power of two. Its sign marks a saved
             // numerator and forces the extended product path.
@@ -192,11 +194,12 @@ bool search(device Node *v,device Row *rows,uint n,uint m,float mu,float alpha){
     }
     for(uint j=0;j<m;j++){
         device Row &r=rows[j];
-        float y=value(r,v,true),x=value(r,v,false);
-        if(!valid_slacks(y-r.lo,r.hi-y))return false;
+        float2 next=slacks(r,v,true);
+        if(!valid_slacks(next.x,next.y))return false;
+        float2 current=slacks(r,v,false);
         uint i=(uint(r.endpoint)>>1);
         float d=r.left_d*(v[i].trial-v[i].x)+r.right_d*(v[i+1].trial-v[i+1].x);
-        change-=mu*(log_delta(d/(x-r.lo))+log_delta(-d/(r.hi-x)));
+        change-=mu*(log_delta(d/current.x)+log_delta(-d/current.y));
     }
     return slope<0 && isfinite(change) && change<=1e-4f*slope;
 }
@@ -219,8 +222,8 @@ bool ordinary_factors(device Node *v,device ProductRow *rows,uint n,uint m,float
     return fast;
 }
 
-bool local_step(device Node *v,uint n){
-    for(uint i=0;i<n;i++)if(!(abs(v[i].step)<=0x1p-12f*v[i].x))return false;
+bool local_step(device Node *v,uint n,float tolerance=0x1p-12f){
+    for(uint i=0;i<n;i++)if(!(abs(v[i].step)<=tolerance*v[i].x))return false;
     return true;
 }
 
@@ -229,10 +232,11 @@ kernel void forward(device float *state [[buffer(0)]],device float *output [[buf
     device float *s=state+lane*p.stride,*out=output+lane*p.width;
     out[0]=1;
     if(s[0]<=0)return;
-    uint n=p.n,m=uint(s[1]);float mu=s[0];
+    uint n=p.n,m=uint(s[1]);float target=s[0],mu=target<1e-3f?min(target*16384,0.02f):target;
     device Node *v=(device Node *)(s+2);
     device Row *rows=(device Row *)(v+n);
-    for(uint it=0;it<=80;it++){
+    for(uint it=0;it<=80;){
+        if(it==80)mu=target;
         float t;
         if(!assemble(v,rows,n,m,mu,t,false)||!factor(v,n)){out[0]=2;return;}
         float res=0;
@@ -240,6 +244,10 @@ kernel void forward(device float *state [[buffer(0)]],device float *output [[buf
             if(!isfinite(v[i].g)||!isfinite(v[i].scale)){out[0]=2;return;}
             if(!v[i].fixed)res=max(res,abs(v[i].g)/v[i].scale);
             v[i].step=-v[i].g;
+        }
+        if(mu>target && res<=0.05f){
+            mu=max(target,mu*0.125f);
+            continue;
         }
         if(res<=4e-5f){
             out[0]=0;out[1]=t;out[2]=res;out[3]=float(it);
@@ -263,11 +271,23 @@ kernel void forward(device float *state [[buffer(0)]],device float *output [[buf
             return;
         }
         solve(v,n);
+        if(it==80)break;
         float alpha=1;bool accepted=false;
         for(uint k=0;k<28;k++,alpha*=0.5f){
             if(search(v,rows,n,m,mu,alpha)){accepted=true;break;}
+            if(k==1 && local_step(v,n,FLT_EPSILON))break;
         }
-        if(!accepted){out[0]=3;return;}
+        if(!accepted){
+            if(mu>target){mu=target;continue;}
+            for(uint i=0;i<n;i++){
+                if(!isfinite(v[i].step)){out[0]=2;return;}
+                if(abs(v[i].step)>FLT_EPSILON*v[i].x){out[0]=3;return;}
+            }
+            out[0]=5;out[1]=t;out[2]=res;out[3]=float(it);
+            for(uint i=0;i<n;i++)out[4+i]=v[i].x;
+            return;
+        }
+        it++;
         for(uint i=0;i<n;i++)v[i].x=v[i].trial;
     }
     out[0]=4;

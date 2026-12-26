@@ -72,7 +72,7 @@ class Problem:
     def outputs(self):
         return 2*len(self.nodes)
 
-    def _run(self, p, mode, arg=None, budget=None):
+    def _run(self, p, mode, arg=None, budget=None, scale_mu=False):
         def array(a, width):
             if not isinstance(a, np.ndarray) or a.dtype != self.dtype:
                 raise TypeError(f"expected host numpy {self.dtype}")
@@ -90,7 +90,7 @@ class Problem:
                             for k in self.kinds), self.rows, a.tolist(),
                             (self.mu, self.tolerance, self.iterations), mode,
                             v.tolist() if mode else [[] for _ in a],
-                            self.backend == "metal", budget)
+                            self.backend == "metal", budget, scale_mu)
         values = np.full((len(a), self.inputs if mode == 2 else self.outputs),
                          np.nan, dtype=self.dtype)
         statuses, diagnostics, budgets = [], [], []
@@ -107,7 +107,17 @@ class Problem:
                       tuple(statuses), tuple(diagnostics), tuple(budgets))
 
     def solve(self, p, *, budget=None):
+        """Solve at fixed mu and optionally audit the time gap in seconds."""
         return self._run(p, 0, budget=budget)
+
+    def solve_budget(self, p, *, target):
+        """Choose mu per lane and audit a target time gap in seconds.
+
+        Check budget for certification independently of solver status. PrecisionLimit
+        retains a finite profile but cannot supply derivatives. For fixed-mu products
+        use a Problem with the lane's reported mu_used.
+        """
+        return self._run(p, 0, budget=target, scale_mu=True)
 
     def jvp(self, p, direction):
         return self._run(p, 1, direction)

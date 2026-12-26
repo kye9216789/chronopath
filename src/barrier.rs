@@ -394,13 +394,24 @@ impl Grid {
         {
             return Err(Failure::Unbounded);
         }
-        let solver = Newton::new(&problem, options.mu)?;
+        let mut solver = Newton::new(&problem, options.mu)?;
+        if options.mu < 1e-3 && options.max_iterations > 0 {
+            solver.mu = (options.mu * 16384.).min(0.02);
+        }
         let mut s = solver.slacks(&x).ok_or(Failure::Numerical)?;
         let (mut max_condition, mut max_linear_residual) = (0f64, 0f64);
         let mut backtracks = 0;
-        for iterations in 0..=options.max_iterations {
+        let mut iterations = 0;
+        loop {
+            if iterations == options.max_iterations {
+                solver.mu = options.mu;
+            }
             let h = solver.system(&x, &s)?;
             let (residual_inf, scaled_residual) = h.residual();
+            if solver.mu > options.mu && scaled_residual <= options.tolerance.max(0.05) {
+                solver.mu = (solver.mu * 0.125).max(options.mu);
+                continue;
+            }
             let status = if scaled_residual <= options.tolerance {
                 Status::Converged
             } else if iterations == options.max_iterations {
@@ -437,6 +448,11 @@ impl Grid {
                     backtracks += 1;
                 }
                 if accepted {
+                    iterations += 1;
+                    continue;
+                }
+                if solver.mu > options.mu {
+                    solver.mu = options.mu;
                     continue;
                 }
                 Status::Stalled
@@ -456,15 +472,14 @@ impl Grid {
                 max_linear_residual,
             });
         }
-        unreachable!()
     }
 }
 
 /// Re-evaluate the FP64 gradient at the supplied export for a separate audit.
-pub(crate) fn audit_gradient(problem: &Problem<'_>, p: &Solution) -> Option<Vec<f64>> {
-    let solver = Newton::new(problem, p.mu).ok()?;
-    let s = solver.slacks(&p.x)?;
-    Some(solver.system(&p.x, &s).ok()?.g)
+pub(crate) fn audit_gradient(problem: &Problem<'_>, x: &[f64], mu: f64) -> Option<Vec<f64>> {
+    let solver = Newton::new(problem, mu).ok()?;
+    let s = solver.slacks(x)?;
+    Some(solver.system(x, &s).ok()?.g)
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]

@@ -50,25 +50,23 @@ fn speed(x: f64) -> Option<[Q; 2]> {
 }
 
 impl Problem<'_> {
-    fn gap(&self, p: &Solution) -> Option<Gap> {
-        let x = &p.x;
+    fn gap(&self, x: &[f64], mu: f64, elapsed: f64) -> Option<Gap> {
         if x.len() != self.grid.fixed.len()
-            || self.m != p.inequalities
-            || !p.mu.is_normal()
-            || p.mu <= 0.
-            || !p.seconds.is_finite()
-            || p.seconds <= 0.
+            || !mu.is_normal()
+            || mu <= 0.
+            || !elapsed.is_finite()
+            || elapsed <= 0.
             || x.iter()
                 .zip(&self.grid.fixed)
                 .any(|(&v, f)| !v.is_finite() || f.map_or(v <= 0., |t| v != t))
         {
             return None;
         }
-        let g = audit_gradient(self, p)?;
+        let g = audit_gradient(self, x, mu)?;
         let (left, _, _) = self.ranges(0).ok()?;
         let (right, _, _) = self.ranges(1).ok()?;
         let mut grad = vec![[Q::zero(), Q::zero()]; x.len()];
-        let mu = q(p.mu);
+        let mu = q(mu);
         let mut time = [0., 0.];
         for (i, rows) in self.stages.iter().enumerate() {
             let v = [speed(x[i])?, speed(x[i + 1])?];
@@ -103,9 +101,9 @@ impl Problem<'_> {
             }
         }
         let mut roundoff = directed(
-            (q(p.seconds) - q(time[0]))
+            (q(elapsed) - q(time[0]))
                 .abs()
-                .max((q(time[1]) - q(p.seconds)).abs()),
+                .max((q(time[1]) - q(elapsed)).abs()),
             true,
         )?;
         let mut finite_iteration = 0.;
@@ -140,10 +138,24 @@ impl Problem<'_> {
 impl Grid {
     /// Audit does not trust a stored residual, convergence flag or slack.
     pub fn assess(&self, p: &Solution, seconds: f64) -> Budget {
+        self.assess_export(&p.x, p.seconds, p.mu, Some(p.inequalities), seconds)
+    }
+    pub(crate) fn assess_export(
+        &self,
+        x: &[f64],
+        elapsed: f64,
+        mu: f64,
+        count: Option<usize>,
+        seconds: f64,
+    ) -> Budget {
         if !seconds.is_finite() || seconds < 0. {
             return Budget::Unverified;
         }
-        match Problem::new(self).ok().and_then(|model| model.gap(p)) {
+        match Problem::new(self)
+            .ok()
+            .filter(|model| count.is_none_or(|m| model.m == m))
+            .and_then(|model| model.gap(x, mu, elapsed))
+        {
             Some(g) if g.total <= seconds => Budget::Met(g),
             Some(g) => Budget::BoundExceeded(g),
             None => Budget::Unverified,
@@ -155,6 +167,16 @@ impl Grid {
         seconds: f64,
         iterations: usize,
     ) -> Result<(Solution, Budget), Failure> {
+        let mu = self.budget_mu(seconds)?;
+        let p = self.barrier(Options {
+            mu,
+            max_iterations: iterations,
+            ..Options::default()
+        })?;
+        let budget = self.assess(&p, seconds);
+        Ok((p, budget))
+    }
+    pub fn budget_mu(&self, seconds: f64) -> Result<f64, Failure> {
         if !seconds.is_normal() || seconds <= 0. {
             return Err(Failure::InvalidOptions);
         }
@@ -164,12 +186,9 @@ impl Grid {
         } else {
             seconds / (2. * m as f64)
         };
-        let p = self.barrier(Options {
-            mu,
-            max_iterations: iterations,
-            ..Options::default()
-        })?;
-        let budget = self.assess(&p, seconds);
-        Ok((p, budget))
+        if !mu.is_normal() {
+            return Err(Failure::InvalidOptions);
+        }
+        Ok(mu)
     }
 }

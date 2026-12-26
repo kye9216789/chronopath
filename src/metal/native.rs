@@ -1,6 +1,7 @@
 use super::Error;
 use crate::{
     barrier::replay_gpu,
+    budget::Budget,
     grid::{Endpoint, Grid},
     interior::Problem,
 };
@@ -41,6 +42,7 @@ pub struct Metal {
 }
 #[derive(Debug)]
 pub struct Forward {
+    pub mu: f64,
     pub x: Vec<f64>,
     pub seconds: f64,
     pub iterations: usize,
@@ -62,9 +64,22 @@ pub struct Batch<'a> {
     inexact: Vec<Vec<(usize, f64)>>,
     state: Handle,
     results: Vec<Result<Forward, Error>>,
+    limited: std::collections::BTreeMap<usize, Forward>,
     pub timing: Timing,
 }
+impl Forward {
+    pub fn assess(&self, grid: &Grid, target: f64) -> Budget {
+        grid.assess_export(&self.x, self.seconds, self.mu, None, target)
+    }
+}
 impl Batch<'_> {
+    pub fn profile(&self, lane: usize) -> Option<&Forward> {
+        self.results
+            .get(lane)?
+            .as_ref()
+            .ok()
+            .or_else(|| self.limited.get(&lane))
+    }
     pub fn results(&self) -> &[Result<Forward, Error>] {
         &self.results
     }
@@ -230,6 +245,30 @@ impl Metal {
             Err(Error::Dispatch)
         }
     }
+    pub fn solve_budget<'a>(
+        &'a self,
+        grids: &[Grid],
+        target: f64,
+    ) -> Result<(Batch<'a>, Vec<Budget>), Error> {
+        if !target.is_normal() || target <= 0. {
+            return Err(Error::Unsupported);
+        }
+        let mus: Vec<_> = grids
+            .iter()
+            .map(|g| g.budget_mu(target).unwrap_or(0.))
+            .collect();
+        let batch = self.solve(grids, &mus)?;
+        let budgets = grids
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                batch
+                    .profile(i)
+                    .map_or(Budget::Unverified, |p| p.assess(g, target))
+            })
+            .collect();
+        Ok((batch, budgets))
+    }
     /// Equal node counts, one positive barrier parameter per lane.
     pub fn solve<'a>(&'a self, grids: &[Grid], mus: &[f64]) -> Result<Batch<'a>, Error> {
         let batch = grids.len();
@@ -278,12 +317,13 @@ impl Metal {
             [batch as u32, n as u32, stride as u32, width as u32],
             &mut io,
         )?;
+        let mut limited = std::collections::BTreeMap::new();
         let results = io
             .chunks_exact(width)
             .enumerate()
             .map(|(i, y)| {
                 match y[0] {
-                    0. => {}
+                    0. | 5. => {}
                     1. => return Err(Error::Unsupported),
                     3. => return Err(Error::Stalled),
                     4. => return Err(Error::IterationLimit),
@@ -292,19 +332,26 @@ impl Metal {
                 let x: Vec<_> = y[4..].iter().map(|&x| x as f64).collect();
                 let (t, residual) = replay_gpu(&grids[i], &x, mus[i]).ok_or(Error::Audit)?;
                 let seconds = y[1] as f64;
-                if residual > 1e-4
+                if (y[0] == 0. && residual > 1e-4)
                     || !seconds.is_finite()
                     || (seconds - t).abs() > 2. * n as f64 * f32::EPSILON as f64 * t
                 {
                     return Err(Error::Audit);
                 }
-                Ok(Forward {
+                let profile = Forward {
+                    mu: mus[i],
                     x,
                     seconds,
                     iterations: y[3] as usize,
                     device_residual: y[2] as f64,
                     residual,
-                })
+                };
+                if y[0] == 5. {
+                    limited.insert(i, profile);
+                    Err(Error::PrecisionLimit)
+                } else {
+                    Ok(profile)
+                }
             })
             .collect();
         let readback = size_of_val(io.as_slice());
@@ -316,6 +363,7 @@ impl Metal {
             counts: input.chunks_exact(stride).map(|s| s[1] as usize).collect(),
             state,
             results,
+            limited,
             timing: Timing {
                 device_seconds,
                 upload,
