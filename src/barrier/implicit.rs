@@ -4,7 +4,7 @@ mod wide;
 use crate::grid::q;
 use wide::{Wide, export};
 
-const CANCELLATION_BITS: i64 = 8;
+use crate::{grid::Endpoint, interior::CANCELLATION_BITS};
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
@@ -109,6 +109,8 @@ fn checked(v: f64) -> Result<f64, Error> {
 pub struct Solved {
     grid: Grid,
     solution: Solution,
+    system: System,
+    factor: std::sync::OnceLock<Result<Equilibrated, Failure>>,
 }
 
 impl Solved {
@@ -120,34 +122,42 @@ impl Solved {
     }
 
     pub fn linearize(&self) -> Result<OwnedLinearization, Error> {
-        self.grid.linearize_solution(self.solution.clone())
+        self.grid.linearize_solution(self.solution.clone(), || {
+            self.factor
+                .get_or_init(|| Equilibrated::new(&self.system))
+                .clone()
+        })
     }
 }
 
 impl Grid {
     pub fn prepare(self, options: Options) -> Result<Solved, Failure> {
-        let solution = self.barrier(options)?;
+        let (solution, system) = self.solve_system(options)?;
         Ok(Solved {
             grid: self,
             solution,
+            system,
+            factor: Default::default(),
         })
     }
 
     pub fn linearize(&self, options: Options) -> Result<Linearization<'_>, Error> {
-        self.linearize_solution(self.barrier(options)?)
+        let (solution, system) = self.solve_system(options)?;
+        self.linearize_solution(solution, || Equilibrated::new(&system))
     }
 
-    fn linearize_solution(&self, p: Solution) -> Result<OwnedLinearization, Error> {
+    fn linearize_solution(
+        &self,
+        p: Solution,
+        factor: impl FnOnce() -> Result<Equilibrated, Failure>,
+    ) -> Result<OwnedLinearization, Error> {
         if p.scaled_residual > Options::default().tolerance && p.status == Status::Converged {
             return Err(Error::InsufficientAccuracy);
         }
         if p.status != Status::Converged {
             return Err(Error::NotConverged(p.status));
         }
-        let model = Problem::new(self).map_err(Failure::from)?;
-        let newton = Newton::new(&model, p.mu)?;
-        let s = newton.slacks(&p.x).ok_or(Error::Domain)?;
-        let h = Equilibrated::new(&newton.system(&p.x, &s)?)?;
+        let h = factor()?;
         let mut time = vec![0.; p.x.len()];
         let mut cross = vec![[0.; 2]; self.spans.len()];
         let mut blocks = Vec::new();
@@ -173,61 +183,19 @@ impl Grid {
                     Endpoint::Left => 0,
                     Endpoint::Right => 1,
                 };
-                let u = (q(x[1]) - q(x[0])) / q(span);
-                let y = q(r.row.a) * &u + q(r.row.b) * q(x[at]);
-                let l = &y - q(r.bounds().lower);
-                let t = q(r.bounds().upper) - &y;
-                let actual = r.value(x[0], x[1]).map_err(|_| Error::Range)?;
-                for (exact, fp) in [
-                    (&l, actual - r.bounds().lower),
-                    (&t, r.bounds().upper - actual),
-                ] {
-                    if !fp.is_normal()
-                        || fp <= 0.
-                        || number(exact).map_err(|_| Error::Range)? <= 0.
-                        || (number(exact).map_err(|_| Error::Range)? / fp - 1.).abs()
-                            > f64::EPSILON.sqrt()
-                    {
-                        return Err(Error::Domain);
-                    }
-                }
-                let da = [-q(1.) / q(span), q(1.) / q(span)];
-                let db = [q((at == 0) as u8 as f64), q((at == 1) as u8 as f64)];
-                let c = [0, 1].map(|k| q(r.row.a) * &da[k] + q(r.row.b) * &db[k]);
-                let w = q(p.mu) / &t - q(p.mu) / &l;
-                let low = q(p.mu) / &l / &l;
-                let high = q(p.mu) / &t / &t;
-                let curvature = &low + &high;
-                let mut mixed = [[0.; 4]; 2];
-                let mut opposite = None;
-                for k in 0..2 {
-                    if self.fixed[i + k].is_some() {
-                        continue;
-                    }
-                    let a = &curvature * &c[k];
-                    let entries = [
-                        &a * &u + &w * &da[k],
-                        &a * q(x[at]) + &w * &db[k],
-                        -&low * &c[k],
-                        -&high * &c[k],
-                    ];
-                    for (out, value) in mixed[k].iter_mut().zip(entries) {
-                        *out = number(&value).map_err(|_| Error::Range)?;
-                    }
-                    if k != at {
-                        let signed_span = if at == 1 { span } else { -span };
-                        let state = Wide::of(mixed[k][1]);
-                        let difference = Wide::of(mixed[k][0]) * signed_span - state;
-                        if difference.loses_bits(state, CANCELLATION_BITS - 2) {
-                            opposite = number(&(-&a * q(x[k]) - &w)).ok();
-                        }
-                    }
-                    if self.fixed[i + 1 - k].is_some_and(|z| z > 0.) {
-                        cross[i][k] = checked(
-                            cross[i][k] + number(&(&a * &c[1 - k])).map_err(|_| Error::Range)?,
-                        )?;
-                    }
-                }
+                let point = RowPoint {
+                    r: *r,
+                    at,
+                    span,
+                    x,
+                    mu: p.mu,
+                    fixed: [self.fixed[i], self.fixed[i + 1]],
+                };
+                let (mixed, opposite) = if let Some(mixed) = point.fast(&mut cross[i]) {
+                    (mixed, None)
+                } else {
+                    point.exact(&mut cross[i])?
+                };
                 blocks.push(Block {
                     row: r.row,
                     i,
@@ -246,6 +214,171 @@ impl Grid {
             cross,
             time,
         })
+    }
+}
+
+type Mixed = [[f64; 4]; 2];
+#[derive(Clone, Copy)]
+struct RowPoint {
+    r: Adjacent,
+    at: usize,
+    span: f64,
+    x: [f64; 2],
+    mu: f64,
+    fixed: [Option<f64>; 2],
+}
+
+fn product(a: f64, b: f64) -> Option<f64> {
+    let v = a * b;
+    (a == 0. || b == 0. || v.is_normal()).then_some(v)
+}
+
+fn guarded_sum(a: f64, b: f64) -> Option<f64> {
+    let v = a + b;
+    if a == 0. && b == 0. {
+        return Some(0.);
+    }
+    (v.is_normal() && v.abs() > a.abs().max(b.abs()) * 2f64.powi(-(CANCELLATION_BITS as i32)))
+        .then_some(v)
+}
+
+impl RowPoint {
+    fn fast(self, cross: &mut [f64; 2]) -> Option<Mixed> {
+        let Self {
+            r,
+            at,
+            span,
+            x,
+            mu,
+            fixed,
+        } = self;
+        let c = r.fast_coefficients(span)?;
+        let (value, lo, hi) = r.row_enclosure(x[0], x[1], span)?;
+        let bounds = r.bounds();
+        let l = value - bounds.lower;
+        let t = bounds.upper - value;
+        for (fp, min, max) in [
+            (l, lo - bounds.lower, hi - bounds.lower),
+            (t, bounds.upper - hi, bounds.upper - lo),
+        ] {
+            if !fp.is_normal()
+                || fp <= 0.
+                || ![min.next_down(), max.next_up()]
+                    .iter()
+                    .all(|&e| e.is_normal() && (e / fp - 1.).abs() <= f64::EPSILON.sqrt())
+            {
+                return None;
+            }
+        }
+        let u = (x[1] - x[0]) / span;
+        let inv = 1. / span;
+        let (ml, mt) = (mu / l, mu / t);
+        let w = guarded_sum(mt, -ml)?;
+        let (low, high) = (ml / l, mt / t);
+        let curvature = low + high;
+        if ![inv, ml, mt, low, high, curvature]
+            .into_iter()
+            .all(f64::is_normal)
+            || (x[0] != x[1] && !u.is_normal())
+        {
+            return None;
+        }
+        let mut mixed = [[0.; 4]; 2];
+        let mut updated = *cross;
+        for k in 0..2 {
+            if fixed[k].is_some() {
+                continue;
+            }
+            let a = product(curvature, c[k])?;
+            mixed[k] = [
+                guarded_sum(product(a, u)?, product(w, if k == 0 { -inv } else { inv })?)?,
+                guarded_sum(product(a, x[at])?, if k == at { w } else { 0. })?,
+                product(-low, c[k])?,
+                product(-high, c[k])?,
+            ];
+            if k != at {
+                let signed_span = if at == 1 { span } else { -span };
+                let state = Wide::of(mixed[k][1]);
+                let difference = Wide::of(mixed[k][0]) * signed_span - state;
+                if difference.loses_bits(state, CANCELLATION_BITS - 2) {
+                    return None;
+                }
+            }
+            if fixed[1 - k].is_some_and(|z| z > 0.) {
+                updated[k] = guarded_sum(updated[k], product(a, c[1 - k])?)?;
+            }
+        }
+        *cross = updated;
+        Some(mixed)
+    }
+
+    #[cold]
+    fn exact(self, cross: &mut [f64; 2]) -> Result<(Mixed, Option<f64>), Error> {
+        let Self {
+            r,
+            at,
+            span,
+            x,
+            mu,
+            fixed,
+        } = self;
+        #[cfg(test)]
+        FALLBACKS.set(FALLBACKS.get() + 1);
+        let u = (q(x[1]) - q(x[0])) / q(span);
+        let y = q(r.row.a) * &u + q(r.row.b) * q(x[at]);
+        let l = &y - q(r.bounds().lower);
+        let t = q(r.bounds().upper) - &y;
+        let actual = r.value(x[0], x[1]).map_err(|_| Error::Range)?;
+        for (exact, fp) in [
+            (&l, actual - r.bounds().lower),
+            (&t, r.bounds().upper - actual),
+        ] {
+            if !fp.is_normal()
+                || fp <= 0.
+                || number(exact).map_err(|_| Error::Range)? <= 0.
+                || (number(exact).map_err(|_| Error::Range)? / fp - 1.).abs() > f64::EPSILON.sqrt()
+            {
+                return Err(Error::Domain);
+            }
+        }
+        let da = [-q(1.) / q(span), q(1.) / q(span)];
+        let db = [q((at == 0) as u8 as f64), q((at == 1) as u8 as f64)];
+        let c = [0, 1].map(|k| q(r.row.a) * &da[k] + q(r.row.b) * &db[k]);
+        let w = q(mu) / &t - q(mu) / &l;
+        let low = q(mu) / &l / &l;
+        let high = q(mu) / &t / &t;
+        let curvature = &low + &high;
+        let mut mixed = [[0.; 4]; 2];
+        let mut opposite = None;
+        for k in 0..2 {
+            if fixed[k].is_some() {
+                continue;
+            }
+            let a = &curvature * &c[k];
+            let entries = [
+                &a * &u + &w * &da[k],
+                &a * q(x[at]) + &w * &db[k],
+                -&low * &c[k],
+                -&high * &c[k],
+            ];
+            for (out, value) in mixed[k].iter_mut().zip(entries) {
+                *out = number(&value).map_err(|_| Error::Range)?;
+            }
+            if k != at {
+                let signed_span = if at == 1 { span } else { -span };
+                let state = Wide::of(mixed[k][1]);
+                let difference = Wide::of(mixed[k][0]) * signed_span - state;
+                if difference.loses_bits(state, CANCELLATION_BITS - 2) {
+                    opposite = number(&(-&a * q(x[k]) - &w)).ok();
+                }
+            }
+            if fixed[1 - k].is_some_and(|z| z > 0.) {
+                cross[k] =
+                    checked(cross[k] + number(&(&a * &c[1 - k])).map_err(|_| Error::Range)?)?;
+            }
+        }
+
+        Ok((mixed, opposite))
     }
 }
 
@@ -388,5 +521,149 @@ impl OwnedLinearization {
         }
         out.fixed = export(&fixed)?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FALLBACKS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        interior::{BUILDS, LEFT_PASSES},
+        physical::{Bounds, Row},
+    };
+
+    fn row(a: f64, b: f64, lo: f64, hi: f64) -> Row {
+        Row::new(a, b, Bounds::new(lo, hi).unwrap()).unwrap()
+    }
+
+    fn solve(grid: Grid) -> Solved {
+        grid.prepare(Options {
+            mu: 0.02,
+            ..Options::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn ordinary_rows_use_fast_mixed_partials_and_cruise_is_local() {
+        for (n, b, expected) in [(16, 0., 0), (16, 1e-15, 0), (16, 0.3, 0), (17, 0., 1)] {
+            let nodes: Vec<_> = (0..=n).map(|i| i as f64 / n as f64).collect();
+            let mut fixed = vec![None; n + 1];
+            fixed[0] = Some(0.);
+            fixed[n] = Some(0.);
+            let mut grid = Grid::new(&nodes, &fixed).unwrap();
+            for i in 0..n {
+                grid.add(i, Endpoint::Left, row(1., b, -1., 1.)).unwrap()
+            }
+            let (seed, slacks) = grid.fast_phase_one().unwrap();
+            let model = Problem::new(&grid).unwrap();
+            assert_eq!(seed.inequalities, model.m);
+            assert_eq!(
+                slacks,
+                Newton::new(&model, 0.02).unwrap().slacks(&seed.x).unwrap()
+            );
+            for (i, stage) in model.stages.iter().enumerate() {
+                for strip in stage {
+                    let value = strip.value(&seed.x[i..]);
+                    assert!(strip.lo < value && value < strip.hi);
+                }
+            }
+            BUILDS.set(0);
+            FALLBACKS.set(0);
+            let solved = solve(grid);
+            let lin = solved.linearize().unwrap();
+            assert_eq!(BUILDS.get(), 0);
+            assert_eq!(FALLBACKS.get(), expected);
+            for block in &lin.blocks {
+                let i = block.i;
+                let point = RowPoint {
+                    r: solved.grid.stages[i][0],
+                    at: 0,
+                    span: solved.grid.spans[i],
+                    x: [lin.p.x[i], lin.p.x[i + 1]],
+                    mu: lin.p.mu,
+                    fixed: [fixed[i], fixed[i + 1]],
+                };
+                let (exact, _) = point.exact(&mut [0.; 2]).unwrap();
+                for (&a, &e) in block.mixed.iter().flatten().zip(exact.iter().flatten()) {
+                    assert!(
+                        (a - e).abs() <= 128. * f64::EPSILON * e.abs().max(1.),
+                        "{n} {b} {i} {a} {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_seed_and_factor_are_reused() {
+        let mut grid = Grid::new(&[0., 0.5, 1.], &[Some(0.), None, Some(0.)]).unwrap();
+        grid.add(0, Endpoint::Right, row(0., 1., -1., 1.)).unwrap();
+        grid.add(1, Endpoint::Left, row(1., 1., -1., 1.)).unwrap();
+        assert!(grid.fast_phase_one().is_none());
+        BUILDS.set(0);
+        LEFT_PASSES.set(0);
+        FALLBACKS.set(0);
+        let solved = solve(grid);
+        assert!(solved.factor.get().is_none());
+        let first = solved.linearize().unwrap();
+        assert!(solved.factor.get().unwrap().is_ok());
+        assert_eq!(FALLBACKS.get(), 1);
+        assert_eq!(solved.linearize().unwrap().condition(), first.condition());
+        assert_eq!((BUILDS.get(), LEFT_PASSES.get()), (1, 1));
+    }
+
+    #[test]
+    fn endpoint_cancellation_and_one_sided_bounds_use_exact_rows() {
+        for (small, large) in [(-12, 15), (-99, 80)] {
+            for upper in [1., 1e8, 1e16] {
+                let mut grid = Grid::new(&[0., 0.1], &[None, None]).unwrap();
+                grid.add(0, Endpoint::Right, row(-1., 5., 0., upper))
+                    .unwrap();
+                let point = RowPoint {
+                    r: grid.stages[0][0],
+                    at: 1,
+                    span: 0.2,
+                    x: [2f64.powi(small), 2f64.powi(large)],
+                    mu: 0.02,
+                    fixed: [None, None],
+                };
+                assert!(point.fast(&mut [0.; 2]).is_none());
+            }
+        }
+        let mut grid = Grid::new(&[0., 0.1, 0.2, 0.3], &[Some(0.), None, None, Some(0.)]).unwrap();
+        let small = 2f64.powi(-12);
+        let large = 2f64.powi(15);
+        grid.add(0, Endpoint::Left, row(0.2, 0., -small, small))
+            .unwrap();
+        grid.add(1, Endpoint::Right, row(1., -5., -20. * small, 20. * small))
+            .unwrap();
+        grid.add(2, Endpoint::Left, row(0.2, 0., -large, large))
+            .unwrap();
+        FALLBACKS.set(0);
+        solve(grid).linearize().unwrap();
+        assert!(FALLBACKS.get() > 0);
+    }
+
+    #[test]
+    fn near_zero_slack_is_checked_exactly() {
+        let mut grid = Grid::new(&[0., 0.5], &[None, None]).unwrap();
+        grid.add(0, Endpoint::Left, row(1., 0., 0., 1f64.next_up()))
+            .unwrap();
+        let point = RowPoint {
+            r: grid.stages[0][0],
+            at: 0,
+            span: 1.,
+            x: [1., 2.],
+            mu: 0.02,
+            fixed: [None, None],
+        };
+        assert!(point.fast(&mut [0.; 2]).is_none());
+        assert!(point.exact(&mut [0.; 2]).is_ok());
     }
 }

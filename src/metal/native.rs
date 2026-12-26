@@ -113,17 +113,23 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32], inexact: &mut Vec<(usize, f64)>) ->
         return Err(Error::Unsupported);
     }
     let m = fp(mu)?;
-    let model = Problem::new(g).map_err(|_| Error::Unsupported)?;
-    let seed = model.seed().map_err(|_| Error::Unsupported)?;
-    let left = model.ranges(0).map_err(|_| Error::Unsupported)?.0;
-    let right = model.ranges(1).map_err(|_| Error::Unsupported)?.0;
-    if left
-        .iter()
-        .zip(right)
-        .any(|(a, b)| a.hi.is_none() && b.hi.is_none())
-    {
-        return Err(Error::Unsupported);
-    }
+    let seed = if let Some((seed, _)) = g.fast_phase_one() {
+        seed
+    } else {
+        let model = Problem::new(g).map_err(|_| Error::Unsupported)?;
+        if model
+            .stages
+            .iter()
+            .zip(&g.stages)
+            .any(|(active, rows)| active.len() != rows.len())
+        {
+            return Err(Error::Unsupported);
+        }
+        model
+            .bounded_seed()
+            .map_err(|_| Error::Unsupported)?
+            .ok_or(Error::Unsupported)?
+    };
     let n = g.fixed.len();
     let mut j = 2;
     for i in 0..n {
@@ -139,9 +145,6 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32], inexact: &mut Vec<(usize, f64)>) ->
     }
     let mut count = 0;
     for (i, rows) in g.stages.iter().enumerate() {
-        if model.stages[i].len() != rows.len() {
-            return Err(Error::Unsupported);
-        }
         for r in rows {
             let (mut l, mut h) = r.coefficients().map_err(|_| Error::Unsupported)?;
             let span = g.spans[i];
@@ -539,5 +542,28 @@ impl OwnedBatch {
                     .collect(),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physical::{Bounds, Row};
+
+    #[test]
+    fn eliminated_rows_are_unsupported_before_packing() {
+        let mut g = Grid::new(&[0., 0.5, 1.], &[Some(0.), None, Some(0.)]).unwrap();
+        for (i, b) in [(0, 0.), (1, 1.)] {
+            g.add(
+                i,
+                Endpoint::Left,
+                Row::new(1., b, Bounds::new(-1., 1.).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            prepare(&g, 0.02, &mut [0.; 128], &mut vec![]),
+            Err(Error::Unsupported)
+        );
     }
 }

@@ -180,7 +180,22 @@ impl Grid {
         if !seconds.is_normal() || seconds <= 0. {
             return Err(Failure::InvalidOptions);
         }
-        let m = Problem::new(self)?.m;
+        let mut m = self.fixed.iter().filter(|x| x.is_none()).count();
+        for (i, rows) in self.stages.iter().enumerate() {
+            for &row in rows {
+                let active = match &self.fixed[i..=i + 1] {
+                    [Some(_), Some(_)] => false,
+                    [None, None] => row.row.a != 0. || row.row.b != 0.,
+                    _ => match row.fast_coefficients(self.spans[i]) {
+                        Some(c) if c[usize::from(self.fixed[i].is_some())] != 0. => true,
+                        _ => self.exact_strip(i, row)?.is_some(),
+                    },
+                };
+                if active {
+                    m += 2;
+                }
+            }
+        }
         let mu = if m == 0 {
             1.
         } else {
@@ -190,5 +205,46 @@ impl Grid {
             return Err(Failure::InvalidOptions);
         }
         Ok(mu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        grid::Endpoint,
+        physical::{Bounds, Row},
+    };
+
+    #[test]
+    fn fast_seed_preserves_directed_gap_and_adjacent_budget_decisions() {
+        let mut grid = Grid::new(&[0., 0.5, 1.], &[Some(0.), None, Some(0.)]).unwrap();
+        grid.add(
+            0,
+            Endpoint::Right,
+            Row::new(1., 1e-15, Bounds::new(-1., 1.).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(grid.fast_phase_one().is_some());
+        let solution = grid
+            .barrier(Options {
+                mu: 0.02,
+                ..Options::default()
+            })
+            .unwrap();
+        let model = Problem::new(&grid).unwrap();
+        let gap = model
+            .gap(&solution.x, solution.mu, solution.seconds)
+            .unwrap();
+        let exact = q(solution.mu) * Q::from_integer(model.m.into());
+        assert!(q(solution.mu * model.m as f64) < exact);
+        assert!(q(gap.barrier.next_down()) < exact && exact <= q(gap.barrier));
+        let sum = q(gap.barrier) + q(gap.finite_iteration) + q(gap.roundoff);
+        assert!(q(gap.total.next_down()) < sum && sum <= q(gap.total));
+        assert!(matches!(grid.assess(&solution, gap.total), Budget::Met(_)));
+        assert!(matches!(
+            grid.assess(&solution, gap.total.next_down()),
+            Budget::BoundExceeded(_)
+        ));
     }
 }

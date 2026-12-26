@@ -1,6 +1,6 @@
 //! Structured Newton steps for the finite-grid log barrier.
 use crate::{
-    grid::{Adjacent, Endpoint, Grid},
+    grid::{Adjacent, Grid},
     interior::{PhaseFailure, Problem, number},
     ldlt::Ldlt,
 };
@@ -111,6 +111,33 @@ impl<'a> Newton<'a> {
             mu,
         })
     }
+    fn from_grid(grid: &'a Grid, mu: f64) -> Result<Self, Failure> {
+        let mut rows = Vec::new();
+        for (i, stage) in grid.stages.iter().enumerate() {
+            for &row in stage {
+                let derivative = if let Some(mut c) = row.fast_coefficients(grid.spans[i]) {
+                    for (k, v) in c.iter_mut().enumerate() {
+                        if grid.fixed[i + k].is_some() {
+                            *v = 0.;
+                        }
+                    }
+                    if c == [0., 0.] {
+                        grid.exact_strip(i, row)?;
+                        continue;
+                    }
+                    c
+                } else {
+                    let Some(r) = grid.exact_strip(i, row)? else {
+                        continue;
+                    };
+                    [number(&r.c[0])?, number(&r.c[1])?]
+                };
+                rows.push(Constraint { i, row, derivative });
+            }
+        }
+        Ok(Self { grid, rows, mu })
+    }
+
     // Enclose the original difference-form physical evaluation. A strict
     // trial must be separated from both endpoints even after rounding.
     fn slacks(&self, x: &[f64]) -> Option<Vec<f64>> {
@@ -130,29 +157,7 @@ impl<'a> Newton<'a> {
             let i = c.i;
             let (l, r) = (x[i], x[i + 1]);
             let row = c.row.row;
-            let state = match c.row.at {
-                Endpoint::Left => l,
-                Endpoint::Right => r,
-            };
-            let value = c.row.value(l, r).ok()?;
-            let (mut lo, mut hi) = (0., 0.);
-            if row.a != 0. {
-                let d = r - l;
-                let span = self.grid.spans[i];
-                let u0 = (d.next_down() / span).next_down();
-                let u1 = (d.next_up() / span).next_up();
-                let (a, b) = (row.a * u0, row.a * u1);
-                lo = a.min(b).next_down();
-                hi = a.max(b).next_up();
-            }
-            if row.a == 0. && row.b.abs() == 1. {
-                // A signed identity has no multiplication or addition error.
-                (lo, hi) = (value, value);
-            } else if row.b != 0. {
-                let bx = row.b * state;
-                lo = (lo + bx.next_down()).next_down();
-                hi = (hi + bx.next_up()).next_up();
-            }
+            let (value, lo, hi) = c.row.row_enclosure(l, r, self.grid.spans[i])?;
             if !(lo > row.bounds.lower && hi < row.bounds.upper) {
                 return None;
             }
@@ -277,6 +282,7 @@ fn factor_failure(e: crate::ldlt::FactorError) -> Failure {
     }
 }
 
+#[derive(Clone)]
 struct Equilibrated {
     scale: Vec<f64>,
     off: Vec<f64>,
@@ -377,33 +383,35 @@ fn direction(h: &System) -> Result<Step, Failure> {
 
 impl Grid {
     pub fn barrier(&self, options: Options) -> Result<Solution, Failure> {
+        self.solve_system(options).map(|(p, _)| p)
+    }
+
+    fn solve_system(&self, options: Options) -> Result<(Solution, System), Failure> {
         if !options.mu.is_normal()
             || options.mu <= 0.
             || !(0. < options.tolerance && options.tolerance < 1.)
         {
             return Err(Failure::InvalidOptions);
         }
-        let problem = Problem::new(self)?;
-        let mut x = problem.seed()?.x;
-        let left = problem.ranges(0)?.0;
-        let right = problem.ranges(1)?.0;
-        if left
-            .iter()
-            .zip(right)
-            .any(|(l, r)| l.hi.is_none() && r.hi.is_none())
-        {
-            return Err(Failure::Unbounded);
-        }
-        let mut solver = Newton::new(&problem, options.mu)?;
-        if options.mu < 1e-3 && options.max_iterations > 0 {
+        let (seed, mut s, mut solver) = if let Some((seed, slacks)) = self.fast_phase_one() {
+            (seed, slacks, Newton::from_grid(self, options.mu)?)
+        } else {
+            let problem = Problem::new(self)?;
+            let seed = problem.bounded_seed()?.ok_or(Failure::Unbounded)?;
+            let solver = Newton::new(&problem, options.mu)?;
+            let slacks = solver.slacks(&seed.x).ok_or(Failure::Numerical)?;
+            (seed, slacks, solver)
+        };
+        let mut x = seed.x;
+        let restart = if options.mu < 1e-3 && options.max_iterations > 0 {
             solver.mu = (options.mu * 16384.).min(0.02);
-        }
-        let mut s = solver.slacks(&x).ok_or(Failure::Numerical)?;
-        let restart_at_target = |solver: &mut Newton<'_>| -> Result<_, Failure> {
+            Some((x.clone(), s.clone()))
+        } else {
+            None
+        };
+        let restart_at_target = |solver: &mut Newton<'_>| {
             solver.mu = options.mu;
-            let seed = problem.seed()?.x;
-            let slacks = solver.slacks(&seed).ok_or(Failure::Numerical)?;
-            Ok((seed, slacks))
+            restart.clone().ok_or(Failure::Numerical)
         };
         let (mut max_condition, mut max_linear_residual) = (0f64, 0f64);
         let mut backtracks = 0;
@@ -477,20 +485,23 @@ impl Grid {
                 }
                 Status::Stalled
             };
-            return Ok(Solution {
-                x,
-                seconds: h.seconds,
-                mu: options.mu,
-                inequalities: problem.m,
-                status,
-                iterations,
-                backtracks,
-                min_slack: s.iter().copied().reduce(f64::min),
-                residual_inf,
-                scaled_residual,
-                max_condition,
-                max_linear_residual,
-            });
+            return Ok((
+                Solution {
+                    x,
+                    seconds: h.seconds,
+                    mu: options.mu,
+                    inequalities: seed.inequalities,
+                    status,
+                    iterations,
+                    backtracks,
+                    min_slack: s.iter().copied().reduce(f64::min),
+                    residual_inf,
+                    scaled_residual,
+                    max_condition,
+                    max_linear_residual,
+                },
+                h,
+            ));
         }
     }
 }
@@ -510,8 +521,7 @@ pub(crate) fn replay_gpu(grid: &Grid, x: &[f64], mu: f64) -> Option<(f64, f64)> 
     {
         return None;
     }
-    let problem = Problem::new(grid).ok()?;
-    let solver = Newton::new(&problem, mu).ok()?;
+    let solver = Newton::from_grid(grid, mu).ok()?;
     let h = solver.system(x, &solver.slacks(x)?).ok()?;
     Some((h.seconds, h.residual().1))
 }
@@ -519,6 +529,7 @@ pub(crate) fn replay_gpu(grid: &Grid, x: &[f64], mu: f64) -> Option<(f64, f64)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grid::Endpoint;
     use crate::physical::{Bounds, Row};
     #[test]
     fn derivative_and_condition() {
