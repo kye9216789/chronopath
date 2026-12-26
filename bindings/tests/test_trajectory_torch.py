@@ -483,3 +483,50 @@ def test_rejected_samples(device, fp32, case):
     check_rejected_samples(
         torch, factory(device, fp32), differentiate, fp32 or device == "mps", case
     )
+
+
+def tight_curve(array, degree, fp32):
+    width = {3: (1e-25, 1e-180), 4: (1e-13, 1e-110), 5: (1e-10, 1e-10)}
+    h = width[degree][0 if fp32 else 1]
+    knots = [0.0] * (degree + 1) + [h] + [1.0] * (degree + 1)
+    return array(knots), array(np.arange(degree + 2)[:, None])
+
+
+def tight_jets(k, c, s):
+    degree = c.shape[0] - 2
+    jets = DynamicNurbsPath(k, degree, c).jets(s, 2 if degree == 3 else 0)
+    return sum(a[0].sum() for a in jets)
+
+
+def tight_trajectory(k, c, grid, x, t):
+    y = trajectory.evaluate(DynamicNurbsPath(k, 3, c), grid, x, t)
+    return (y.q + y.q_dot + y.q_ddot).sum(), y.valid
+
+
+def check_tight_clock(value, valid, dx, dt):
+    np.testing.assert_array_equal(valid, [True] + [False] * (len(dt) - 1))
+    np.testing.assert_array_equal(value, 6.25)
+    np.testing.assert_array_equal(dt, [3.0] + [0.0] * (len(dt) - 1))
+    np.testing.assert_array_equal(dx, [0.375, -1.59375, 3.84375])
+
+
+@pytest.mark.parametrize("fp32", [True, False])
+@pytest.mark.parametrize("degree", [3, 4, 5])
+def test_tight_span(device, fp32, degree):
+    array = factory(device, fp32)
+    k, c = tight_curve(array, degree, fp32 or device == "mps")
+    rejected = [-1.0, np.nan, 0.0] if degree == 3 else [-1.0, np.nan]
+    for times in ([0.75], [0.75, *rejected]):
+        t = array(times).requires_grad_()
+        loss = tight_jets(k, c, t)
+        (ds,) = torch.autograd.grad(loss, t)
+        if degree != 3:
+            np.testing.assert_allclose(
+                host(ds), [degree] + [0.0] * (len(t) - 1), rtol=2e-6
+            )
+            continue
+        np.testing.assert_array_equal(host(ds), [3.0] + [0.0] * (len(t) - 1))
+        x = array([1.0, 1.0, 1.0]).requires_grad_()
+        value, valid = tight_trajectory(k, c, array([0.0, 0.5, 1.0]), x, t)
+        dx, dt = torch.autograd.grad(value, (x, t))
+        check_tight_clock(*map(host, (value, valid, dx, dt)))

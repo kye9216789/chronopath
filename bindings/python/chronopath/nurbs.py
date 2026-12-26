@@ -17,46 +17,75 @@ def _compatible(reference, *arrays):
     return xp
 
 
-def _basis(xp, knots, degree, s, order):
-    keys = _order_key(knots, xp)
-    t = _order_key(s, xp)
-    active = (
-        (t >= keys[:-1])
-        & ((t < keys[1:]) | ((t == keys[-1]) & (keys[1:] == keys[-1])))
-        & (keys[1:] > keys[:-1])
+def _local_data(xp, knots, degree, c, w, s, valid):
+    is_torch = xp.__name__ == "torch"
+    take = xp.take_along_dim if is_torch else xp.take_along_axis
+    span = xp.searchsorted(_order_key(knots, xp), _order_key(s, xp), side="right") - 1
+    span = span.clip(degree, c.shape[-2] - 1)
+    offsets = (
+        xp.arange(2 * degree, device=s.device) if is_torch else xp.arange(2 * degree)
     )
-    basis = xp.where(active, xp.ones_like(s), 0.0)
-    jets = [basis]
+    indices = span[..., None] - degree + offsets
+    window = take(knots, (indices + 1).reshape(-1), 0).reshape(indices.shape)
+    window = xp.where(valid[..., None], window, 0.0)
+    batch = span.shape[:-1]
+    local = indices[..., : degree + 1]
+    flat = local.reshape(batch + (span.shape[-1] * (degree + 1),))
+    controls = xp.broadcast_to(c, batch + c.shape[-2:])
+    controls = take(controls, flat[..., None], -2).reshape(local.shape + c.shape[-1:])
+    controls = xp.where(valid[..., None, None], controls, 0.0)
+    if w is not None:
+        w = take(xp.broadcast_to(w, batch + w.shape[-1:]), flat, -1).reshape(
+            local.shape
+        )
+    return window, controls, w
+
+
+def _basis(xp, window, degree, s, order):
+    jets = [xp.ones_like(s)]
+    zero = xp.zeros_like(s)
     for p in range(1, degree + 1):
-        width = knots[p:] - knots[:-p]
-        positive = width >= xp.finfo(knots.dtype).tiny
+        lower = window[..., degree - p : degree]
+        upper = window[..., degree : degree + p]
+        width = upper - lower
+        positive = width >= xp.finfo(window.dtype).tiny
         divisor = xp.where(positive, width, 1.0)
         scaled = [xp.where(positive, b, 0.0) / divisor for b in jets]
-        left = (s - knots[: -p - 1]) * scaled[0][..., :-1]
-        right = (knots[p + 1 :] - s) * scaled[0][..., 1:]
-        jets = [left + right] + [p * (b[..., :-1] - b[..., 1:]) for b in scaled[:order]]
-    zero = jets[0] * 0.0
-    return xp.stack(jets + [zero] * (order + 1 - len(jets)), -2)
+        left = xp.concatenate((zero, (s - lower) * scaled[0]), -1)
+        right = xp.concatenate(((upper - s) * scaled[0], zero), -1)
+        jets = [left + right] + [
+            p * (xp.concatenate((zero, b), -1) - xp.concatenate((b, zero), -1))
+            for b in scaled[:order]
+        ]
+    return xp.stack(jets + [jets[0] * 0.0] * (order + 1 - len(jets)), -2)
 
 
-def _weighted_basis(xp, b, w, support, valid):
-    local = xp.where(support & valid[..., None], w[..., None, :], 0.0)
+def _barrier(xp, value):
+    if xp.__name__ == "jax.numpy":
+        from jax import lax
+
+        return lax.optimization_barrier(value)
+    return value
+
+
+def _weighted_basis(xp, b, w, valid):
+    local = xp.where(valid[..., None], w, 0.0)
     scale = xp.amax(_stop_gradient(xp, local), -1)
     valid = valid & (scale >= xp.finfo(w.dtype).tiny)
     local = xp.where(valid[..., None], local, 0.0)
-    weights = local / xp.where(valid, scale, 1.0)[..., None]
+    weights = local / _barrier(xp, xp.where(valid, scale, 1.0)[..., None])
     return b * weights[..., None, :], valid
 
 
 def _quotients(xp, numerator, denominator):
     scale = _stop_gradient(xp, denominator[..., :1])
-    unit = denominator[..., :1] / scale
+    unit = _barrier(xp, denominator[..., :1] / scale)
     result = []
     for n in range(numerator.shape[-2]):
         value = numerator[..., n, :]
         for j in range(1, n + 1):
             value = value - comb(n, j) * denominator[..., j, None] * result[n - j]
-        result.append((value / scale) / unit)
+        result.append(_barrier(xp, value / scale) / unit)
     return result
 
 
@@ -140,18 +169,14 @@ class DynamicNurbsPath:
         domain = curve[..., None] & xp.isfinite(s) & (t >= keys[0]) & (t <= keys[-1])
         valid = domain if valid is None else domain & valid
         k = xp.where(topology, k, 0.0)
-        safe = xp.where(valid, s, k[0])
-        b = _basis(xp, k, p, safe[..., None], order)
+        safe = xp.where(valid, s, 0.0)
+        window, c, w = _local_data(xp, k, p, c, w, safe, valid)
+        b = _basis(xp, window, p, safe[..., None], order)
         valid = valid & xp.isfinite(b).all(-1).all(-1)
         b = xp.where(valid[..., None, None], b, 0.0)
-        c = xp.where(curve[..., None, None], c, 0.0)
         if w is not None:
-            end = keys[p + 1 :]
-            support = (t[..., None] >= keys[: -p - 1]) & (
-                (t[..., None] < end) | ((t[..., None] == keys[-1]) & (end == keys[-1]))
-            )
-            b, valid = _weighted_basis(xp, b, w, support, valid)
-        numerator = (b[..., None] * c[..., None, None, :, :]).sum(-2)
+            b, valid = _weighted_basis(xp, b, w, valid)
+        numerator = (b[..., None] * c[..., None, :, :]).sum(-2)
         valid = valid & xp.isfinite(numerator).all(-1).all(-1)
         if w is None:
             result = [numerator[..., n, :] for n in range(order + 1)]
