@@ -1,6 +1,12 @@
 #ifdef REACH_FLOAT
 using Real = float;
 constexpr Real resolution = 0x1p-17f;
+constexpr Real duration_resolution = 1.e-4f;
+constexpr Real min_normal = 0x1p-126f;
+#define add_down __fadd_rd
+#define add_up __fadd_ru
+#define root_down __fsqrt_rd
+#define root_up __fsqrt_ru
 #define mul_down __fmul_rd
 #define mul_up __fmul_ru
 #define sub_down __fsub_rd
@@ -13,6 +19,12 @@ constexpr Real resolution = 0x1p-17f;
 #else
 using Real = double;
 constexpr Real resolution = 0x1p-46;
+constexpr Real duration_resolution = 1.e-9;
+constexpr Real min_normal = 0x1p-1022;
+#define add_down __dadd_rd
+#define add_up __dadd_ru
+#define root_down __dsqrt_rd
+#define root_up __dsqrt_ru
 #define mul_down __dmul_rd
 #define mul_up __dmul_ru
 #define sub_down __dsub_rd
@@ -39,6 +51,16 @@ __device__ bool resolved(Real a, Real b) {
 
 struct Range {
     Real lo, hi;
+    __device__ bool state_resolved(Real value) const {
+        if ((value <= 0 && hi > 0) || (lo <= 0 && value > 0)) return false;
+        if (lo < min_normal && (lo != hi || lo != value)) return false;
+        return resolved(lo,value) && resolved(hi,value);
+    }
+    __device__ bool duration_resolved(Real value) const {
+        Real low = value < lo ? value : lo, high = value > hi ? value : hi;
+        return low > 0 && isfinite(high) && isfinite(value) && lo <= hi &&
+            sub_up(high,low) <= mul_down(duration_resolution,low);
+    }
     __device__ bool empty() const { return lo > hi; }
     __device__ bool agrees(Range inner) const {
         if (empty() || inner.empty()) return empty() && inner.empty();
@@ -130,19 +152,21 @@ struct Stage {
             monotone &= p.x <= 0;
             Real low = div_down(sub_down(p.d,mul_up(p.x,p.x>0 ? envelope.hi : envelope.lo)),p.y);
             Real high = div_up(sub_up(q.d,mul_down(q.x,q.x>0 ? envelope.lo : envelope.hi)),q.y);
-            if (low < best.lo) { runner = best.lo; best.lo = low; }
-            else if (low < runner) runner = low;
-            if (high < best.hi) best.hi = high;
+            if (low < best.lo) {
+                runner = best.lo;
+                best = {low,high};
+                tied = false;
+            } else if (best.lo == best.hi && low == high && best.hi == high) {
+                tied = true;
+            } else if (low < runner) runner = low;
             Real y = div_down(sub_down(p.d,mul_up(p.x,x)),p.y);
             if (!isfinite(y) || !isfinite(low) || !isfinite(high)) bad = true;
-            if (y < next.hi) { next.hi = y; tied = false; }
-            else if (y == next.hi) tied = true;
+            if (y < next.hi) next.hi = y;
         }
-        if (runner <= best.hi && isfinite(runner) &&
-            !(tied && best.lo == best.hi && runner == best.lo)) bad = true;
-        ties |= tied;
-        if (next.empty() || !resolved(best.lo,next.hi) || !resolved(best.hi,next.hi)) bad = true;
-        if (next.hi == 0 && best.hi > 0) bad = true;
+        if (isfinite(runner) && runner <= best.hi) bad = true;
+        if (next.empty() || !best.state_resolved(next.hi)) bad = true;
+        if (next.hi == 0) next.hi = 0;
+        ties |= tied && !bad;
         envelope = best;
         return next.hi;
     }
@@ -211,6 +235,9 @@ extern "C" __global__ void reachability(const double *input, Real *output, Param
     if (first.empty()) return;
     Real current = first.hi, seconds = 0;
     Range envelope = {current, K[0].intersect(L[0]).hi};
+    if (!envelope.state_resolved(current)) return;
+    if (current == 0) current = 0;
+    Range total = {0,0};
     bool ties = false, monotone = true;
     if (isinf(current)) { x[0] = current; out[0] = Unbounded; out[1] = out[2] = 0; return; }
     x[0] = current;
@@ -224,17 +251,24 @@ extern "C" __global__ void reachability(const double *input, Real *output, Param
             out[0] = isinf(y) ? Unbounded : GreedyStop;
             out[1] = i; out[2] = 0; return;
         }
-        Real span = Real(nodes[i].span);
-        if (!(span > 0 && isfinite(span))) return;
-        Real time = span / (root(current)+root(y));
-        seconds += time;
-        u[i] = (y-current)/span;
-        Real dl = sub_down(envelope.lo,previous.hi), dh = sub_up(envelope.hi,previous.lo);
         Real sl = lower(nodes[i].span), sh = upper(nodes[i].span);
         if (!(sl > 0) || !isfinite(sh)) return;
+        Real denom_lo = add_down(root_down(previous.lo),root_down(envelope.lo));
+        Real denom_hi = add_up(root_up(previous.hi),root_up(envelope.hi));
+        if (!(denom_lo > 0) || !isfinite(denom_hi)) return;
+        Range dt = {div_down(sl,denom_hi),div_up(sh,denom_lo)};
+        Real span = Real(nodes[i].span);
+        Real time = span / (root(current)+root(y));
+        if (!dt.duration_resolved(time)) return;
+        seconds += time;
+        total.lo = add_down(total.lo,dt.lo);
+        total.hi = add_up(total.hi,dt.hi);
+        if (!total.duration_resolved(seconds)) return;
+        u[i] = (y-current)/span;
+        Real dl = sub_down(envelope.lo,previous.hi), dh = sub_up(envelope.hi,previous.lo);
         Real ulo = div_down(dl,dl < 0 ? sl : sh), uhi = div_up(dh,dh > 0 ? sl : sh);
         if (!resolved(u[i],ulo) || !resolved(u[i],uhi)) return;
-        if (!(time > 0) || !isfinite(seconds) || !isfinite(u[i])) return;
+        if (!isfinite(u[i]) || (fabs(u[i]) < min_normal && ulo != uhi)) return;
         x[i+1] = current = y;
     }
     out[0] = Ok; out[2] = 0; out[4] = monotone; out[5] = seconds;

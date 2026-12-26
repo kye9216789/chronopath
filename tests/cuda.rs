@@ -1460,3 +1460,84 @@ fn directed_reachability_mixed_batch() {
         assert!(batch.results[1].unresolved_predicates > 0);
     }
 }
+
+#[test]
+fn reachability_ambiguous_greedy_predicates() {
+    use chronopath::{
+        grid::ReachGrid,
+        reachability::{Interval, Status},
+    };
+    let cap = |hi| Interval::new(0., hi).unwrap();
+    let mut stop = ReachGrid::new(&[0., 0.5, 1.]).unwrap();
+    stop.add(0, 0., 13., 0., 1.).unwrap();
+    stop.add(0, 1., 14., f64::NEG_INFINITY, 1.).unwrap();
+    stop.add(1, 1., 0., -1., 1.).unwrap();
+    let mut floor = ReachGrid::new(&[0., 0.5, 1.]).unwrap();
+    floor.add(0, 0., 3., 0., 4.).unwrap();
+    floor.add(0, 1., 4., f64::NEG_INFINITY, 4.).unwrap();
+    floor.add(1, 0., 1., 1e-17, 1.).unwrap();
+    floor.add(1, 1., 0., -1., 1.).unwrap();
+    let mut lanes = vec![(stop, cap(10.), cap(0.)), (floor, cap(10.), cap(0.))];
+    for p in [53, 24] {
+        let mut grid = ReachGrid::new(&[0., 0.5, 1.]).unwrap();
+        grid.add(0, 0., 3., 0., 1.).unwrap();
+        grid.add(0, 1., 0., f64::NEG_INFINITY, -1. / 3. + 2f64.powi(-p))
+            .unwrap();
+        grid.add(1, 1., 0., -1., 1.).unwrap();
+        lanes.push((grid, cap(1.), cap(0.)));
+    }
+    let tiny = 2f64.powi(-150);
+    let m = f64::from_bits(1);
+    let single = |a, b, d| {
+        let mut g = ReachGrid::new(&[0., 0.5]).unwrap();
+        g.add(0, a, b, f64::NEG_INFINITY, d).unwrap();
+        g
+    };
+    let a = 2f64.powi(44).next_up();
+    let end = Interval::new(2f64.powi(-50).next_down(), 1.).unwrap();
+    let short = [
+        (ReachGrid::new(&[0., 0.5]).unwrap(), cap(tiny), cap(0.)),
+        (single(0., 2., 3. * m), cap(1.), cap(0.)),
+        (
+            single(a, a + 2f64.powi(-8), 2f64.powi(-6).next_up()),
+            cap(1.),
+            end,
+        ),
+        (single(3., 0., 3f64.next_up()), cap(0.), cap(1.)),
+        (single(3., 0., 3.), cap(0.), cap(1.)),
+        (single(3., 0., 3f64.next_down()), cap(0.), cap(1.)),
+    ];
+    for precision in [ReachPrecision::F64, ReachPrecision::F32] {
+        let gpu = ReachCuda::new(precision).unwrap();
+        let batch = gpu.solve(&lanes).unwrap();
+        let r = &batch.results;
+        assert_eq!(
+            (r[0].status, r[0].greedy_stop_stage),
+            (Status::GreedyStop, Some(1))
+        );
+        assert_eq!(r[0].x[1].to_bits(), 0);
+        for i in [0, 1, 2] {
+            assert_eq!(r[i].unresolved_predicates, 1);
+        }
+        for (v, t) in r[1..]
+            .iter()
+            .zip([316227766.8828633, 87866130.04133561, 4097.731318059496])
+        {
+            assert!((v.seconds.unwrap() / t - 1.).abs() < 1e-9);
+        }
+        let short = gpu.solve(&short).unwrap();
+        let s = &short.results;
+        assert_eq!(s[0].seconds, Some(2f64.powi(75)));
+        if matches!(precision, ReachPrecision::F32) {
+            assert_eq!(s[0].unresolved_predicates, 1);
+            assert_eq!(r[3].unresolved_predicates, 1);
+        }
+        assert_eq!(s[1].status, Status::UnresolvedPredicate);
+        assert!((s[2].seconds.unwrap() / 19655731.187874224 - 1.).abs() < 1e-14);
+        for i in [1, 2, 3] {
+            assert_eq!(s[i].unresolved_predicates, 1);
+        }
+        assert!(!s[3].active_ties && s[4].active_ties && !s[5].active_ties);
+        assert_eq!(s[4].unresolved_predicates, 0);
+    }
+}

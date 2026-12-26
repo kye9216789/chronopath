@@ -147,3 +147,87 @@ def test_small_span_and_unrepresentable_lane(backend):
     good, bad = _native.reachability([0., 2. ** -80], [normal, overflow], backend)
     assert good["status"] == "Ok" and good["u"] == [1.]
     assert bad["status"] == "UnresolvedPredicate" and bad["unresolved_predicates"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_zero_crossing_at_successor(backend):
+    lanes = [([[(0, d, 0, 1), (1, d + 1, -inf, 1)], [(1, 0, -1, 1)], []],
+              (0, 10), ZERO) for d in (3, 5, 6, 7, 9, 10, 11, 13, 19)]
+    for r in _native.reachability([0., .5, 1.], lanes, backend):
+        assert (r["status"], r["greedy_stop_stage"]) == ("GreedyStop", 1)
+        assert r["x"][1] == 0. and not np.signbit(r["x"][1])
+        if backend != "cpu":
+            assert r["unresolved_predicates"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_tiny_start_and_signed_zero(backend):
+    tiny = 2. ** -150
+    for end in (0., 2 * tiny):
+        lanes = [([[], []], (0, tiny), (end, end)),
+                 ([[(0, 1, 0, tiny)], []], (0, 1), (end, end))]
+        for r in _native.reachability([0., .5], lanes, backend):
+            assert r["status"] == "Ok" and r["x"] == [tiny, end]
+            assert r["seconds"] == pytest.approx(1 / (sqrt(tiny) + sqrt(end)), rel=1e-15)
+            if backend == "cuda32":
+                assert r["unresolved_predicates"]
+    r, = _native.reachability(
+        [0., .5, 1.], [([[(1, 0, 0, 1)], [], []], (-0., -0.), (-0., -0.))], backend)
+    assert r["x"] == [0., 1., 0.] and not np.signbit(r["x"]).any()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_subnormal_witness(backend):
+    m = float.fromhex("0x1p-1074")
+    for b, k in ((2, 1), (3, 1), (2, 3), (2, 2), (2, 4)):
+        r, = _native.reachability([0., .5], [([[(0, b, 0, k*m)], []], (0, 1), ZERO)], backend)
+        if k % b:
+            assert r["status"] == "UnresolvedPredicate" and r["unresolved_predicates"]
+            assert r["seconds"] is None
+        else:
+            assert r["status"] == "Ok" and r["x"] == [k*m/b, 0.]
+            assert r["seconds"] == 1 / sqrt(k*m/b)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_cancelling_duration(backend):
+    for p in (53, 24):
+        limit = -1 / 3 + 2. ** -p
+        rows = [[(0, 3, 0, 1), (1, 0, -inf, limit)], [(1, 0, -1, 1)], []]
+        r, = _native.reachability([0., .5, 1.], [(rows, (0, 1), ZERO)], backend)
+        y = Q(1, 3) + Q(limit)
+        expected = 1 / (sqrt(1 / 3) + sqrt(y)) + 1 / sqrt(y)
+        assert r["status"] == "Ok"
+        assert r["seconds"] == pytest.approx(expected, rel=1e-9)
+        if backend == ("cuda64" if p == 53 else "cuda32"):
+            assert r["unresolved_predicates"]
+    rows = [[(0, 3, 0, 4), (1, 4, -inf, 4)], [(0, 1, 1e-17, 1), (1, 0, -1, 1)], []]
+    floor, = _native.reachability([0., .5, 1.], [(rows, (0, 10), ZERO)], backend)
+    expected = 1 / (sqrt((4 - Q(1e-17)) / 3) + sqrt(1e-17)) + 1 / sqrt(1e-17)
+    assert floor["seconds"] == pytest.approx(expected, rel=1e-14)
+    a = 2. ** 44 * (1 + 2. ** -52)
+    b, d = a + 2. ** -8, 2. ** -6 * (1 + 2. ** -52)
+    y = 2. ** -50 * (1 - 2. ** -53)
+    large, = _native.reachability([0., .5], [([[(a, b, -inf, d)], []], (0, 1), (y, 1))], backend)
+    x = (Q(d) - Q(a) * Q(y)) / (Q(b) - Q(a))
+    assert large["seconds"] == pytest.approx(1 / (sqrt(x) + sqrt(y)), rel=1e-14)
+    if backend != "cpu":
+        assert floor["unresolved_predicates"] and large["unresolved_predicates"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_point_ties_only(backend):
+    exact = (3, 0, -inf, 3.)
+    above = (3, 0, -inf, np.nextafter(3., inf))
+    below = (3, 0, -inf, np.nextafter(3., -inf))
+    for rows, cap, tie in [([exact], 1, True), ([above], 1, False), ([below], 1, False),
+                           ([exact, above], 2, False), ([exact, below], 2, False),
+                           ([above, above], 1, False), ([below, below], 1, True),
+                           ([exact, exact], 2, True), ([exact, above], 1, True)]:
+        for order in (rows, rows[::-1]):
+            r, = _native.reachability([0., .5], [([order, []], ZERO, (0, cap))], backend)
+            assert r["status"] == "Ok" and r["active_ties"] is tie
+            if backend != "cpu" and above in rows:
+                assert r["unresolved_predicates"]
+            if backend != "cpu" and all(row == exact for row in rows):
+                assert not r["unresolved_predicates"]

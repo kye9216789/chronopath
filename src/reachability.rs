@@ -333,6 +333,30 @@ fn extrema(rows: &[Row], mut range: Region, pass: Projection<'_>) -> Option<Regi
     Some(range)
 }
 
+fn export_witness(value: &Q) -> Result<f64, Error> {
+    let rounded = export(value)?;
+    if rounded.is_subnormal() && q(rounded) != *value {
+        return Err(Error::Numerical);
+    }
+    Ok(rounded)
+}
+
+fn segment_seconds(span: f64, x: f64, y: f64) -> Result<f64, Error> {
+    let denominator = x.sqrt() + y.sqrt();
+    let seconds = finite(span / denominator)?;
+    if seconds == 0. {
+        return Err(Error::Numerical);
+    }
+    if seconds.is_subnormal() {
+        let residual = q(seconds) * q(denominator) - q(span);
+        let tolerance = q(4. * f64::EPSILON) * q(span);
+        if residual > tolerance || residual < -tolerance {
+            return Err(Error::Numerical);
+        }
+    }
+    Ok(seconds)
+}
+
 fn export_sets(sets: &[Option<Region>]) -> Result<Vec<Option<Interval>>, Error> {
     sets.iter()
         .map(|s| s.as_ref().map(Region::export).transpose())
@@ -412,7 +436,7 @@ impl ReachGrid {
             result.greedy_stop_stage = Some(0);
             return Ok(result);
         };
-        result.x.push(export(&x)?);
+        result.x.push(export_witness(&x)?);
         let mut seconds = 0.;
         let mut monotone = true;
         for (i, span) in spans.iter().enumerate() {
@@ -449,14 +473,11 @@ impl ReachGrid {
                 result.greedy_stop_stage = Some(i);
                 return Ok(result);
             }
-            let next = export(&y)?;
-            let time = self.spans[i] / (result.x[i].sqrt() + next.sqrt());
-            if time == 0. {
-                return Err(Error::Numerical);
-            }
+            let next = export_witness(&y)?;
+            let time = segment_seconds(self.spans[i], result.x[i], next)?;
             seconds = finite(seconds + time)?;
             result.x.push(next);
-            result.u.push(export(&((&y - &x) / span))?);
+            result.u.push(export_witness(&((&y - &x) / span))?);
             x = y;
         }
         result.status = Status::Ok;
@@ -519,5 +540,35 @@ mod reach_tests {
         assert_eq!(g.reachability(ZERO, all).unwrap().status, Status::Unbounded);
         g.add(0, 0., 0., 1., 1.).unwrap();
         assert!(g.reachability(ZERO, all).unwrap().feasible[0].is_none());
+    }
+
+    #[test]
+    fn subnormal_witness_requires_faithful_export() {
+        let m = f64::from_bits(1);
+        let start = Interval::new(0., 1.).unwrap();
+        for k in 1..=4 {
+            let mut g = ReachGrid::new(&[0., 0.5]).unwrap();
+            g.add(0, 0., 2., 0., k as f64 * m).unwrap();
+            let r = g.reachability(start, ZERO).unwrap();
+            if k % 2 == 0 {
+                let x = (k / 2) as f64 * m;
+                assert_eq!(r.status, Status::Ok);
+                assert_eq!(r.x, [x, 0.]);
+                assert_eq!(r.u, [-x]);
+                assert_eq!(r.seconds, Some(1. / x.sqrt()));
+            } else {
+                assert_eq!(r.status, Status::UnresolvedPredicate);
+                assert_eq!(r.unresolved_predicates, 1);
+                assert!(r.x.is_empty() && r.seconds.is_none());
+            }
+        }
+        let mut g = ReachGrid::new(&[0., 1.]).unwrap();
+        g.add(0, 0., 1., 0., 3. * m).unwrap();
+        assert_eq!(
+            g.reachability(start, ZERO).unwrap().status,
+            Status::UnresolvedPredicate
+        );
+        assert_eq!(segment_seconds(2. * m, 1., 1.), Ok(m));
+        assert_eq!(segment_seconds(2. * m, 1., 0.25), Err(Error::Numerical));
     }
 }
