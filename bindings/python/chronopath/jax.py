@@ -116,6 +116,8 @@ def solve(spec, p):
         and any(d.platform != "cpu" for d in p.devices())
     ):
         raise TypeError("only CPU JAX arrays are supported")
+    if spec.backend == "cuda":
+        raise TypeError("CUDA JAX arrays are unsupported")
     if spec.backend == "metal":
         from . import has_metal
 

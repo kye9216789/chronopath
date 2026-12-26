@@ -21,6 +21,27 @@ use std::{
     },
 };
 
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use chronopath::cuda as gpu;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use chronopath::metal as gpu;
+static CUDA_SOLVES: AtomicUsize = AtomicUsize::new(0);
+static CUDA_PRODUCTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use {CUDA_PRODUCTS as GPU_PRODUCTS, CUDA_SOLVES as GPU_SOLVES};
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use {METAL_PRODUCTS as GPU_PRODUCTS, METAL_SOLVES as GPU_SOLVES};
+
+fn cuda_inits() -> usize {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        gpu::initializations()
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        0
+    }
+}
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static CPU_SOLVES: AtomicUsize = AtomicUsize::new(0);
 static CPU_LINEARIZATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -214,8 +235,11 @@ struct CpuLane {
 
 enum State {
     Cpu(Vec<Result<CpuLane, Lane>>),
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    Metal(Box<DeviceBatch>),
+    #[cfg(any(
+        all(feature = "metal", target_os = "macos"),
+        all(feature = "cuda", target_os = "linux")
+    ))]
+    Device(Box<DeviceBatch>),
 }
 
 #[pyclass(frozen)]
@@ -253,20 +277,35 @@ impl Prepared {
         l: Layout,
         params: &[Vec<f64>],
         op: Options,
-        metal: bool,
+        backend: u8,
         target: Option<f64>,
         scale_mu: bool,
     ) -> Result<(Vec<Lane>, Self), String> {
         let count = params.len();
         let (lanes, state) = {
             let grids: Vec<_> = params.iter().map(|p| l.build(p)).collect();
-            if metal {
-                #[cfg(all(feature = "metal", target_os = "macos"))]
+            if backend != 0 {
+                if backend == 1 && !cfg!(all(feature = "metal", target_os = "macos")) {
+                    return Err("Metal not compiled".into());
+                }
+                if backend == 2 && !cfg!(all(feature = "cuda", target_os = "linux")) {
+                    return Err("CUDA not compiled".into());
+                }
+                if backend > 2 {
+                    return Err("unknown backend".into());
+                }
+                #[cfg(any(
+                    all(feature = "metal", target_os = "macos"),
+                    all(feature = "cuda", target_os = "linux")
+                ))]
                 {
                     device(&l, grids, op.mu, target, scale_mu)?
                 }
-                #[cfg(not(all(feature = "metal", target_os = "macos")))]
-                return Err("Metal not compiled".into());
+                #[cfg(not(any(
+                    all(feature = "metal", target_os = "macos"),
+                    all(feature = "cuda", target_os = "linux")
+                )))]
+                return Err("GPU not compiled".into());
             } else {
                 let (lanes, states) = grids
                     .into_iter()
@@ -320,25 +359,44 @@ impl Prepared {
                     Err(e) => e.clone(),
                 })
                 .collect()),
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            State::Metal(device) => device.product(l, mode, args),
+            #[cfg(any(
+                all(feature = "metal", target_os = "macos"),
+                all(feature = "cuda", target_os = "linux")
+            ))]
+            State::Device(device) => device.product(l, mode, args),
         }
     }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", target_os = "linux")
+))]
 struct DeviceBatch {
-    batch: Option<chronopath::metal::OwnedBatch>,
+    batch: Option<gpu::OwnedBatch>,
     valid: Vec<usize>,
     failures: Vec<Lane>,
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-fn metal_error(e: chronopath::metal::Error) -> String {
-    format!("Metal {e:?}")
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", target_os = "linux")
+))]
+fn device_error(e: gpu::Error) -> String {
+    format!(
+        "{} {e:?}",
+        if cfg!(target_os = "linux") {
+            "CUDA"
+        } else {
+            "Metal"
+        }
+    )
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", target_os = "linux")
+))]
 impl DeviceBatch {
     fn product(&self, l: &Layout, mode: u8, args: &[Vec<f64>]) -> Result<Vec<Lane>, String> {
         let mut out = self.failures.clone();
@@ -346,7 +404,7 @@ impl DeviceBatch {
             return Ok(out);
         };
         let valid = &self.valid;
-        METAL_PRODUCTS.fetch_add(1, Relaxed);
+        GPU_PRODUCTS.fetch_add(1, Relaxed);
         let products = if mode == 1 {
             batch
                 .jvp(
@@ -355,7 +413,7 @@ impl DeviceBatch {
                         .map(|&i| l.tangent(&args[i]))
                         .collect::<Vec<_>>(),
                 )
-                .map_err(metal_error)?
+                .map_err(device_error)?
                 .results
                 .into_iter()
                 .map(|r| r.map(flat))
@@ -363,7 +421,7 @@ impl DeviceBatch {
         } else {
             batch
                 .vjp(&valid.iter().map(|&i| l.loss(&args[i])).collect::<Vec<_>>())
-                .map_err(metal_error)?
+                .map_err(device_error)?
                 .results
                 .into_iter()
                 .map(|r| r.map(|p| l.pull(p)))
@@ -384,8 +442,11 @@ impl DeviceBatch {
     }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-fn diagnostics(p: &chronopath::metal::Forward) -> BTreeMap<String, f64> {
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", target_os = "linux")
+))]
+fn diagnostics(p: &gpu::Forward) -> BTreeMap<String, f64> {
     BTreeMap::from([
         ("iterations".into(), p.iterations as f64),
         ("mu_used".into(), p.mu),
@@ -395,7 +456,10 @@ fn diagnostics(p: &chronopath::metal::Forward) -> BTreeMap<String, f64> {
     ])
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", target_os = "linux")
+))]
 fn device(
     l: &Layout,
     grids: Vec<Result<Grid, chronopath::Error>>,
@@ -403,13 +467,16 @@ fn device(
     target: Option<f64>,
     scale_mu: bool,
 ) -> Result<(Vec<Lane>, State), String> {
-    use chronopath::metal::Metal;
-    use std::sync::Mutex;
-    static ENGINE: Mutex<Option<Metal>> = Mutex::new(None);
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    let gpu = gpu::Cuda::new().map_err(device_error)?;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     let gpu = {
+        use gpu::Metal;
+        use std::sync::Mutex;
+        static ENGINE: Mutex<Option<Metal>> = Mutex::new(None);
         let mut engine = ENGINE.lock().map_err(|_| "Metal init poisoned")?;
         if engine.is_none() {
-            *engine = Some(Metal::new().map_err(metal_error)?);
+            *engine = Some(Metal::new().map_err(device_error)?);
             METAL_INITS.fetch_add(1, Relaxed);
         }
         engine.as_ref().unwrap().clone()
@@ -430,17 +497,17 @@ fn device(
     };
     let valid = &state.valid;
     if valid.is_empty() {
-        return Ok((out, State::Metal(Box::new(state))));
+        return Ok((out, State::Device(Box::new(state))));
     }
     let inputs: Vec<_> = grids.into_iter().flatten().collect();
-    METAL_SOLVES.fetch_add(1, Relaxed);
+    GPU_SOLVES.fetch_add(1, Relaxed);
     let (batch, budgets) = if let Some(t) = target.filter(|_| scale_mu) {
-        let (b, audit) = gpu.solve_budget(&inputs, t).map_err(metal_error)?;
+        let (b, audit) = gpu.solve_budget(&inputs, t).map_err(device_error)?;
         (b, Some(audit))
     } else {
         (
             gpu.solve(&inputs, &vec![mu; inputs.len()])
-                .map_err(metal_error)?,
+                .map_err(device_error)?,
             None,
         )
     };
@@ -463,12 +530,35 @@ fn device(
         out[i] = (status, l.forward(&p.x, p.seconds), diag, flag.into());
     }
     state.batch = Some(batch);
-    Ok((out, State::Metal(Box::new(state))))
+    Ok((out, State::Device(Box::new(state))))
 }
 
 #[pymodule]
 mod _native {
     use super::*;
+    #[pyfunction]
+    fn has_cuda() -> bool {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            gpu::has_cuda()
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            false
+        }
+    }
+    #[pyfunction]
+    fn load_nvrtc(path: &std::ffi::CStr) -> bool {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            gpu::load_nvrtc(path)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = path;
+            false
+        }
+    }
     #[pyfunction]
     fn metal_source() -> &'static str {
         include_str!("../../src/metal/solver.metal")
@@ -486,7 +576,7 @@ mod _native {
         rows: Vec<(usize, bool)>,
         params: Vec<Vec<f64>>,
         options: (f64, f64, usize),
-        metal: bool,
+        backend: u8,
         target: Option<f64>,
         scale_mu: bool,
     ) -> PyResult<(Vec<Lane>, Prepared)> {
@@ -494,8 +584,8 @@ mod _native {
         if params.is_empty() || params.iter().any(|p| p.len() != l.inputs()) {
             return Err(PyValueError::new_err("invalid batch layout"));
         }
-        if metal && (options.1 != 1e-9 || options.2 != 100) {
-            return Err(PyValueError::new_err("Metal uses fixed solver settings"));
+        if backend != 0 && (options.1 != 1e-9 || options.2 != 100) {
+            return Err(PyValueError::new_err("GPU uses fixed solver settings"));
         }
         let op = Options {
             mu: options.0,
@@ -508,7 +598,7 @@ mod _native {
         {
             return Err(PyValueError::new_err("invalid solve budget"));
         }
-        py.detach(|| Prepared::compute(l, &params, op, metal, target, scale_mu))
+        py.detach(|| Prepared::compute(l, &params, op, backend, target, scale_mu))
             .map_err(PyRuntimeError::new_err)
     }
 
@@ -533,6 +623,9 @@ mod _native {
             ("live", LIVE.load(Relaxed)),
             ("cpu_solves", CPU_SOLVES.load(Relaxed)),
             ("cpu_linearizations", CPU_LINEARIZATIONS.load(Relaxed)),
+            ("cuda_inits", cuda_inits()),
+            ("cuda_solves", CUDA_SOLVES.load(Relaxed)),
+            ("cuda_products", CUDA_PRODUCTS.load(Relaxed)),
             ("metal_inits", METAL_INITS.load(Relaxed)),
             ("metal_solves", METAL_SOLVES.load(Relaxed)),
             ("metal_products", METAL_PRODUCTS.load(Relaxed)),

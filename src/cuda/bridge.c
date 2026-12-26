@@ -1,0 +1,262 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef void *Handle;
+typedef uint64_t Address;
+#define DRIVER(X) \
+    X(cuInit, unsigned) \
+    X(cuDeviceGetCount, int *) \
+    X(cuDeviceGetName, char *, int, int) \
+    X(cuDeviceTotalMem_v2, size_t *, int) \
+    X(cuDeviceGetAttribute, int *, int, int) \
+    X(cuDevicePrimaryCtxRetain, Handle *, int) \
+    X(cuDevicePrimaryCtxRelease_v2, int) \
+    X(cuCtxGetCurrent, Handle *) \
+    X(cuCtxGetId, Handle, unsigned long long *) \
+    X(cuCtxGetDevice, int *) \
+    X(cuCtxPushCurrent_v2, Handle) \
+    X(cuCtxPopCurrent_v2, Handle *) \
+    X(cuModuleLoadData, Handle *, const void *) \
+    X(cuModuleUnload, Handle) \
+    X(cuModuleGetFunction, Handle *, Handle, const char *) \
+    X(cuMemAlloc_v2, Address *, size_t) \
+    X(cuMemFree_v2, Address) \
+    X(cuMemcpyHtoD_v2, Address, const void *, size_t) \
+    X(cuMemcpyDtoH_v2, void *, Address, size_t) \
+    X(cuEventCreate, Handle *, unsigned) \
+    X(cuEventRecord, Handle, Handle) \
+    X(cuEventElapsedTime, float *, Handle, Handle) \
+    X(cuEventDestroy_v2, Handle) \
+    X(cuLaunchKernel, Handle, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, Handle, void **, void **)
+#define COMPILER(X) \
+    X(nvrtcCreateProgram, Handle *, const char *, const char *, int, const char **, const char **) \
+    X(nvrtcCompileProgram, Handle, int, const char **) \
+    X(nvrtcGetProgramLogSize, Handle, size_t *) \
+    X(nvrtcGetProgramLog, Handle, char *) \
+    X(nvrtcDestroyProgram, Handle *) \
+    X(nvrtcGetPTXSize, Handle, size_t *) \
+    X(nvrtcGetPTX, Handle, char *)
+#define DECLARE(name, ...) static int (*name)(__VA_ARGS__);
+DRIVER(DECLARE)
+COMPILER(DECLARE)
+DECLARE(nvrtcGetCUBINSize, Handle, size_t *)
+DECLARE(nvrtcGetCUBIN, Handle, char *)
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static Handle driver, compiler;
+static const char *names[] = {"forward", "products", "pack_and_phase_one", "pack_small",
+                              "pack_single", "unpack_forward", "pack_vjp", "unpack_vjp"};
+enum { KERNELS = sizeof(names) / sizeof(*names) };
+
+typedef struct Engine {
+    Handle ctx, module, functions[KERNELS];
+    unsigned long long id;
+    int device, retained;
+    struct Engine *next;
+} Engine;
+static Engine *cache;
+
+static void cleanup(void) {
+    while (cache) {
+        Engine *e = cache;
+        cache = e->next;
+        Handle prev;
+        unsigned long long id;
+        if (!cuCtxGetId(e->ctx, &id) && id == e->id && !cuCtxPushCurrent_v2(e->ctx)) {
+            cuModuleUnload(e->module);
+            cuCtxPopCurrent_v2(&prev);
+        }
+        if (e->retained) cuDevicePrimaryCtxRelease_v2(e->device);
+        free(e);
+    }
+}
+
+static Handle discover(const char *wheel) {
+    const char *libs[] = {"libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so", NULL};
+    Handle h = NULL;
+    for (int i = 0; libs[i] && !h; i++)
+        h = dlopen(libs[i], RTLD_NOW | RTLD_NOLOAD);
+    const char *path = getenv("CHRONOPATH_NVRTC_PATH");
+    if (!h && path && *path) h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h && wheel) h = dlopen(wheel, RTLD_NOW | RTLD_LOCAL);
+    for (int i = 0; libs[i] && !h; i++)
+        h = dlopen(libs[i], RTLD_NOW | RTLD_LOCAL);
+    return h;
+}
+
+static int initialize(const char *wheel) {
+    if (compiler) return 1;
+    if (!driver) driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!driver) return 0;
+#define LOAD_DRIVER(name, ...) if (!(name = dlsym(driver, #name))) return 0;
+    DRIVER(LOAD_DRIVER)
+    int count;
+    if (cuInit(0) || cuDeviceGetCount(&count) || !count) return 0;
+    Handle lib = discover(wheel);
+    if (!lib) return 0;
+#define LOAD_NVRTC(name, ...) if (!(name = dlsym(lib, #name))) { dlclose(lib); return 0; }
+    COMPILER(LOAD_NVRTC)
+    nvrtcGetCUBINSize = dlsym(lib, "nvrtcGetCUBINSize");
+    nvrtcGetCUBIN = dlsym(lib, "nvrtcGetCUBIN");
+    compiler = lib;
+    atexit(cleanup);
+    return 1;
+}
+
+int cpc_available(const char *wheel) {
+    pthread_mutex_lock(&lock);
+    int ok = initialize(wheel);
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
+static int compile(Engine *e, const char *src, int cc, int binary) {
+    if (binary && (!nvrtcGetCUBINSize || !nvrtcGetCUBIN)) return 0;
+    char arch[64];
+    snprintf(arch, sizeof arch, "--gpu-architecture=%s_%d", binary ? "sm" : "compute", cc);
+    const char *opts[] = {arch, "--std=c++17", "--fmad=false", "--ftz=false",
+                          "--prec-div=true", "--prec-sqrt=true"};
+    Handle program;
+    if (nvrtcCreateProgram(&program, src, "solver.cu", 0, NULL, NULL)) return 0;
+    int ok = 0;
+    size_t n;
+    char *data = NULL;
+    if (nvrtcCompileProgram(program, sizeof(opts)/sizeof(*opts), opts)) {
+        if (!binary && !nvrtcGetProgramLogSize(program, &n) && (data = malloc(n))
+            && !nvrtcGetProgramLog(program, data)) fprintf(stderr, "%s\n", data);
+    } else if (!(binary ? nvrtcGetCUBINSize : nvrtcGetPTXSize)(program, &n)
+               && (data = malloc(n)) && !(binary ? nvrtcGetCUBIN : nvrtcGetPTX)(program, data)
+               && !cuModuleLoadData(&e->module, data)) {
+        ok = 1;
+        for (int i = 0; i < KERNELS; i++) {
+            if (cuModuleGetFunction(&e->functions[i], e->module, names[i])) {
+                cuModuleUnload(e->module);
+                ok = 0;
+                break;
+            }
+        }
+    }
+    free(data);
+    nvrtcDestroyProgram(&program);
+    return ok;
+}
+
+Engine *cpc_open(const char *src, char *name, size_t capacity, uint64_t *limit, int *created) {
+    pthread_mutex_lock(&lock);
+    Handle ctx = NULL, popped;
+    Engine *result = NULL;
+    int device = 0, retained = 0, major, minor;
+    unsigned long long id;
+    size_t memory;
+    if (!initialize(NULL) || cuCtxGetCurrent(&ctx)) goto done;
+    if (!ctx) {
+        if (cuDevicePrimaryCtxRetain(&ctx, device)) goto done;
+        retained = 1;
+    }
+    if (cuCtxPushCurrent_v2(ctx)) goto release;
+    if (cuCtxGetId(ctx, &id) || cuCtxGetDevice(&device)
+        || cuDeviceGetName(name, capacity, device) || cuDeviceTotalMem_v2(&memory, device)) goto pop;
+    *limit = memory;
+    for (Engine *e = cache; e; e = e->next) {
+        if (e->ctx == ctx && e->device == device && e->id == id) {
+            result = e;
+            if (!e->retained && retained) {
+                e->retained = 1;
+                retained = 0;
+            }
+            goto pop;
+        }
+    }
+    if (cuDeviceGetAttribute(&major, 75, device) || cuDeviceGetAttribute(&minor, 76, device)) goto pop;
+    Engine *e = calloc(1, sizeof *e);
+    if (!e) goto pop;
+    e->ctx = ctx;
+    e->device = device;
+    e->id = id;
+    int cc = 10 * major + minor;
+    if (!compile(e, src, cc, 1) && !compile(e, src, cc, 0)) {
+        free(e);
+        goto pop;
+    }
+    e->retained = retained;
+    retained = 0;
+    e->next = cache;
+    result = cache = e;
+    *created = 1;
+pop:
+    cuCtxPopCurrent_v2(&popped);
+release:
+    if (retained) cuDevicePrimaryCtxRelease_v2(0);
+done:
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+
+static int enter(Engine *e) {
+    unsigned long long id;
+    return !cuCtxGetId(e->ctx, &id) && id == e->id && !cuCtxPushCurrent_v2(e->ctx);
+}
+
+static int launch(Engine *e, unsigned kernel, unsigned batch, Handle stream, void **args) {
+    unsigned threads = batch > 128 ? 128 : ((batch + 31) / 32) * 32;
+    return cuLaunchKernel(e->functions[kernel], (batch+threads-1)/threads, 1, 1,
+                          threads, 1, 1, 0, stream, args, NULL);
+}
+
+int cpc_launch(Engine *e, unsigned kernel, unsigned batch, Handle stream, void **args) {
+    Handle popped;
+    if (kernel >= KERNELS || !batch || batch > 65536 || !enter(e)) return -1;
+    int rc = launch(e, kernel, batch, stream, args);
+    cuCtxPopCurrent_v2(&popped);
+    return rc;
+}
+
+typedef struct { Engine *engine; Address data; } State;
+
+State *cpc_state(Engine *e, const float *input, size_t bytes) {
+    Handle popped;
+    if (!enter(e)) return NULL;
+    State *s = calloc(1, sizeof *s);
+    if (s) {
+        s->engine = e;
+        if (cuMemAlloc_v2(&s->data, bytes) || cuMemcpyHtoD_v2(s->data, input, bytes)) {
+            if (s->data) cuMemFree_v2(s->data);
+            free(s);
+            s = NULL;
+        }
+    }
+    cuCtxPopCurrent_v2(&popped);
+    return s;
+}
+
+void cpc_drop(State *s) {
+    Handle popped;
+    if (enter(s->engine)) {
+        cuMemFree_v2(s->data);
+        cuCtxPopCurrent_v2(&popped);
+    }
+    free(s);
+}
+
+double cpc_run(Engine *e, State *state, unsigned mode, unsigned *dims, float *io, size_t bytes) {
+    if (!enter(e)) return -1;
+    Handle start = NULL, stop = NULL, popped;
+    Address output = 0;
+    void *args[] = {&state->data, &output, dims};
+    float ms = -1;
+    if (cuMemAlloc_v2(&output, bytes) || cuMemcpyHtoD_v2(output, io, bytes)
+        || cuEventCreate(&start, 0) || cuEventCreate(&stop, 0)
+        || cuEventRecord(start, NULL) || launch(e, mode, dims[0], NULL, args)
+        || cuEventRecord(stop, NULL) || cuMemcpyDtoH_v2(io, output, bytes)
+        || cuEventElapsedTime(&ms, start, stop)) ms = -1;
+    if (start) cuEventDestroy_v2(start);
+    if (stop) cuEventDestroy_v2(stop);
+    if (output) cuMemFree_v2(output);
+    cuCtxPopCurrent_v2(&popped);
+    return ms / 1000.;
+}

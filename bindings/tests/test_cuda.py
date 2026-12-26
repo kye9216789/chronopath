@@ -1,0 +1,253 @@
+import ctypes as ct
+import gc
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import chronopath as cp
+
+cuda = pytest.mark.skipif(not cp.has_cuda(), reason="requires CUDA and NVRTC")
+
+
+def chain(n, graded=False, k=1):
+    t = np.arange(n + 1) / n
+    nodes = t * (0.65 + 0.35 * t) if graded else t
+    kinds = ("stop",) + ("free",) * (n - 1) + ("stop",)
+    stage = [[1, 0, -1, 1]] * k
+    if graded:
+        stage.append([0.4, 0.25, -1, 1])
+    rows = tuple((i, j == k) for i in range(n) for j in range(len(stage)))
+    spec = cp.Problem(nodes, kinds, rows, 0.02, "cuda")
+    return spec, np.array(stage * n, "f").ravel()
+
+
+def test_cuda_contract():
+    spec, p = chain(2)
+    with pytest.raises(TypeError):
+        spec.prepare(p.astype(float))
+    with pytest.raises(ValueError):
+        replace(spec, tolerance=1e-6)
+    if not cp.has_cuda():
+        with pytest.raises(RuntimeError, match="CUDA"):
+            spec.solve(p)
+
+
+@cuda
+@pytest.mark.parametrize("graded", [False, True])
+@pytest.mark.parametrize("n", [2, 15, 17, 31, 33, 63, 65, 129, 154, 192, 256, 512])
+def test_parity(n, graded):
+    s, p = chain(n, graded)
+    cpu = replace(s, backend="cpu")
+    d = np.random.default_rng(30).uniform(-0.5, 0.5, p.size).astype("f")
+    w = np.random.default_rng(31).uniform(-0.5, 0.5, s.outputs).astype("f")
+    x, direction = p.astype(float), d.astype(float)
+    gpu, ref = s.prepare(p), cpu.prepare(x)
+    y, j, v = (r.require().astype(float) for r in (gpu.result, gpu.jvp(d), gpu.vjp(w)))
+    h = 1e-4
+    fd = (
+        cpu.solve(x + h * direction).require() - cpu.solve(x - h * direction).require()
+    ) / (2 * h)
+    errors = [
+        np.max(abs(a - b))
+        for a, b in (
+            (y, ref.result.require()),
+            (j, ref.jvp(direction).require()),
+            (v, ref.vjp(w.astype(float)).require()),
+            (j, fd),
+            (v @ direction, w @ fd),
+        )
+    ]
+    print("parity", n, graded, *(float(e) for e in errors))
+    assert np.all(np.array(errors) <= [1e-4, 3e-5, 1e-5, 3e-5, 5e-5])
+
+
+@cuda
+def test_scaled_rows():
+    s, p = chain(2)
+    scales = np.exp2(np.arange(-99, 81, dtype="f"))
+    batch = np.tile(p, (len(scales), 1))
+    batch[:, :4] *= scales[:, None]
+    d = np.zeros_like(batch)
+    d[:, 3] = scales
+    w = np.zeros((len(scales), s.outputs), "f")
+    w[:, -1] = 1
+    gpu = s.prepare(batch)
+    cpu = replace(s, backend="cpu", tolerance=1e-12).prepare(batch.astype(float))
+    for a, b in [
+        (gpu.result, cpu.result),
+        (gpu.jvp(d), cpu.jvp(d.astype(float))),
+        (gpu.vjp(w), cpu.vjp(w.astype(float))),
+    ]:
+        np.testing.assert_allclose(a.require(), b.require(), rtol=1e-5, atol=2**-149)
+
+
+@cuda
+def test_limit():
+    spec, p = chain(16)
+    state = replace(spec, mu=1e-6).prepare(p)
+    assert state.result.status == ("PrecisionLimit",)
+    assert np.isfinite(state.result.values).all()
+    assert state.jvp(p).status == ("PrecisionLimit",)
+    assert state.vjp(np.ones(spec.outputs, "f")).status == ("PrecisionLimit",)
+    spec, p = chain(512)
+    for target, flag in [(0.04, "Met"), (0.01, "BoundExceeded")]:
+        r = spec.solve_budget(p, target=target)
+        assert r.status == ("PrecisionLimit",)
+        assert r.budget == (flag,)
+
+
+@cuda
+def test_concurrent_reuse():
+    spec, p = chain(15)
+    gc.collect()
+    before = cp.stats()
+    batch = np.tile(p, (3, 1))
+    batch[1, 0] = np.nan
+    state = spec.prepare(batch)
+    assert state.result.status[::2] == ("Converged",) * 2
+    assert np.isnan(state.result.values[1]).all()
+    with pytest.raises(TypeError):
+        state.jvp(batch.astype(float))
+
+    def product(i):
+        seed = np.full((3, spec.outputs if i % 2 else spec.inputs), i + 1, "f")
+        result = (state.vjp if i % 2 else state.jvp)(seed)
+        assert result.status[::2] == ("Ok",) * 2
+        assert np.isnan(result.values[1]).all()
+        return result.values.tobytes()
+
+    expected = list(map(product, range(8)))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(product, list(range(8)) * 4)) == expected * 4
+    state = None
+    gc.collect()
+    after = cp.stats()
+    assert after["live"] == before["live"]
+    assert after["cuda_inits"] == 1
+    assert after["cuda_solves"] - before["cuda_solves"] == 1
+    assert after["cuda_products"] - before["cuda_products"] == 40
+    assert after["cpu_solves"] == before["cpu_solves"]
+
+
+@pytest.fixture(scope="module")
+def launcher(tmp_path_factory):
+    torch = pytest.importorskip("torch")
+    torch.cuda.init()
+    src = Path(__file__).resolve().parents[2] / "src" / "cuda"
+    lib = tmp_path_factory.mktemp("cuda") / "bridge.so"
+    subprocess.run(
+        ["cc", "-O2", "-shared", "-fPIC", src / "bridge.c", "-ldl", "-o", lib],
+        check=True,
+    )
+    bridge = ct.CDLL(str(lib))
+    bridge.cpc_open.restype = ct.c_void_p
+    name, size, created = ct.create_string_buffer(256), ct.c_uint64(), ct.c_int()
+    engine = bridge.cpc_open(
+        (src / "solver.cu").read_bytes(),
+        name,
+        ct.c_size_t(256),
+        ct.byref(size),
+        ct.byref(created),
+    )
+    assert engine and created.value == 1
+
+    def launch(kernel, batch, *args):
+        values = [
+            (ct.c_uint32 * 4)(*arg)
+            if isinstance(arg, tuple)
+            else ct.c_void_p(arg.data_ptr())
+            for arg in args
+        ]
+        ptrs = (ct.c_void_p * len(args))(*(ct.addressof(x) for x in values))
+        stream = torch.cuda.current_stream().cuda_stream
+        assert (
+            bridge.cpc_launch(
+                ct.c_void_p(engine), kernel, batch, ct.c_void_p(stream), ptrs
+            )
+            == 0
+        )
+
+    return torch, launch
+
+
+@cuda
+@pytest.mark.parametrize("k", [1, 2, 4, 5, 8, 16, 32, 64])
+def test_recycled_cuda_buffers(launcher, k):
+    torch, launch = launcher
+    s, p = chain(2, k=k)
+    b, n, m = 33, 3, 2 * k
+    stride, width = 2 + 12 * n + 8 * m, 1 + 3 * n + 4 * m
+    fwd = (b, n, stride, max(n + 4, k))
+    rev = (b, n, stride, width)
+    layout = [
+        s.mu,
+        s.inputs,
+        0,
+        -1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        k,
+        -1,
+        0,
+        0,
+        0,
+        m,
+        *([0] * k),
+        *([2] * k),
+    ]
+    loss = np.zeros(s.outputs, "f")
+    loss[-1] = 1
+    ref = replace(s, backend="cpu").prepare(p.astype(float))
+    with torch.cuda.stream(torch.cuda.Stream()):
+        meta = torch.tensor(layout, device="cuda", dtype=torch.float32)
+        data = torch.tensor(np.tile(p, (b, 1)), device="cuda")
+        data[1, 0] = float("nan")
+        w = torch.tensor(np.tile(loss, (b, 1)), device="cuda")
+        w[1].zero_()
+        mask = torch.empty(b, device="cuda", dtype=torch.bool)
+        state, result, y, io, grad = buffers = [
+            data.new_empty((b, size))
+            for size in (stride, fwd[-1], 2 * n, width, s.inputs)
+        ]
+        baseline = None
+        for poison in [
+            0,
+            np.nan,
+            np.inf,
+            -np.inf,
+            1e-5,
+            1e5,
+            np.uint32(0xDEADBEEF).view("f").item(),
+        ]:
+            for buf in buffers:
+                buf.fill_(poison)
+            if k > 4:
+                launch(2, b, state, data, meta, fwd, result)
+            else:
+                launch(4 if k == 1 else 3, b, state, data, meta, fwd)
+            launch(0, b, state, result, fwd)
+            launch(5, b, y, mask, result, data, meta, fwd, state)
+            assert mask.sum().item() == b - 1 and not mask[1]
+            assert torch.isnan(y[1]).all() and not state[1].view(torch.int32).any()
+            launch(6, b, io, w, mask, rev)
+            launch(1, b, state, io, rev)
+            launch(7, b, grad, io, mask, meta, rev)
+            assert not grad[1].any()
+            got = (y.cpu().numpy().tobytes(), grad.cpu().numpy().tobytes())
+            if baseline is None:
+                baseline = got
+                np.testing.assert_allclose(y[0].cpu(), ref.result.require(), atol=1e-5)
+                np.testing.assert_allclose(
+                    grad[0].cpu(), ref.vjp(loss.astype(float)).require(), atol=1e-5
+                )
+            assert baseline == got

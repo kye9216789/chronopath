@@ -5,6 +5,29 @@ import numpy as np
 from . import _native
 
 has_metal = _native.has_metal
+stats = _native.stats
+
+
+def has_cuda():
+    if _native.has_cuda():
+        return True
+    from importlib.util import find_spec
+    from pathlib import Path
+    import sys
+
+    if sys.platform != "linux":
+        return False
+    for module, version in (("nvidia.cu13", 13), ("nvidia.cuda_nvrtc", 12)):
+        try:
+            spec = find_spec(module)
+        except ModuleNotFoundError:
+            continue
+        if spec is not None:
+            for root in spec.submodule_search_locations or ():
+                path = Path(root) / "lib" / f"libnvrtc.so.{version}"
+                if path.is_file() and _native.load_nvrtc(str(path)):
+                    return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -50,12 +73,12 @@ class Problem:
                or not 0 <= r[0] < len(nodes)-1 for r in rows) or any(
                     a[0] > b[0] for a, b in zip(rows, rows[1:])):
             raise ValueError("expected stage-ordered (int, bool) rows")
-        if (self.backend not in ("cpu", "metal") or not _positive(self.mu)
+        if (self.backend not in ("cpu", "metal", "cuda") or not _positive(self.mu)
                 or not _positive(self.tolerance) or self.tolerance >= 1
                 or type(self.iterations) is not int or self.iterations < 0):
             raise ValueError("invalid solver options")
-        if self.backend == "metal" and (self.tolerance != 1e-9 or self.iterations != 100):
-            raise ValueError("Metal has fixed convergence settings")
+        if self.backend != "cpu" and (self.tolerance != 1e-9 or self.iterations != 100):
+            raise ValueError(f"{self.backend} has fixed convergence settings")
         object.__setattr__(self, "nodes", tuple(map(float, nodes)))
         object.__setattr__(self, "kinds", kinds)
         object.__setattr__(self, "rows", rows)
@@ -83,10 +106,12 @@ class Problem:
         if budget is not None and not _positive(budget):
             raise ValueError("budget must be positive and finite")
         a = self._array(p, self.inputs)
+        if self.backend == "cuda" and not has_cuda():
+            raise RuntimeError("CUDA unavailable, check the driver, device and NVRTC")
         lanes, handle = _native.prepare(
             self.nodes, tuple(("free", "stop", "fixed").index(k) for k in self.kinds),
             self.rows, a.tolist(), (self.mu, self.tolerance, self.iterations),
-            self.backend == "metal", budget, scale_mu)
+            ("cpu", "metal", "cuda").index(self.backend), budget, scale_mu)
         return Prepared(self, self._result(lanes, p.ndim, self.outputs), handle)
 
     def prepare(self, p):

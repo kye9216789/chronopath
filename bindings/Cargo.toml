@@ -9,6 +9,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [features]
+cuda = ["chronopath/cuda"]
 metal = ["chronopath/metal"]
 
 [dependencies]

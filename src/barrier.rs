@@ -513,7 +513,10 @@ pub(crate) fn audit_gradient(problem: &Problem<'_>, x: &[f64], mu: f64) -> Optio
     Some(solver.system(x, &s).ok()?.g)
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(any(
+    all(feature = "metal", target_os = "macos"),
+    all(feature = "cuda", target_os = "linux")
+))]
 pub(crate) fn replay_gpu(grid: &Grid, x: &[f64], mu: f64) -> Option<(f64, f64)> {
     if x.iter()
         .zip(&grid.fixed)

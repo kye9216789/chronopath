@@ -318,7 +318,7 @@ impl FramePrefix {
                     layout,
                     &unpack(params, count, metal),
                     options,
-                    metal,
+                    u8::from(metal),
                     None,
                     false,
                 )

@@ -10,6 +10,7 @@ num-traits = "0.2"
 
 [features]
 metal = []
+cuda = []
 
 [[example]]
 name = "metal_bench"
