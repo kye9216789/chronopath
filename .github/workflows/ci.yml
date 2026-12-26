@@ -63,12 +63,21 @@ jobs:
         run: |
           python -m venv --system-site-packages .gpu
           .gpu/bin/python -m pip install dist/*.whl pytest
-          .gpu/bin/python -I - <<'PY'
+          require_cuda() {
+            .gpu/bin/python -I -B - "$@" <<'PY'
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
           import pytest
 
           class RequireCuda:
               def __init__(self):
                   self.skips = []
+                  self.selected = Counter()
+
+              def pytest_collection_finish(self, session):
+                  self.selected.update(item.path.resolve() for item in session.items)
 
               def pytest_collectreport(self, report):
                   if report.skipped:
@@ -78,15 +87,20 @@ jobs:
                   if report.skipped:
                       self.skips.append(report.nodeid)
 
+          modules = sys.argv[1:]
           guard = RequireCuda()
-          status = pytest.main([
-              "-q", "-rs", "bindings/tests/test_cuda.py",
-              "bindings/tests/test_cuda_torch.py", "bindings/tests/test_cuda_jax.py",
-          ], plugins=[guard])
+          status = pytest.main(["-q", "-rs", *modules], plugins=[guard])
           if guard.skips:
               raise SystemExit(f"CUDA required, {len(guard.skips)} skipped: {guard.skips[0]}")
-          raise SystemExit(status)
+          if status:
+              raise SystemExit(status)
+          for module in modules:
+              if not guard.selected[Path(module).resolve()]:
+                  raise SystemExit(f"CUDA required, no tests selected in {module}")
           PY
+          }
+          require_cuda bindings/tests/test_cuda.py bindings/tests/test_cuda_torch.py
+          XLA_PYTHON_CLIENT_PREALLOCATE=false require_cuda bindings/tests/test_cuda_jax.py
       - name: Test installed wheel on CPU
         run: |
           python -m venv .cpu
