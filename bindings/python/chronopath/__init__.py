@@ -5,6 +5,8 @@ import numpy as np
 from . import _native
 from . import clock as clock
 
+from .retime import RetimeResult as RetimeResult, RetimeStatus as RetimeStatus, retime as retime
+
 has_metal = _native.has_metal
 stats = _native.stats
 

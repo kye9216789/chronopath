@@ -1,3 +1,4 @@
+from abc import ABC, abstractmethod
 from numbers import Integral
 
 import numpy as np
@@ -61,7 +62,60 @@ def _knots(x, xp):
     return x, valid
 
 
-class PiecewisePolynomial:
+class AbstractGeometricPath(ABC):
+    @property
+    @abstractmethod
+    def path_interval(self): ...
+
+    @property
+    @abstractmethod
+    def dof(self): ...
+
+    @abstractmethod
+    def __call__(self, s, order=0): ...
+
+    @property
+    def duration(self):
+        start, end = self.path_interval
+        return end - start
+
+    @property
+    def waypoints(self):
+        return None
+
+    def eval(self, s):
+        return self(s)
+
+    def evald(self, s):
+        return self(s, 1)
+
+    def evaldd(self, s):
+        return self(s, 2)
+
+    def jets(self, s, order=2):
+        return tuple(self(s, i) for i in range(order + 1))
+
+
+class PiecewisePolynomial(AbstractGeometricPath):
+    @property
+    def dof(self):
+        return int(np.prod(self.c.shape[2:]))
+
+    @property
+    def waypoints(self):
+        return self.x, self(self.x)
+
+    def serialize(self):
+        if self._xp is not np:
+            raise TypeError("serialization requires host arrays")
+        return dict(
+            breakpoints=self.x.tolist(), coefficients=self.c.tolist(), axis=self.axis
+        )
+
+    @staticmethod
+    def deserialize(data):
+        return PiecewisePolynomial(**data)
+
     def __init__(self, breakpoints, coefficients, *, axis=0):
         xp = _namespace(coefficients)
         self.x, self._valid = _knots(breakpoints, xp)
@@ -143,3 +197,88 @@ def quintic_hermite(breakpoints, q, q_s, q_ss):
     c4 = (-15 * delta + 7 * slope - 2 * curvature) / h / h
     c5 = (6 * delta - 3 * slope + curvature) / h / h / h
     return PiecewisePolynomial(x, xp.stack((c5, c4, c3, a, b, q[:-1])))
+
+
+PiecewisePolynomialPath = PiecewisePolynomial
+
+
+class QuinticHermitePath(PiecewisePolynomial):
+    def __init__(self, breakpoints, q, q_s, q_ss):
+        path = quintic_hermite(breakpoints, q, q_s, q_ss)
+        super().__init__(path.x, path.c)
+
+
+class PolynomialPath(PiecewisePolynomial):
+    def __init__(self, coeff, s_start=0.0, s_end=1.0):
+        if not len(coeff):
+            raise ValueError("expected ascending powers per joint")
+        rows = [coeff] if np.isscalar(coeff[0]) else coeff
+        if any(np.ndim(row) != 1 or not len(row) for row in rows):
+            raise ValueError("expected ascending powers per joint")
+        self.coeff = np.zeros((len(rows), max(map(len, rows))))
+        for i, row in enumerate(rows):
+            self.coeff[i, : len(row)] = row
+        shift = np.polynomial.Polynomial([s_start, 1])
+        local = [np.polynomial.Polynomial(row)(shift).coef for row in self.coeff]
+        c = np.zeros((self.coeff.shape[1], 1, len(local)))
+        for j, row in enumerate(local):
+            c[-len(row) :, 0, j] = row[::-1]
+        super().__init__([s_start, s_end], c if len(local) > 1 else c[..., 0])
+
+
+class SplineInterpolator(PiecewisePolynomial):
+    def __init__(self, ss_waypoints, waypoints, bc_type="not-a-knot"):
+        from scipy.interpolate import CubicSpline
+
+        self.cspl = CubicSpline(ss_waypoints, waypoints, bc_type=bc_type)
+        super().__init__(self.cspl.x, self.cspl.c)
+        self.ss_waypoints = self.x
+
+
+class SimplePath(PiecewisePolynomial):
+    def __init__(self, x, y, yd=None):
+        from scipy.interpolate import CubicHermiteSpline
+
+        x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+        if y.ndim == 1:
+            y = y[:, None]
+        if yd is None:
+            yd = np.zeros_like(y)
+            yd[1:-1] = (y[2:] - y[:-2]) / (x[2:] - x[:-2])[:, None]
+        spline = CubicHermiteSpline(x, y, np.asarray(yd).reshape(y.shape))
+        super().__init__(spline.x, spline.c)
+
+    @property
+    def waypoints(self):
+        return self(self.x)
+
+
+class UnivariateSpline(AbstractGeometricPath):
+    def __init__(self, ss_waypoints, waypoints, **options):
+        from scipy.interpolate import UnivariateSpline as Fit
+
+        self.x, _ = _knots(ss_waypoints, np)
+        self.y = np.asarray(waypoints)
+        if self.y.ndim not in (1, 2) or len(self.y) != len(self.x):
+            raise ValueError("expected one waypoint per knot")
+        self.splines = [
+            Fit(self.x, row, **options) for row in self.y.reshape(len(self.x), -1).T
+        ]
+
+    @property
+    def dof(self):
+        return len(self.splines)
+
+    @property
+    def path_interval(self):
+        return self.x[0], self.x[-1]
+
+    @property
+    def waypoints(self):
+        return self.x, self.y
+
+    def __call__(self, s, order=0):
+        return np.stack([f(s, nu=order) for f in self.splines], -1)
+
+
+UnivariateSplineInterpolator = UnivariateSpline
