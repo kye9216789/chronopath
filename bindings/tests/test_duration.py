@@ -178,3 +178,33 @@ def test_inward_saturation(backend):
             assert box[2] <= box[1] * Fraction(x) <= box[3]
         if backend == "cpu":
             assert np.all(r.x == np.nextafter(1 / box[1], direction))
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_projected_stage_tangent(backend):
+    with localcontext() as ctx:
+        ctx.prec = 80
+        for k, j in [(52, 52), (28, 52), (14, 23)]:
+            h = 2.**-k
+            length = 1. if k == 52 else h
+            a = 2.**(k-j-1)
+            for limit in (np.nextafter(a, 0.), a, np.nextafter(a, inf), 2.):
+                b, cap = (3, 3+2.**(1-j)) if limit == 2 else (1, 2)
+                rows = [[(1, 0, -2, limit)], [(0, b, 0, cap)], []]
+                target = 1.5 * length
+                r = solve_duration([0, h/2, length], rows, target, start=(0, 1),
+                                   end=(0, 1), backend=backend)
+                assert r.status == "Ok"
+                slope = min(D(limit), (D(cap)-b)/(b*D(h)))
+                alpha = (2/(1+(1+D(h)*slope).sqrt())/D("1.5"))**2
+                u = alpha*slope
+                np.testing.assert_allclose([r.u[0], r.du_dt[0]],
+                                           [float(u), float(-2*u/D(target))], rtol=1e-14)
+                assert r.jvp([0]*3, [0]*3, 1)[2].tobytes() == r.du_dt.tobytes()
+                da, _, du = r.jvp([1]*3, [1]*3)
+                assert du[0] == pytest.approx(da*float(slope), rel=1e-14, abs=0)
+                for acc in (Fraction(r.u[0]), (Fraction(r.x[1])-Fraction(r.x[0]))/Fraction(h)):
+                    assert -2 <= acc <= limit
+                assert 0 <= b*Fraction(r.x[1]) <= cap
+                with pytest.raises(ValueError, match="nonfinite duration tangent"):
+                    r.jvp([0, 1e308, 0], [0]*3)

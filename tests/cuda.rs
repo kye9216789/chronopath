@@ -1780,3 +1780,41 @@ fn duration_direct_projection() {
         }
     }
 }
+
+#[test]
+fn duration_projected_stage_tangent() {
+    use chronopath::{
+        duration::{DurationStatus, solve_duration},
+        grid::ReachGrid,
+        reachability::Interval,
+    };
+    let z = Interval::new(0., 1.).unwrap();
+    for precision in [ReachPrecision::F64, ReachPrecision::F32] {
+        let gpu = DurationCuda::new(precision).unwrap();
+        for (k, j) in [(52, 52), (28, 52), (14, 23)] {
+            let h = 2f64.powi(-k);
+            let length = if k == 52 { 1. } else { h };
+            let a = 2f64.powi(k - j - 1);
+            for limit in [a.next_down(), a, a.next_up(), 2.] {
+                let mut g = ReachGrid::new(&[0., h / 2., length]).unwrap();
+                g.add(0, 1., 0., -2., limit).unwrap();
+                if limit == 2. {
+                    g.add(1, 0., 3., 0., 3. + 2f64.powi(1 - j)).unwrap();
+                } else {
+                    g.add(1, 0., 1., 0., 2.).unwrap();
+                }
+                let t = 1.5 * length;
+                let cpu = solve_duration(&g, z, z, t);
+                let batch = gpu.solve(&[(g.clone(), z, z)], &[t]).unwrap();
+                let r = &batch.results[0];
+                assert_eq!(r.status, DurationStatus::Ok);
+                if k != 14 || matches!(precision, ReachPrecision::F32) {
+                    assert!(r.escalated);
+                }
+                assert!((r.u[0] / cpu.u[0] - 1.).abs() < 1e-14);
+                assert!((r.du_dt[0] / cpu.du_dt[0] - 1.).abs() < 1e-14);
+                assert_eq!(r.jvp(&g, &[0.; 3], &[0.; 3], 1.).unwrap().u, r.du_dt);
+            }
+        }
+    }
+}

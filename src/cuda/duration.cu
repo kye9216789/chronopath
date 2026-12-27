@@ -1,8 +1,10 @@
 
 #ifdef REACH_FLOAT
 constexpr Real time_tol = 0x1p-20f;
+constexpr Real jump_tol = 0x1p-9f;
 #else
 constexpr Real time_tol = 0x1p-49;
+constexpr Real jump_tol = duration_resolution;
 #endif
 
 __device__ bool physical_rows(const Row *rows, Node node, double x, double y, double u) {
@@ -116,11 +118,16 @@ extern "C" __global__ void duration(const double *input, Real *output, Params p)
         outer[i]=a;
         limits[i]=b;
     }
+    Real slope_width=0;
     for (unsigned i=0; i+1<n; ++i) {
         Range a=limits[i], b=limits[i+1];
         Real width = add_up(sub_up(outer[i].hi,a.hi),sub_up(a.lo,outer[i].lo));
         Real next = add_up(sub_up(outer[i+1].hi,b.hi),sub_up(b.lo,outer[i+1].lo));
-        if (add_up(width,next)>mul_down(root_down(resolution),lower(nodes[i].span))) return;
+        Real uncertainty=add_up(width,next);
+        Real jump=fmax(fabs(b.hi-a.hi),fabs(b.lo-a.lo));
+        if (uncertainty>mul_down(jump_tol,jump)) return;
+        slope_width=fmax(slope_width,div_up(uncertainty,lower(nodes[i].span)));
+        if (slope_width>root_down(resolution)) return;
         if (!isfinite(a.hi) || !isfinite(b.hi) ||
             !physical_rows(rows,nodes[i],a.lo,b.lo,(b.lo-a.lo)/nodes[i].span) ||
             !physical_rows(rows,nodes[i],a.hi,b.hi,(b.hi-a.hi)/nodes[i].span)) return;
@@ -157,7 +164,7 @@ extern "C" __global__ void duration(const double *input, Real *output, Params p)
         if (!isfinite(err) || !isfinite(slope.value) || slope.value>=0) return;
         if (fabs(time.value-requested)<=double(time_tol)*requested) {
             Real da=1/slope.value;
-            if (!isfinite(da) || fabs(da)<min_normal) return;
+            if (!isfinite(da) || fabs(da)<min_normal || mul_up(fabs(da),slope_width)>root_down(resolution)) return;
             for (unsigned i=0; i<n; ++i) {
                 dx[i]=da*(limits[i].hi-limits[i].lo);
                 if (!isfinite(dx[i])) return;

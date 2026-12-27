@@ -1789,6 +1789,16 @@ impl DurationLayout {
     }
 }
 
+fn compensated_jump(x: f64, y: f64) -> (f64, f64) {
+    let jump = y - x;
+    let error = if y.abs() >= x.abs() {
+        (y - jump) - x
+    } else {
+        y - (jump + x)
+    };
+    (jump, error)
+}
+
 impl DurationCuda {
     pub fn new(precision: ReachPrecision) -> Result<Self, Error> {
         unsafe { Self::for_stream(precision, std::ptr::null_mut(), -1) }
@@ -1898,6 +1908,17 @@ impl DurationCuda {
                     r.u = v[n..2 * n - 1].to_vec();
                     r.dx_dt = v[2 * n..3 * n].to_vec();
                     r.du_dt = v[3 * n..4 * n - 1].to_vec();
+                    r.stage_diff = grid
+                        .spans
+                        .iter()
+                        .enumerate()
+                        .map(|(i, h)| {
+                            let (f, ef) = compensated_jump(r.fast[i], r.fast[i + 1]);
+                            let (s, es) = compensated_jump(r.slow[i], r.slow[i + 1]);
+                            let (delta, error) = compensated_jump(s, f);
+                            (delta + (error + (ef - es))) / h
+                        })
+                        .collect();
                 }
                 r
             })

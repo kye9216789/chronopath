@@ -1089,6 +1089,7 @@ mod _native {
                 d.set_item("d_alpha_dt", r.d_alpha_dt)?;
                 d.set_item("dx_dt", r.dx_dt)?;
                 d.set_item("du_dt", r.du_dt)?;
+                d.set_item("stage_diff", r.stage_diff)?;
                 d.set_item("escalated", r.escalated)?;
                 d.set_item("fast", r.fast)?;
                 d.set_item("slow", r.slow)?;
