@@ -1716,3 +1716,105 @@ fn cost_tangent_round_trip_and_constant_shift() {
         .unwrap();
     assert!((shifted.results()[0].as_ref().unwrap().x[1] - 2.).abs() < 1e-6);
 }
+
+#[test]
+fn duration_batch() {
+    use chronopath::{duration::DurationStatus::*, grid::ReachGrid, reachability::Interval};
+    let nodes: Vec<_> = (0..=128).map(|i| i as f64 / 128.).collect();
+    let mut g = ReachGrid::new(&nodes).unwrap();
+    for i in 0..128 {
+        g.add(i, 1., 0., -1., 1.).unwrap();
+        g.add(i, 0., 1., 0., 4.).unwrap();
+    }
+    let rest = Interval::new(0., 0.).unwrap();
+    let lane = (g, rest, rest);
+    for precision in [ReachPrecision::F64, ReachPrecision::F32] {
+        let gpu = DurationCuda::new(precision).unwrap();
+        let batch = gpu
+            .solve(&vec![lane.clone(); 4], &[1., 3., 2., f64::NAN])
+            .unwrap();
+        let r = &batch.results;
+        assert_eq!(
+            r.iter().map(|v| v.status).collect::<Vec<_>>(),
+            [BelowMinimumDuration, Ok, Ok, InvalidInput]
+        );
+        assert!(!r[0].escalated && !r[1].escalated && r[2].escalated);
+        assert!(r[2].d_alpha_dt.is_none());
+        let tol = if matches!(precision, ReachPrecision::F64) {
+            1e-12
+        } else {
+            1e-5
+        };
+        assert!((r[1].seconds.unwrap() - 3.).abs() < tol);
+        assert!((r[1].d_alpha_dt.unwrap() + 8. / 27.).abs() < tol);
+    }
+}
+
+#[test]
+fn duration_direct_projection() {
+    use chronopath::{duration::DurationStatus, grid::ReachGrid, reachability::Interval};
+    let rest = Interval::new(0., 0.).unwrap();
+    for precision in [ReachPrecision::F64, ReachPrecision::F32] {
+        let gpu = DurationCuda::new(precision).unwrap();
+        for (n, speed, acc, coupling, irregular) in [
+            (100, 2., 1., 0., false),
+            (128, 1.7, 1.3, 0., false),
+            (64, 2., 1., 0.25, false),
+            (128, 2., 1., 0., true),
+        ] {
+            let nodes: Vec<_> = (0..=n)
+                .map(|i| {
+                    let t = i as f64 / n as f64;
+                    if irregular { t * (0.65 + 0.35 * t) } else { t }
+                })
+                .collect();
+            let mut g = ReachGrid::new(&nodes).unwrap();
+            for i in 0..n {
+                g.add(i, 1., coupling, -acc, acc).unwrap();
+                g.add(i, 0., 1., 0., speed * speed).unwrap();
+            }
+            let batch = gpu.solve(&[(g, rest, rest)], &[3.]).unwrap();
+            let r = &batch.results[0];
+            assert_eq!(r.status, DurationStatus::Ok);
+            assert!(!r.escalated);
+        }
+    }
+}
+
+#[test]
+fn duration_projected_stage_tangent() {
+    use chronopath::{
+        duration::{DurationStatus, solve_duration},
+        grid::ReachGrid,
+        reachability::Interval,
+    };
+    let z = Interval::new(0., 1.).unwrap();
+    for precision in [ReachPrecision::F64, ReachPrecision::F32] {
+        let gpu = DurationCuda::new(precision).unwrap();
+        for (k, j) in [(52, 52), (28, 52), (14, 23)] {
+            let h = 2f64.powi(-k);
+            let length = if k == 52 { 1. } else { h };
+            let a = 2f64.powi(k - j - 1);
+            for limit in [a.next_down(), a, a.next_up(), 2.] {
+                let mut g = ReachGrid::new(&[0., h / 2., length]).unwrap();
+                g.add(0, 1., 0., -2., limit).unwrap();
+                if limit == 2. {
+                    g.add(1, 0., 3., 0., 3. + 2f64.powi(1 - j)).unwrap();
+                } else {
+                    g.add(1, 0., 1., 0., 2.).unwrap();
+                }
+                let t = 1.5 * length;
+                let cpu = solve_duration(&g, z, z, t);
+                let batch = gpu.solve(&[(g.clone(), z, z)], &[t]).unwrap();
+                let r = &batch.results[0];
+                assert_eq!(r.status, DurationStatus::Ok);
+                if k != 14 || matches!(precision, ReachPrecision::F32) {
+                    assert!(r.escalated);
+                }
+                assert!((r.u[0] / cpu.u[0] - 1.).abs() < 1e-14);
+                assert!((r.du_dt[0] / cpu.du_dt[0] - 1.).abs() < 1e-14);
+                assert_eq!(r.jvp(&g, &[0.; 3], &[0.; 3], 1.).unwrap().u, r.du_dt);
+            }
+        }
+    }
+}

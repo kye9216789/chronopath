@@ -365,9 +365,18 @@ fn export_sets(sets: &[Option<Region>]) -> Result<Vec<Option<Interval>>, Error> 
 
 impl ReachGrid {
     pub fn reachability(&self, start: Interval, end: Interval) -> Result<Reachability, Error> {
+        self.reachability_with_extrema(start, end, None)
+    }
+
+    pub(crate) fn reachability_with_extrema(
+        &self,
+        start: Interval,
+        end: Interval,
+        extrema: Option<&mut Vec<(Q, Q)>>,
+    ) -> Result<Reachability, Error> {
         Interval::new(start.lo, start.hi)?;
         Interval::new(end.lo, end.hi)?;
-        match self.exact_reachability(start, end) {
+        match self.exact_reachability(start, end, extrema) {
             Err(Error::Numerical) => Ok(Reachability {
                 status: Status::UnresolvedPredicate,
                 unresolved_predicates: 1,
@@ -385,7 +394,12 @@ impl ReachGrid {
         }
     }
 
-    fn exact_reachability(&self, start: Interval, end: Interval) -> Result<Reachability, Error> {
+    fn exact_reachability(
+        &self,
+        start: Interval,
+        end: Interval,
+        profiles: Option<&mut Vec<(Q, Q)>>,
+    ) -> Result<Reachability, Error> {
         let n = self.spans.len();
         let spans: Vec<_> = self.spans.iter().copied().map(q).collect();
         let feasible: Vec<_> = self
@@ -481,6 +495,18 @@ impl ReachGrid {
             x = y;
         }
         result.status = Status::Ok;
+        if let Some(profiles) = profiles {
+            for (back, forward) in k.into_iter().zip(l) {
+                let (Some(b), Some(f)) = (back, forward) else {
+                    return Err(Error::Numerical);
+                };
+                let fast = match (b.hi, f.hi) {
+                    (Some(x), Some(y)) => x.min(y),
+                    (x, y) => x.or(y).ok_or(Error::Numerical)?,
+                };
+                profiles.push((fast, b.lo.max(f.lo)));
+            }
+        }
         result.monotone_successor = monotone;
         result.seconds = Some(seconds);
         Ok(result)

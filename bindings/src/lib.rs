@@ -1003,18 +1003,16 @@ mod _native {
     }
     type ReachLane = (Vec<Vec<[f64; 4]>>, [f64; 2], [f64; 2]);
 
-    #[pyfunction]
-    #[pyo3(signature=(nodes, lanes, backend="cpu"))]
-    fn reachability<'py>(
-        py: Python<'py>,
-        nodes: Vec<f64>,
-        lanes: Vec<ReachLane>,
-        backend: &str,
-    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
+    type ReachProblem = (
+        chronopath::grid::ReachGrid,
+        chronopath::reachability::Interval,
+        chronopath::reachability::Interval,
+    );
+    fn reach_problems(nodes: &[f64], lanes: Vec<ReachLane>) -> PyResult<Vec<ReachProblem>> {
         use chronopath::{grid::ReachGrid, reachability::Interval};
-        use pyo3::types::PyDict;
+
         let invalid = |e| PyValueError::new_err(format!("reachability input: {e:?}"));
-        let template = ReachGrid::new(&nodes).map_err(invalid)?;
+        let template = ReachGrid::new(nodes).map_err(invalid)?;
         if lanes.is_empty() {
             return Err(PyValueError::new_err("empty reachability batch"));
         }
@@ -1035,6 +1033,81 @@ mod _native {
                 Interval::new(el, eh).map_err(invalid)?,
             ));
         }
+        Ok(problems)
+    }
+
+    #[pyfunction]
+    #[pyo3(signature=(nodes,lanes,targets,backend="cpu",saturate=false))]
+    fn duration<'py>(
+        py: Python<'py>,
+        nodes: Vec<f64>,
+        lanes: Vec<ReachLane>,
+        targets: Vec<f64>,
+        backend: &str,
+        saturate: bool,
+    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
+        let problems = reach_problems(&nodes, lanes)?;
+        if targets.len() != problems.len() {
+            return Err(PyValueError::new_err("expected one target per lane"));
+        }
+        let results = py.detach(|| match backend {
+            "cpu" => Ok(problems
+                .iter()
+                .zip(&targets)
+                .map(|((g, s, e), &t)| chronopath::duration::solve_duration(g, *s, *e, t))
+                .collect::<Vec<_>>()),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            "cuda64" | "cuda32" => {
+                let precision = if backend == "cuda64" {
+                    gpu::ReachPrecision::F64
+                } else {
+                    gpu::ReachPrecision::F32
+                };
+                gpu::DurationCuda::new(precision)
+                    .and_then(|gpu| gpu.solve(&problems, &targets))
+                    .map(|b| b.results)
+                    .map_err(|e| PyRuntimeError::new_err(format!("CUDA duration: {e:?}")))
+            }
+            _ => Err(PyValueError::new_err(
+                "unknown or unavailable duration backend",
+            )),
+        })?;
+        results
+            .into_iter()
+            .zip(&problems)
+            .map(|(r, (grid, _, _))| {
+                let r = if saturate { r.saturate(grid) } else { r };
+                let d = pyo3::types::PyDict::new(py);
+                d.set_item("status", format!("{:?}", r.status))?;
+                d.set_item("x", r.x)?;
+                d.set_item("u", r.u)?;
+                d.set_item("seconds", r.seconds)?;
+                d.set_item("alpha", r.alpha)?;
+                d.set_item("t_min", r.t_min)?;
+                d.set_item("t_max", r.t_max)?;
+                d.set_item("dwell_limit", r.dwell_limit)?;
+                d.set_item("d_alpha_dt", r.d_alpha_dt)?;
+                d.set_item("dx_dt", r.dx_dt)?;
+                d.set_item("du_dt", r.du_dt)?;
+                d.set_item("stage_diff", r.stage_diff)?;
+                d.set_item("escalated", r.escalated)?;
+                d.set_item("fast", r.fast)?;
+                d.set_item("slow", r.slow)?;
+                Ok(d)
+            })
+            .collect()
+    }
+
+    #[pyfunction]
+    #[pyo3(signature=(nodes, lanes, backend="cpu"))]
+    fn reachability<'py>(
+        py: Python<'py>,
+        nodes: Vec<f64>,
+        lanes: Vec<ReachLane>,
+        backend: &str,
+    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
+        use pyo3::types::PyDict;
+        let problems = reach_problems(&nodes, lanes)?;
         let results = py.detach(|| match backend {
             "cpu" => problems
                 .iter()
