@@ -200,10 +200,55 @@ def test_tilted_parallel_projection(backend, direction):
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_redundant_overflowing_radius(backend):
     rows = [(i, "left", 1., 0., -1., 1.) for i in range(2)]
-    for rhs, slope in ((1e200, 1e-150), (1e150, 1e-200), (1., 1e-310)):
-        cones = [(0, "left", 0., 0., rhs, [[slope, 0., 0.]])]
+    for rhs, slope, offset in ((1e200, 1e-150, 0.), (1e150, 1e-200, 0.), (1., 1e-310, 0.),
+                               (1e200, 1e-150, 1e160), (1e150, 1e-200, 1e110), (1., 1e-310, .5)):
+        cones = [(0, "left", 0., 0., rhs, [[slope, 0., offset]])]
         r = solve_cone_reachability(NODES[:3], rows, cones, .5, .5, backend=backend)
         assert r.status == "Ok"
         assert r.controllable == [[0., 2.5], [0., 1.5], [.5, .5]]
         assert r.reachable == r.controllable[::-1]
+        np.testing.assert_array_equal(r.x, [.5, 1.5, .5])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_shifted_parallel_singleton(backend):
+    for start, direction in ((1.5+2.**-51, (1., 3.)), (.75, (.1, .3))):
+        states = [start, start+1., start+2.]
+        for a, e in [(0., 0.)] if start == .75 else [(0., 0.), (0., 2.**-54), (-.5, 0.), (-.5, 2.**-54)]:
+            p = [[v, 0., -v] for v in direction]
+            cones = [(i, "left", a, 0., a+e, p) for i in range(2)]
+            r = solve_cone_reachability(NODES[:3], [], cones, start, start+2., backend=backend)
+            assert r.status == "Ok"
+            assert r.controllable == r.reachable == [[x, x] for x in states]
+            np.testing.assert_array_equal(r.x, states)
+            np.testing.assert_array_equal(r.u, [1., 1.])
+        cones = [(0, "left", 0., 0., 0., [[1., 0., -1.], [3., 0., np.nextafter(-3., 0.)]])]
+        r = solve_cone_reachability(NODES[:3], [], cones, start, start+2., backend=backend)
+        assert r.status == "Infeasible"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_distant_vertex_optimum(backend):
+    rows = [(1, "left", 1., 0., -1., 1.)]
+    for k in (30, 40, 54, 60):
+        v = 2.**-k
+        cones = [(0, "left", 1., 0., 2., [[v, 0., 1.]])]
+        r = solve_cone_reachability(NODES[:3], rows, cones, .5, .5, backend=backend)
+        assert r.status == "Ok"
+        peak = .5+1/(1+v)
+        tol = 4*np.finfo(np.float32 if backend == "cuda32" else float).eps
+        np.testing.assert_allclose(r.reachable[1], [0., peak], atol=0, rtol=tol)
+        np.testing.assert_allclose(r.x, [.5, peak, .5], atol=0, rtol=tol)
+        np.testing.assert_allclose(r.seconds, 2/(np.sqrt(.5)+np.sqrt(peak)), atol=0, rtol=tol)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_distant_vertex_lower_bound(backend):
+    rows = [(i, "left", 1., 0., -1., 1.) for i in range(2)]
+    for h, v in ((1., 1e-16), (1., 1e-17), (1., 1e-8), (1., 1e-7), (1e200, 1e-150)):
+        cones = [(0, "left", -h, -h, 0., [[v, v, 1.]])]
+        r = solve_cone_reachability(NODES[:3], rows, cones, .5, .5, backend=backend)
+        assert r.status == "Ok"
+        tol = 2*np.finfo(np.float32 if backend == "cuda32" else float).eps
+        np.testing.assert_allclose(r.reachable[1], [1/(h-v), 1.5], atol=0, rtol=tol)
         np.testing.assert_array_equal(r.x, [.5, 1.5, .5])

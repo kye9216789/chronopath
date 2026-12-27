@@ -349,3 +349,32 @@ fn parallel_phase_at_fixed_neighbors() {
         }
     }
 }
+
+#[test]
+fn shifted_parallel_phase() {
+    let start = 1.5 + 2f64.powi(-51);
+    for a in [0., -0.5] {
+        for e in [0., 2f64.powi(-54)] {
+            let mut grid = ConeGrid::new(&[0., 0.5, 1.]).unwrap();
+            for i in 0..2 {
+                grid.add(
+                    i,
+                    Left,
+                    ConeRow {
+                        a,
+                        b: 0.,
+                        rhs: a + e,
+                        p: vec![[1., 0., -1.], [3., 0., -3.]],
+                    },
+                )
+                .unwrap();
+            }
+            let seed = grid.phase_one(start, start + 2.);
+            if e == 0. {
+                assert_eq!(seed, Err(PhaseFailure::BoundaryOnly));
+            } else {
+                assert_eq!(seed.unwrap(), [start, start + 1., start + 2.]);
+            }
+        }
+    }
+}

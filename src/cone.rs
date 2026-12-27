@@ -395,24 +395,44 @@ impl Face {
         };
         let perp = norm(self.perpendicular(residual, d));
         if perp == 0. {
-            let center = if pivot[0] == -pivot[1] && pivot[2] == 0. {
-                x
+            let d = d / s1;
+            let signed = n.copysign(z(pivot)) * pivot[1].signum();
+            let anchored = pivot[0] == -pivot[1] && pivot[2] == 0.;
+            let tight =
+                d > 0. && d.mul_add(t, -h * signed).abs() <= 8. * f64::EPSILON * d.max(h.abs()) * n;
+            let centered = tight || (anchored && h.abs() <= d);
+            let (center, slack) = if !centered {
+                (0., t)
+            } else if anchored {
+                (x, residual(&self.t))
             } else {
-                -z(pivot) / pivot[1]
+                let y = -(q(pivot[0]) * q(x) + q(pivot[2])) / q(pivot[1]);
+                let margin = (q(a) * q(x) + q(self.t[1]) * &y + q(c)) / q(s0);
+                (y.to_f64().unwrap(), margin.to_f64().unwrap())
             };
-            let slack = residual(&self.t);
-            if slack < 0. && h.abs() <= d / s1 {
+            if centered && h.abs() <= d && slack < 0. {
                 *r = empty;
                 return;
             }
-            for slope in [d / s1 - h, -d / s1 - h] {
+            let shifted = centered && center.is_finite() && slack.is_finite();
+            for (slope, rhs) in [(d - h, t - signed), (-d - h, t + signed)] {
                 if slope == 0. {
-                    if slack.is_nan() || slack < 0. {
+                    let margin = if shifted { slack } else { rhs };
+                    if margin < 0. {
                         *r = empty;
                     }
                     continue;
                 }
-                let bound = center + restore(slack / slope);
+                let bound = if shifted {
+                    let y = center + restore(slack / slope);
+                    if y.abs() >= 0.5 * center.abs() {
+                        y
+                    } else {
+                        restore(rhs / slope)
+                    }
+                } else {
+                    restore(rhs / slope)
+                };
                 if bound.is_nan() {
                     *r = empty;
                     return;
@@ -739,6 +759,21 @@ impl ConeGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distant_vertex_half_lines() {
+        for (h, v) in [(1., 1e-16), (1., 1e-17), (1e200, 1e-150)] {
+            for sign in [-1., 1.] {
+                let face = Face {
+                    t: [0., h, 0.],
+                    z: vec![[0., sign * v, sign]],
+                };
+                let mut r = ALL;
+                face.restrict(0., &mut r);
+                assert_eq!((r.lo, r.hi), (1. / (h - v), f64::INFINITY));
+            }
+        }
+    }
 
     #[test]
     fn parallel_half_lines() {

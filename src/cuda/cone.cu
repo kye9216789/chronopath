@@ -112,20 +112,31 @@ struct Range{
             perp=residual.norm()/s0;
         }
         if(d>0&&perp==0){
-            R p=v.pivot(v),alpha=slope.pivot(v)/p,beta=c0.pivot(v)/p;
-            R center=-fused(alpha,fixed,beta);
-            R intercept=fused(-h,beta,offset);
-            R margin=fused(fused(-h,alpha,l),fixed,intercept);
-            if(intercept!=0&&fabs(margin)<=8*unit_eps*fabs(intercept))ambiguous=true;
-            R slack=margin/s0;
-            if(slack<0&&fabs(h)<=d){lo=1;hi=-1;return;}
+            R p=v.pivot(v),parallel=copysign(n/s0,z.pivot(v))*copysign(R(1),p);
+            R axis=d/s1,tilt=h/s1;
+            bool anchored=slope.pivot(v)==-p&&c0.pivot(v)==0;
+            bool tight=axis>0&&fabs(fused(axis,t/s0,-tilt*parallel))<=8*unit_eps*fmax(axis,fabs(tilt))*(n/s0);
+            bool centered=tight||(anchored&&fabs(h)<=d);
+            R center=0,slack=0;
+            if(centered){
+                R alpha=slope.pivot(v)/p,beta=c0.pivot(v)/p;
+                center=-fused(alpha,fixed,beta);
+                R intercept=fused(-h,beta,offset);
+                R margin=fused(fused(-h,alpha,l),fixed,intercept);
+                if(!isfinite(center)||!isfinite(margin)){ambiguous=true;return;}
+                if(intercept!=0&&fabs(margin)<=8*unit_eps*fabs(intercept))ambiguous=true;
+                slack=margin/s0;
+                if(slack<0&&fabs(h)<=d){lo=1;hi=-1;return;}
+            }
             for(int i=0;i<2;++i){
-                R a=(i?-d:d)/s1-h/s1;
+                R a=(i?-axis:axis)-tilt;
+                R rhs=t/s0+(i?parallel:-parallel);
                 if(a==0){
-                    if(!(slack>=0)){lo=1;hi=-1;return;}
+                    if(!((centered?slack:rhs)>=0)){lo=1;hi=-1;return;}
                     continue;
                 }
-                R bound=center+restore(slack/a,s0,s1);
+                R bound=centered?center+restore(slack/a,s0,s1):restore(rhs/a,s0,s1);
+                if(fabs(bound)<R(0.5)*fabs(center))bound=restore(rhs/a,s0,s1);
                 if(isnan(bound)){lo=1;hi=-1;return;}
                 if(a>0)hi=fmin(hi,bound);else lo=fmax(lo,bound);
             }
