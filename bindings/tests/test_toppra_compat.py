@@ -81,18 +81,31 @@ def test_cone_against_direct_rows(backend, scheme, robust):
     constraint = c.RobustLinear(ACC, AXES, scheme) if robust else Asymmetric()
     constraint.set_discretization_type(scheme)
     solver = TOPPRA([constraint], PATH, GRID, backend=backend)
-    rows = []
-    for i in range(8):
-        for side in ["left", "right"] if scheme or i == 7 else ["left"]:
-            for a in (1.0, -1.0):
-                rhs = (
-                    0.6
-                    if not robust and i == 7 and side == "right" and a == -1
-                    else 1.0
-                )
-                matrix = np.diag(AXES) if robust else Asymmetric.matrix.T
-                rows.append((i, side, a, 0.0 if robust else 0.1, rhs, matrix))
-    ref = solve_cone_reachability(GRID, [], rows, 0.0, 0.0, backend=backend)
+    matrix = np.diag(AXES) if robust else Asymmetric.matrix.T
+    rows = [
+        (i, "left", a, 0.0 if robust else 0.1, 1.0, matrix)
+        for i in range(8)
+        for _ in range(2 if robust and scheme else 1)
+        for a in (1.0, -1.0)
+    ]
+    if scheme and not robust:
+        rows.extend(
+            (i, "right", a, 0.1, 0.6 if i == 7 and a == -1 else 1.0, matrix)
+            for i in range(8)
+            for a in (1.0, -1.0)
+        )
+    if robust:
+        terminal_max = np.sqrt(1 - AXES[2] ** 2) / AXES[1]
+    else:
+        terminal_max, upper = 0.0, 8.0
+        for _ in range(60):
+            x = (terminal_max + upper) / 2
+            if 0.1 * x + np.linalg.norm(matrix @ [0.2, x, 1.0]) <= 0.8:
+                terminal_max = x
+            else:
+                upper = x
+    linear = [(8, "left", 0.0, 1.0, 0.0, terminal_max)]
+    ref = solve_cone_reachability(GRID, linear, rows, 0.0, 0.0, backend=backend)
     u, sd, _ = solver.compute_parameterization(0, 0)
     np.testing.assert_allclose(sd**2, ref.x, atol=2e-6)
     np.testing.assert_allclose(u, ref.u, atol=2e-6)
@@ -102,7 +115,9 @@ def test_cone_against_direct_rows(backend, scheme, robust):
         (solver.compute_controllable_sets(0, 0), "controllable", (0, np.inf), 0.0),
         (solver.compute_reachable_sets(0, 0), "reachable", 0.0, (0, np.inf)),
     ]:
-        direct = solve_cone_reachability(GRID, [], rows, start, end, backend=backend)
+        direct = solve_cone_reachability(
+            GRID, linear, rows, start, end, backend=backend
+        )
         np.testing.assert_allclose(values, getattr(direct, key), atol=2e-6)
     barrier = cp.retime(
         PATH, [constraint], gridpoints=GRID, mu=0.001, backend=backend, return_data=True
@@ -227,3 +242,154 @@ def test_python_planning():
     if not ta.constants.FOUND_OPENRAVE:
         with pytest.raises(ImportError, match="openravepy is required"):
             curve.compute_rave_trajectory()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("mu", [0.0, 1e-3])
+def test_common_terminal_acceleration(backend, mu):
+    class Terminal(c.ConicConstraint):
+        def __init__(self, limit):
+            super().__init__()
+            self.limit = limit
+
+        def compute_constraint_params(self, path, gridpoints):
+            a = np.ones((len(gridpoints), 1))
+            rhs = 2 * a
+            rhs[-1] = self.limit
+            bounds = np.tile([-2.0, 2.0], (len(gridpoints), 1))
+            bounds[-1] = [1.0, 2.0]
+            return a, a * 0, -rhs, np.zeros((*a.shape, 3, 3)), bounds, None
+
+    def solve(limit, *extra):
+        return cp.retime(
+            PATH,
+            [VEL, ACC, Terminal(limit), *extra],
+            gridpoints=GRID,
+            backend=backend,
+            mu=mu,
+        )
+
+    assert solve(0.0).status == "Infeasible"
+    assert solve(1.0).status == "Ok"
+    assert solve(1.0, c.LinearConstraint(ubound=[-2.0, 0.5])).status == "Infeasible"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("mu", [0.0, 1e-3])
+def test_constant_endpoint_cones(backend, mu):
+    class Cap(c.ConicConstraint):
+        def compute_constraint_params(self, path, gridpoints):
+            b = np.ones((len(gridpoints), 1))
+            rhs = 2 * b
+            rhs[[0, -1]] = 0
+            return b * 0, b, -rhs, np.zeros((*b.shape, 3, 3)), None, None
+
+    for start, end in [(0.0, 0.0), (0.1, 0.0), (0.0, 0.1)]:
+        result = cp.retime(
+            PATH,
+            [VEL, ACC, Cap()],
+            gridpoints=GRID,
+            backend=backend,
+            mu=mu,
+            v_start=start,
+            v_end=end,
+        )
+        assert result.status == ("Infeasible" if start or end else "Ok")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_terminal_projection_and_free_collocation_acceleration(backend):
+    grid = GRID[::4]
+    robust = c.RobustLinear(c.JointAccelerationConstraint([1.0], 0), [0.1] * 3, 0)
+    solver = TOPPRA([robust], PATH, grid, backend=backend)
+    np.testing.assert_allclose(
+        solver.compute_feasible_sets()[-1], [0.0, np.sqrt(99)], atol=2e-6
+    )
+    base = c.LinearConstraint(
+        [1.0],
+        [0.0],
+        [0.0],
+        [[1.0], [-1.0]],
+        [[1.0, 1.0], [1.0, 1.0], [2.0, 0.0]],
+        discretization_scheme=0,
+    )
+    for obj in (base, c.RobustLinear(base, [0.0] * 3, 0)):
+        assert TOPPRA(
+            [obj], PATH, grid, backend=backend
+        ).compute_trajectory().duration == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("mu", [0.0, 1e-3])
+def test_exported_interpolation_rows(backend, mu):
+    class Override(c.RobustLinear):
+        def compute_constraint_params(self, path, gridpoints):
+            a, b, k, P, ub, xb = super().compute_constraint_params(path, gridpoints)
+            return a, b, k * 0.5, P, ub, xb
+
+    grid = GRID[::2]
+    path = ta.SplineInterpolator(grid, (grid**2)[:, None])
+    for cls in (c.RobustLinear, Override):
+        obj = cls(ACC, [0.01, 0.65, 0.01], 1)
+        result = cp.retime(
+            path, [VEL, obj], gridpoints=grid, backend=backend, mu=mu, return_data=True
+        )
+        assert result.status == "Ok"
+        a, b, k, P, _, _ = obj.compute_constraint_params(path, grid)
+        x, u = result.data.x, result.data.u
+        residual = max(
+            a[i, j] * u[i]
+            + b[i, j] * x[i]
+            + k[i, j]
+            + np.linalg.norm(P[i, j].T @ [u[i], x[i], 1])
+            for i, j in np.ndindex(a[:-1].shape)
+        )
+        assert residual <= (1e-5 if backend == "cuda32" else 1e-12)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_duration_unresolved_interval(backend):
+    m = np.nextafter(0.0, 1.0)
+    obj = c.LinearConstraint([0.0], [2.0], [0.0], [[1.0], [-1.0]], [3 * m, 0.0])
+    path = ta.PiecewisePolynomialPath([0, 0.5], [[[1.0]], [[0.0]]])
+    solver = TOPPRAsd([obj], path, np.array([0.0, 0.5]), backend=backend)
+    solver.set_desired_duration(1.0)
+    assert solver.compute_parameterization(0, 0) == (None, None, None)
+    assert solver.compute_trajectory() is None
+    assert solver.problem_data.K is None
+    assert (
+        solver.problem_data.return_code
+        == ta.ParameterizationReturnCode.ErrForwardPassFail
+    )
+
+
+def test_duration_backend_contract():
+    with pytest.raises(NotImplementedError):
+        TOPPRA(
+            [c.RobustLinear(ACC, AXES)], PATH, GRID, backend="metal"
+        ).compute_feasible_sets()
+    solver = TOPPRAsd([ACC], PATH, GRID, backend="metal")
+    solver.set_desired_duration(2.5)
+    with pytest.raises(NotImplementedError):
+        solver.compute_trajectory()
+    if cp.has_cuda():
+        for backend in ("cuda", "cuda64"):
+            solver = TOPPRAsd([VEL, ACC], PATH, GRID, backend=backend)
+            solver.set_desired_duration(2.5)
+            assert solver.compute_trajectory().duration == pytest.approx(2.5)
+
+
+def test_certified_greedy_duration():
+    grid = GRID[::2]
+    coupled = c.LinearConstraint(
+        [0.5], [2.0], [0.0], [[1.0]], [1.25], xbound=[0.0, 1.0]
+    )
+    target = cp.retime(PATH, [coupled], gridpoints=grid, return_data=True).data[
+        "seconds"
+    ]
+    solver = TOPPRAsd([coupled], PATH, grid)
+    solver.set_desired_duration(target)
+    assert solver.compute_trajectory().duration == pytest.approx(target)
+    assert solver.problem_data.diagnostics.t_min is None
+    solver.set_desired_duration(np.nextafter(target, 0.0))
+    assert solver.compute_trajectory() is None

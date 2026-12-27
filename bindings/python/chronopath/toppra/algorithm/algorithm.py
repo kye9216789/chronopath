@@ -5,6 +5,7 @@ import numpy as np
 
 from ...retime import (
     RetimeStatus,
+    _exact_backend,
     _geometry,
     _grid,
     _propose,
@@ -157,7 +158,7 @@ class ReachabilityAlgorithm(ParameterizationAlgorithm):
                 *rows,
                 start,
                 end,
-                backend="cuda64" if self.backend == "cuda" else self.backend,
+                backend=_exact_backend(self.backend),
             )
             return _sets(getattr(raw, key))
         stages = _stages(self.path, self.constraints, self.gridpoints)
@@ -248,24 +249,25 @@ class TOPPRAsd(ReachabilityAlgorithm):
         if any(not np.isfinite(v) or (v and v**2 == 0) for v in (start, end)):
             raise ValueError("invalid endpoint speed")
         stages = _stages(self.path, self.constraints, self.gridpoints)
+        backend = _exact_backend(self.backend)
         result = solve_duration(
             self.gridpoints,
             stages,
             self.desired_duration,
             start=(start**2,) * 2,
             end=(end**2,) * 2,
-            backend=self.backend,
+            backend=backend,
             saturate=True,
         )
         if result.status == "UnresolvedPredicate" and start == end == 0:
             from ._duration import solve_stopped_profile
 
             result = solve_stopped_profile(
-                self.gridpoints, stages, self.desired_duration, self.backend, result
+                self.gridpoints, stages, self.desired_duration, backend, result
             )
         data = self.problem_data
         data.diagnostics = result
-        data.K = self._intervals("controllable", end, end)
+        data.K = None
         data.sd_vec = data.sdd_vec = data.v_vec = None
         code = ParametrizationReturnCode
         if result.status != "Ok":
@@ -274,6 +276,11 @@ class TOPPRAsd(ReachabilityAlgorithm):
                 if result.status == "Infeasible"
                 else code.ErrForwardPassFail
             )
+            return None
+        try:
+            data.K = self._intervals("controllable", end, end)
+        except ArithmeticError:
+            data.return_code = code.ErrForwardPassFail
             return None
         data.return_code = code.Ok
         data.sd_vec = np.sqrt(result.x)

@@ -184,7 +184,7 @@ def _terminal(rows):
     return static
 
 
-def _stages(path, constraints, grid):
+def _node_rows(path, constraints, grid):
     from .toppra.constraint import DiscretizationType
 
     _, jets = _sample(path, grid)
@@ -204,12 +204,16 @@ def _stages(path, constraints, grid):
             right[:-1, :, 0] += 2 * np.diff(grid)[:, None] * right[:-1, :, 1]
             right[-1] = [0, 0, -1, 1]
             rows.append(right)
-    stages = np.concatenate(rows, 1).tolist()
+    return np.concatenate(rows, 1).tolist()
+
+
+def _stages(path, constraints, grid):
+    stages = _node_rows(path, constraints, grid)
     stages[-1] = _terminal(stages[-1])
     return stages
 
 
-def _reach(grid, lanes, backend):
+def _exact_backend(backend):
     from . import has_cuda
 
     if backend == "cuda":
@@ -218,7 +222,11 @@ def _reach(grid, lanes, backend):
         raise NotImplementedError(f"exact reachability unavailable for {backend}")
     if backend != "cpu" and not has_cuda():
         raise RuntimeError("CUDA reachability unavailable")
-    return _native.reachability(grid.tolist(), lanes, backend)
+    return backend
+
+
+def _reach(grid, lanes, backend):
+    return _native.reachability(grid.tolist(), lanes, _exact_backend(backend))
 
 
 def _sets(values):
@@ -392,11 +400,17 @@ def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, retur
     from .cone import solve_cone_barrier, solve_cone_reachability
     from .toppra.constraint._cone import cone_rows
 
-    if backend == "metal":
-        raise NotImplementedError("conic constraints require CPU or CUDA")
-    solver = "cuda64" if backend == "cuda" else backend
+    solver = _exact_backend(backend)
     fixed = {0: start**2, len(grid) - 1: end**2} if mu else None
-    args = (grid, *cone_rows(path, constraints, grid, fixed=fixed), start**2, end**2)
+    rows = cone_rows(path, constraints, grid, fixed=fixed)
+    if rows is None:
+        return RetimeResult(
+            RetimeStatus.Infeasible,
+            None,
+            None,
+            Diagnostics(mu, backend, message="Infeasible fixed endpoint", converged=False),
+        )
+    args = (grid, *rows, start**2, end**2)
     if mu:
         try:
             raw = solve_cone_barrier(*args, mu=mu, backend=solver)

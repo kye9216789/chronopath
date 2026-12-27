@@ -12,6 +12,8 @@ from .linear_constraint import _linear_blocks
 
 
 class RobustLinearConstraint(ConicConstraint):
+    interpolation_rows_paired = True
+
     def __init__(
         self,
         cnst,

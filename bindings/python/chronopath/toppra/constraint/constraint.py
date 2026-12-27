@@ -54,4 +54,5 @@ def _is_conic(constraint):
 
 
 class ConicConstraint(Constraint):
+    interpolation_rows_paired = False
     constraint_type = ConstraintType.CanonicalConic

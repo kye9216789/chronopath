@@ -30,10 +30,12 @@ def solve_stopped_profile(grid, rows, target, backend, unresolved):
         return unresolved
     stop = (0.0, 0.0)
     (profile,) = _reach(grid, [(rows, stop, stop)], backend)
-    if profile["status"] != "Ok" or profile["seconds"] >= target:
+    if profile["status"] != "Ok" or profile["seconds"] > target:
         return unresolved
     box = [[(0.0, 1.0, 0.0, x)] for x in profile["x"]]
-    result = solve_duration(grid, box, target, backend=backend)
+    result = solve_duration(
+        grid, box, target, backend=backend, saturate=target == profile["seconds"]
+    )
     if result.status != "Ok" or not _satisfies(rows, result):
         return unresolved
     return replace(result, t_min=None)
