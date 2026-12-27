@@ -328,6 +328,48 @@ impl PreparedCone {
     pub fn parameters(&self) -> usize {
         2 + self.eval.mixed.len()
     }
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn refine(self, grid: &ConeGrid, mu: f64) -> Self {
+        let rhs: Vec<_> = self.eval.h.g.iter().map(|g| -g).collect();
+        if let Ok(step) = self.factor.solve(&rhs) {
+            let x = self
+                .x
+                .iter()
+                .zip(step.direction)
+                .map(|(x, d)| x + d)
+                .collect();
+            if let Ok(candidate) = grid.finish_cone(x, mu, self.scaled_residual)
+                && candidate.scaled_residual < self.scaled_residual
+            {
+                return candidate;
+            }
+        }
+        self
+    }
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    pub(crate) fn accepts_factors(&self, factors: &[f64], epsilon: f64) -> bool {
+        let h = &self.eval.h;
+        let (diag, sub) = factors.split_at(h.diag.len());
+        let tolerance = epsilon.sqrt() / self.factor.condition;
+        let mut correction = 0.;
+        for (i, &pivot) in diag.iter().enumerate() {
+            if !pivot.is_normal()
+                || pivot <= 0.
+                || ((pivot + correction) / h.diag[i] - 1.).abs() > tolerance
+            {
+                return false;
+            }
+            if i < h.off.len() {
+                let off = pivot * sub[i];
+                let error = (off - h.off[i]) / self.factor.scale[i] / self.factor.scale[i + 1];
+                if !error.is_finite() || error.abs() > tolerance {
+                    return false;
+                }
+                correction = off * sub[i];
+            }
+        }
+        true
+    }
     fn solve(&self, mut b: Vec<f64>) -> Result<Vec<f64>, Failure> {
         b[0] = 0.;
         *b.last_mut().unwrap() = 0.;

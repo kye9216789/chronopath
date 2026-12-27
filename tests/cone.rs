@@ -122,55 +122,96 @@ fn nonblocking_batch() {
             call!(cuCtxPushCurrent_v2, (Handle), ctx);
             call!(cuStreamCreate, (*mut Handle, u32), &mut stream, 1);
             let gpu = ConeCuda::for_stream(precision, stream, 0).unwrap();
-            for barrier in [true, false] {
-                let (layout, mut data) = if barrier {
-                    let (a, b, _) = ConeCuda::pack_barrier(&jobs, op).unwrap();
-                    (a, b)
-                } else {
-                    ConeCuda::pack_reachability(&rows).unwrap()
-                };
-                let [_, _, stride, width] = layout.dimensions();
-                data[stride as usize + 7] = f64::NAN;
-                let offset = data.len() * 8;
-                let width = width as usize;
-                data.resize(data.len() + 3 * width, f64::NAN);
-                let bytes = data.len() * 8;
-                let mut base = 0usize;
-                call!(cuMemAlloc_v2, (*mut usize, usize), &mut base, bytes);
-                call!(
-                    cuMemcpyHtoD_v2,
-                    (usize, *const c_void, usize),
-                    base,
-                    data.as_ptr().cast(),
-                    bytes
-                );
-                call!(cuStreamSynchronize, (Handle), null_mut());
-                gpu.launch(stream, base, base + offset, layout, barrier)
-                    .unwrap();
-                call!(cuStreamSynchronize, (Handle), stream);
-                call!(
-                    cuMemcpyDtoH_v2,
-                    (*mut c_void, usize, usize),
-                    data.as_mut_ptr().cast(),
-                    base,
-                    bytes
-                );
-                call!(cuMemFree_v2, (usize), base);
-                let out = match precision {
-                    ReachPrecision::F64 => data[offset / 8..].to_vec(),
-                    ReachPrecision::F32 => std::slice::from_raw_parts(
-                        data.as_ptr().add(offset / 8).cast::<f32>(),
-                        3 * width,
-                    )
-                    .iter()
-                    .map(|a| *a as f64)
-                    .collect(),
-                };
-                assert_eq!(out[0], 0., "barrier={barrier} {out:?}");
-                assert_eq!(out[width], 4.);
-                assert!(out[width + 1..2 * width].iter().all(|a| *a == 0.));
-                assert_eq!(out[..width], out[2 * width..]);
-                assert!(out.iter().all(|a| !a.is_nan()));
+            for poison in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1., 1e30] {
+                for (barrier, products) in [(true, false), (false, false), (false, true)] {
+                    let (layout, mut data) = if barrier {
+                        let (a, b, _) = ConeCuda::pack_barrier(&jobs, op).unwrap();
+                        (a, b)
+                    } else {
+                        ConeCuda::pack_reachability(&rows).unwrap()
+                    };
+                    let [_, n, stride, width] = layout.dimensions();
+                    let n = n as usize;
+                    let width = if products { 3 * n } else { width as usize };
+                    if products {
+                        data = vec![0.; 6 * n];
+                        for (i, lane) in data.chunks_exact_mut(2 * n).enumerate() {
+                            lane[..n].fill(if i == 1 { f64::NAN } else { 2. });
+                        }
+                    } else {
+                        data[stride as usize + 7] = f64::NAN;
+                    }
+                    let offset = data.len() * 8;
+                    let mut output = vec![poison; 3 * width];
+                    if products {
+                        for lane in output.chunks_exact_mut(width) {
+                            lane[..n].fill(4.);
+                        }
+                    }
+                    match precision {
+                        ReachPrecision::F64 => data.extend(output),
+                        ReachPrecision::F32 => {
+                            data.resize(data.len() + output.len().div_ceil(2), 0.);
+                            for (i, value) in output.into_iter().enumerate() {
+                                data.as_mut_ptr()
+                                    .add(offset / 8)
+                                    .cast::<f32>()
+                                    .add(i)
+                                    .write(value as f32);
+                            }
+                        }
+                    }
+                    let bytes = data.len() * 8;
+                    let mut base = 0usize;
+                    call!(cuMemAlloc_v2, (*mut usize, usize), &mut base, bytes);
+                    call!(
+                        cuMemcpyHtoD_v2,
+                        (usize, *const c_void, usize),
+                        base,
+                        data.as_ptr().cast(),
+                        bytes
+                    );
+                    call!(cuStreamSynchronize, (Handle), null_mut());
+                    if products {
+                        gpu.launch_products(stream, base, base + offset, layout)
+                            .unwrap();
+                    } else {
+                        gpu.launch(stream, base, base + offset, layout, barrier)
+                            .unwrap();
+                    }
+                    call!(cuStreamSynchronize, (Handle), stream);
+                    call!(
+                        cuMemcpyDtoH_v2,
+                        (*mut c_void, usize, usize),
+                        data.as_mut_ptr().cast(),
+                        base,
+                        bytes
+                    );
+                    call!(cuMemFree_v2, (usize), base);
+                    let out = match precision {
+                        ReachPrecision::F64 => data[offset / 8..].to_vec(),
+                        ReachPrecision::F32 => std::slice::from_raw_parts(
+                            data.as_ptr().add(offset / 8).cast::<f32>(),
+                            3 * width,
+                        )
+                        .iter()
+                        .map(|a| *a as f64)
+                        .collect(),
+                    };
+                    if products {
+                        assert_eq!(out[..n], vec![2.; n]);
+                        assert_eq!(out[n..2 * n], vec![2.; n]);
+                        assert_eq!(out[2 * n..width], vec![0.; n]);
+                        assert!(out[width..width + n].iter().all(|x| x.is_nan()));
+                        assert_eq!(out[..width], out[2 * width..]);
+                        continue;
+                    }
+                    assert_eq!(out[0], 0., "barrier={barrier} {out:?}");
+                    assert_eq!(out[width], 4.);
+                    assert!(out[width + 1..2 * width].iter().all(|a| *a == 0.));
+                    assert_eq!(out[..width], out[2 * width..]);
+                    assert!(out.iter().all(|a| !a.is_nan()));
+                }
             }
             call!(cuStreamDestroy_v2, (Handle), stream);
             call!(cuCtxPopCurrent_v2, (*mut Handle), &mut ctx);
@@ -246,4 +287,31 @@ fn affine_offset_and_terminal() {
     assert_eq!(r.status, ConeStatus::Ok);
     assert_eq!(r.x, [0., 1.5]);
     assert_eq!(r.reachable[1].unwrap().hi, 1.5);
+}
+
+#[test]
+fn rank_one_phase() {
+    for rhs in [0., 1e-16, 1.] {
+        let mut grid = ConeGrid::new(&[0., 0.5, 1.]).unwrap();
+        for i in 0..2 {
+            grid.add(
+                i,
+                Left,
+                ConeRow {
+                    a: 0.,
+                    b: 0.,
+                    rhs,
+                    p: vec![[1., 0., 0.]; 2],
+                },
+            )
+            .unwrap();
+        }
+        let seed = grid.phase_one(0.5, 0.5);
+        if rhs == 0. {
+            assert_eq!(seed, Err(PhaseFailure::BoundaryOnly));
+        } else {
+            let x = seed.unwrap();
+            assert!((x[1] - 0.5).abs() * 2f64.sqrt() < rhs);
+        }
+    }
 }

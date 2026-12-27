@@ -399,11 +399,20 @@ impl ConeCuda {
                 let mut p = g
                     .finish_cone(x, op.mu, op.tolerance)
                     .map_err(|_| Error::Audit)?;
-                p.device = Some(ConeFactors {
-                    ctx: self.barrier.clone(),
-                    state: Mutex::new(upload(&self.barrier, &v[2 + n..2 + 3 * n])?),
-                    precision: self.precision,
-                });
+                let factors = &v[2 + n..2 + 3 * n];
+                let epsilon = match self.precision {
+                    ReachPrecision::F32 => f64::from(f32::EPSILON),
+                    ReachPrecision::F64 => f64::EPSILON,
+                };
+                if p.accepts_factors(factors, epsilon) {
+                    p.device = Some(ConeFactors {
+                        ctx: self.barrier.clone(),
+                        state: Mutex::new(upload(&self.barrier, factors)?),
+                        precision: self.precision,
+                    });
+                } else {
+                    p = p.refine(g, op.mu);
+                }
                 Ok(p)
             })
             .collect())

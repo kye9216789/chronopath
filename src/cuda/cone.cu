@@ -30,9 +30,18 @@ struct V {
     R a,b,c;
     D V operator+(V y)const{return {a+y.a,b+y.b,c+y.c};}
     D V operator*(R y)const{return {a*y,b*y,c*y};}
+    D V operator/(R y)const{return {a/y,b/y,c/y};}
+    D V cross(V y)const{return {b*y.c-c*y.b,c*y.a-a*y.c,a*y.b-b*y.a};}
+    D R peak()const{return fmax(fabs(a),fmax(fabs(b),fabs(c)));}
+    D V perpendicular(V v)const{
+        R m=peak();
+        if(m==0)return {};
+        V axis=v/v.peak();
+        return ((*this/m).cross(axis)/axis.norm())*m;
+    }
     D R dot(V y)const{return a*y.a+b*y.b+c*y.c;}
     D R norm()const{
-        R m=fmax(fabs(a),fmax(fabs(b),fabs(c)));
+        R m=peak();
         if(m==0)return 0;
         V u={a/m,b/m,c/m};
         return m*root(u.dot(u));
@@ -52,32 +61,62 @@ struct Row {
         a=m*(-1)+v*R(!right); b=m+v*R(right);
     }
 };
+D R binade(R x){
+#ifdef CONE_FLOAT
+    return __int_as_float(__float_as_int(fmaxf(x,0x1p-126f))&0x7f800000);
+#else
+    return __longlong_as_double(__double_as_longlong(fmax(x,0x1p-1022))&0x7ff0000000000000LL);
+#endif
+}
+D R restore(R w,R s0,R s1){
+    R ratio=s0/s1;
+    if(isfinite(ratio)&&ratio>=binade(0))return w*ratio;
+    return s0>s1?w/s1*s0:w*s0/s1;
+}
 struct Range{
     R lo,hi;
     D bool valid()const{return lo<=hi&&isfinite(lo);}
     D R gap()const{return hi-lo;}
     D void clip(R t,R h,V z,V v){
         R d=v.norm(),n=z.norm();
+        if(!(isfinite(t)&&isfinite(h)&&isfinite(d)&&isfinite(n))){lo=1;hi=-1;return;}
+        if(d==0&&h==0){
+            if(t<n){lo=1;hi=-1;}
+            return;
+        }
+        R s1=fmax(d,fabs(h)),s0=fmax(n,fabs(t));
+        s1=binade(s1);s0=s0==0?s1:binade(s0);
+        R perp=d==0?0:z.perpendicular(v).norm()/s0;
+        if(h==0&&d>0&&perp==0&&t>=0){
+            R center=fabs(v.a)==v.peak()?-z.a/v.a:fabs(v.b)==v.peak()?-z.b/v.b:-z.c/v.c;
+            R radius=t/d;
+            if(!isfinite(center-radius)||!isfinite(center+radius)){lo=1;hi=-1;return;}
+            lo=fmax(lo,center-radius);hi=fmin(hi,center+radius);
+            return;
+        }
+        t/=s0;h/=s1;n/=s0;d/=s1;z=z/s0;v=v/s1;
         if(d==0){
-            if(h>0)lo=fmax(lo,(n-t)/h);
-            else if(h<0)hi=fmin(hi,(n-t)/h);
-            else if(t<n){lo=1;hi=-1;}
+            R y=restore((n-t)/h,s0,s1);
+            if(!isfinite(y)){lo=1;hi=-1;return;}
+            if(h>0)lo=fmax(lo,y);else hi=fmin(hi,y);
             return;
         }
         R a=(d-fabs(h))*(d+fabs(h)),b=z.dot(v)-t*h,c=(n-fabs(t))*(n+fabs(t));
-        V axis=v*(1/d);
-        R parallel=z.dot(axis),axial=d*t-h*parallel;
-        R radial=root(fabs(a))*(z+axis*(-parallel)).norm();
+        R parallel=z.dot(v/d),axial=d*t-h*parallel;
+        R radial=root(fabs(a))*perp;
         R disc=a>0?(axial-radial)*(axial+radial):axial*axial+radial*radial;
         if(a==0){
-            if(b*h>=0&&(b!=0||c>0)){lo=1;hi=-1;return;}
-            R y=b==0?-t/h:-c/(2*b);
+            if(b*h>=0&&(b!=0||perp>0)){lo=1;hi=-1;return;}
+            R y=restore(b==0?-t/h:-c/(2*b),s0,s1);
+            if(!isfinite(y)){lo=1;hi=-1;return;}
             if(h>0)lo=fmax(lo,y);else hi=fmin(hi,y);
             return;
         }
         if(a>0&&(axial<radial)){lo=1;hi=-1;return;}
         R q=-b-copysign(root(fmax(R(0),disc)),b);
         R x=q/a,y=disc==0?x:q==0?0:c/q;
+        x=restore(x,s0,s1);y=restore(y,s0,s1);
+        if(!isfinite(x)||!isfinite(y)){lo=1;hi=-1;return;}
         if(a>0||h>0)lo=fmax(lo,a>0?fmin(x,y):fmax(x,y));
         if(a>0||h<0)hi=fmin(hi,a>0?fmax(x,y):fmin(x,y));
     }
@@ -93,15 +132,21 @@ struct Stage{
             if(domain){
                 R d=b.norm();
                 if(fabs(r)>d)continue;
-                R k=d==0?0:r/d,s=root((1-k)*(1+k));
-                V m=d==0?V{}:b*(1/d);
-                R u=a.dot(m),v=f.c.dot(m);
-                y.clip(f.t-k*v,l-k*u,(f.c+m*(-v))*s,(a+m*(-u))*s);
+                if(d==0){y.clip(f.t,l,f.c,a);continue;}
+                R k=r/d,s=root((1-k)*(1+k));
+                V m=b/d;
+                R t=f.t-k*f.c.dot(m),h=l-k*a.dot(m);
+                if(s==0&&t==0&&h==0)s=1;
+                y.clip(t,h,f.c.perpendicular(b)*s,a.perpendicular(b)*s);
             }else y.clip(f.t+l*x,r,f.c+a*x,b);
         }
         return y;
     }
     D Range project(Range bounds,Range other)const{
+        if(other.lo==other.hi){
+            Stage swapped={p,rows,!reverse};
+            return swapped.slice(other.lo,bounds,false);
+        }
         Range range=slice(0,bounds,true);
         if(!range.valid())return {1,-1};
         R l=range.lo,h=range.hi;
@@ -156,6 +201,9 @@ D bool valid_input(const double *in,Layout dim){
     int count=0;
     for(unsigned i=0;i<dim.n;++i,p+=4){
         if(!(p[0]>0&&isfinite(p[0])&&p[1]==count&&p[2]>=count&&p[2]<=(dim.stride-7-4*dim.n)/13&&int(p[2])==p[2]))return false;
+#ifdef CONE_FLOAT
+        if(!(R(p[0])>=0x1p-126f&&isfinite(R(p[0]))))return false;
+#endif
         count=int(p[2]);
     }
     for(int j=0;j<13*count;++j)if(!isfinite(R(rows[j])))return false;
@@ -212,12 +260,13 @@ extern "C" __global__ void cone_reach(const double *in,R *out,Layout dim){
     if(x[0]<k[0].lo||x[0]<R(in[0])||!isfinite(x[0]))return;
     for(int i=0;i<n-1;++i){
         Stage stage={p+4*i,rows,false};
-        Range r=stage.slice(x[i],k[i+1],false);
+        Range r=k[i+1];
+        if(r.lo!=r.hi)r=stage.slice(x[i],r,false);
         if(!r.valid()||!isfinite(r.hi))return;
         x[i+1]=r.hi;
         for(int j=0;j<16;++j){
             if(certified(p+4*i,rows,x[i],x[i+1],false)&&
-                (i+2!=n-1||certified(p+4*i+4,rows,x[i+1],R(in[2]),false)))break;
+                (i+2>=n||k[i+2].lo!=k[i+2].hi||certified(p+4*i+4,rows,x[i+1],k[i+2].lo,false)))break;
 #ifdef CONE_FLOAT
             x[i+1]=nextafterf(x[i+1],-inf);
 #else

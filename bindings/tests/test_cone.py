@@ -83,3 +83,79 @@ def test_large_bounded_projection(backend):
     assert r.status == "Ok"
     assert r.controllable == [[0., 2*scale], [0., scale], [0., 0.]]
     assert r.reachable == r.controllable[::-1]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_rank_one_projection(backend):
+    for radius in (0., 1e-16, 1.):
+        cones = [(i, "left", 0., 0., radius, [[1., 0., 0.]]*2) for i in range(2)]
+        r = solve_cone_reachability(NODES[:3], [], cones, .5, .5, backend=backend)
+        assert r.status == "Ok" and r.feasible == [[0., np.inf]]*3
+        step = radius / np.sqrt(2.)
+        expected = [[max(0., .5-j*step), .5+j*step] for j in (2, 1, 0)]
+        tol = 2e-7 if backend == "cuda32" else 3e-16
+        np.testing.assert_allclose(r.controllable, expected, rtol=0, atol=tol)
+        np.testing.assert_allclose(r.reachable, expected[::-1], rtol=0, atol=tol)
+        np.testing.assert_allclose(r.x, [.5, .5+step, .5], rtol=0, atol=tol)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_parabolic_singletons(backend):
+    for z in (.25, .375, .5, .75, 1., 1.5, 2.):
+        args = (NODES[:3], [(1, "left", 1., 0., -1., 1.)],
+                [(0, "left", -1., -1., 0., [[1., 1., 0.], [0., 1., -z]])], z, .5)
+        r = solve_cone_reachability(*args, backend=backend)
+        assert r.status == "Ok" and r.feasible[0] == r.controllable[0] == [z, z]
+        np.testing.assert_array_equal(r.x, [z, 1.5, .5])
+        if backend == "cpu":
+            with pytest.raises(ValueError, match="BoundaryOnly"):
+                solve_cone_barrier(*args)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_interval_lookahead(backend):
+    eps = np.finfo(np.float32 if backend == "cuda32" else float).eps
+    for h, start in ((1., 2.), (1.+4*eps, 0.)):
+        for curved in (False, True):
+            linear = [(0, "left", 1., 0., -1., h)]
+            cones = []
+            if curved:
+                cones.append((1, "left", 0., 0., 1., [[1., 0., 0.]]))
+            else:
+                linear.append((1, "left", 1., 0., -1., 1.))
+            r = solve_cone_reachability(NODES[:3], linear, cones, start, (0., 4.), backend=backend)
+            assert r.status == "Ok" and not r.escalated
+            np.testing.assert_array_equal(r.x, [start, start+h, start+h+1.])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_scaled_cones(backend):
+    for rhs, tail in ((2.**80, 0.), (2.**540, 0.), (1e155, 1e-155), (1e200, 1e-150)):
+        p = [[rhs if tail else 1., 0., 0.], [tail, 0., 0.]]
+        cones = [(i, "left", 0., 0., rhs, p) for i in range(2)]
+        r = solve_cone_reachability(NODES[:3], [], cones, 0., 0., backend=backend)
+        bound = 1. if tail else rhs
+        assert r.status == "Ok"
+        assert r.controllable == [[0., 2*bound], [0., bound], [0., 0.]]
+        assert r.reachable == r.controllable[::-1]
+        assert r.x[1] == (np.nextafter(1., 0.) if tail else bound)
+        if rhs == 2.**80:
+            assert not r.escalated
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_narrow_cone_products(backend):
+    for k, reference in ((5, .5000000745050455), (7, .5000001043066378)):
+        cones = [(0, "left", a, -k*2.**-25, 0., [[0., 0., 0.]]) for a in (1., -1.)]
+        s = solve_cone_barrier(NODES[:3], [(0, "right", 0., 1., 0., 1.0625)],
+                               cones, 1., 1., mu=1/64, backend=backend)
+        products = [s.jvp(np.eye(s.parameters)[8])[1], s.vjp(np.eye(6)[1])[8]]
+        np.testing.assert_allclose(products, reference, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_tiny_span(backend):
+    cones = [(0, "left", 0., 0., 1., [[0., 1., 0.]])]
+    r = solve_cone_reachability([0., 2.**-151], [], cones, 2.**-100, 2.**-100, backend=backend)
+    assert r.status == "Ok" and r.seconds == 2.**-101
+    assert r.escalated == (backend == "cuda32")

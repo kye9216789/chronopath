@@ -208,6 +208,28 @@ impl Face {
             z: r.p.into_iter().map(transform).collect(),
         }
     }
+    fn pivot(&self) -> &[f64; 3] {
+        self.z
+            .iter()
+            .max_by(|a, b| a[1].abs().total_cmp(&b[1].abs()))
+            .unwrap()
+    }
+    fn perpendicular(&self, value: impl Fn(&[f64; 3]) -> f64, d: f64) -> impl Iterator<Item = f64> {
+        let pivot = self.pivot();
+        let residual = move |v: &[f64; 3]| {
+            let product = v[1] * value(pivot);
+            if product.is_normal() && (value(v) * pivot[1]).is_finite() {
+                (value(v).mul_add(pivot[1], -product) - v[1].mul_add(value(pivot), -product))
+                    / pivot[1]
+            } else {
+                value(v) - (v[1] / pivot[1]) * value(pivot)
+            }
+        };
+        let along = self.z.iter().map(|v| residual(v) * (v[1] / d)).sum::<f64>();
+        self.z
+            .iter()
+            .map(move |v| (-along).mul_add(v[1] / d, residual(v)))
+    }
     fn domain(&self) -> Option<Self> {
         let [a, h, c] = self.t;
         let d = norm(self.z.iter().map(|v| v[1]));
@@ -220,14 +242,17 @@ impl Face {
         let k = h / d;
         let dot = |j: usize| self.z.iter().map(|v| v[j] * (v[1] / d)).sum::<f64>();
         let (b, p) = (dot(0), dot(2));
-        let s = ((1. - k) * (1. + k)).sqrt();
+        let t = [a - k * b, 0., c - k * p];
+        let s = if k.abs() == 1. && t[0] == 0. && t[2] == 0. {
+            1.
+        } else {
+            ((1. - k) * (1. + k)).sqrt()
+        };
+        let slope = self.perpendicular(|v| v[0], d);
+        let offset = self.perpendicular(|v| v[2], d);
         Some(Self {
-            t: [a - k * b, 0., c - k * p],
-            z: self
-                .z
-                .iter()
-                .map(|v| [s * (v[0] - b * (v[1] / d)), 0., s * (v[2] - p * (v[1] / d))])
-                .collect(),
+            t,
+            z: slope.zip(offset).map(|(a, b)| [s * a, 0., s * b]).collect(),
         })
     }
     fn restrict(&self, x: f64, r: &mut Interval) {
@@ -236,26 +261,75 @@ impl Face {
         let z = |v: &[f64; 3]| v[0].mul_add(x, v[2]);
         let d = norm(self.z.iter().map(|v| v[1]));
         let n = norm(self.z.iter().map(z));
-        if h == 0. && d == 0. {
+        let empty = Interval {
+            lo: f64::INFINITY,
+            hi: f64::NEG_INFINITY,
+        };
+        if ![d, n, t, h].into_iter().all(f64::is_finite) {
+            *r = empty;
+            return;
+        }
+        if d == 0. && h == 0. {
             if t < n {
-                r.hi = f64::NEG_INFINITY;
-                r.lo = f64::INFINITY
+                *r = empty;
             }
             return;
         }
-        if d == 0. {
-            if h > 0. {
-                r.lo = r.lo.max((n - t) / h)
+        let scale = |v: f64| f64::from_bits((v.to_bits() & (0x7ff << 52)).max(1 << 52));
+        let s1 = scale(d.max(h.abs()));
+        let s0 = if n == 0. && t == 0. {
+            s1
+        } else {
+            scale(n.max(t.abs()))
+        };
+        let restore = |w: f64| {
+            let ratio = s0 / s1;
+            if ratio.is_normal() {
+                w * ratio
+            } else if s0 > s1 {
+                w / s1 * s0
             } else {
-                r.hi = r.hi.min((n - t) / h)
+                w * s0 / s1
             }
+        };
+        let (t, h, n) = (t / s0, h / s1, n / s0);
+        let half_line = |r: &mut Interval, w: f64| {
+            let y = restore(w);
+            if !y.is_finite() {
+                *r = empty;
+            } else if h > 0. {
+                r.lo = r.lo.max(y)
+            } else {
+                r.hi = r.hi.min(y)
+            }
+        };
+        if d == 0. {
+            half_line(r, (n - t) / h);
             return;
         }
+        let parallel = self.z.iter().map(|v| (z(v) / s0) * (v[1] / d)).sum::<f64>();
+        let perp = norm(self.perpendicular(|v| z(v) / s0, d));
+        if h == 0. && perp == 0. && t >= 0. {
+            let pivot = self.pivot();
+            let center = -z(pivot) / pivot[1];
+            let radius = restore(t / (d / s1));
+            if !(center - radius).is_finite() || !(center + radius).is_finite() {
+                *r = empty;
+                return;
+            }
+            r.lo = r.lo.max(center - radius);
+            r.hi = r.hi.min(center + radius);
+            return;
+        }
+        let d = d / s1;
         let aa = (d - h.abs()) * (d + h.abs());
-        let bb = self.z.iter().map(|v| z(v) * v[1]).sum::<f64>() - t * h;
+        let bb = self
+            .z
+            .iter()
+            .map(|v| (z(v) / s0) * (v[1] / s1))
+            .sum::<f64>()
+            - t * h;
         let cc = (n - t.abs()) * (n + t.abs());
-        let parallel = self.z.iter().map(|v| z(v) * (v[1] / d)).sum::<f64>();
-        let perp = norm(self.z.iter().map(|v| (-parallel).mul_add(v[1] / d, z(v))));
         let axial = d.mul_add(t, -h * parallel);
         let radial = aa.abs().sqrt() * perp;
         let det_root = if aa > 0. {
@@ -269,28 +343,29 @@ impl Face {
             axial.hypot(radial)
         };
         if aa == 0. {
-            if bb * h >= 0. && (bb != 0. || cc > 0.) {
+            if bb * h >= 0. && (bb != 0. || perp > 0.) {
                 r.lo = f64::INFINITY;
                 r.hi = f64::NEG_INFINITY;
                 return;
             }
             let bound = if bb == 0. { -t / h } else { -0.5 * cc / bb };
-            if h > 0. {
-                r.lo = r.lo.max(bound)
-            } else {
-                r.hi = r.hi.min(bound)
-            }
+            half_line(r, bound);
             return;
         }
         let v = -bb - det_root.copysign(bb);
-        let (l, u) = if det_root == 0. {
+        let (p, q) = if det_root == 0. {
             (-bb / aa, -bb / aa)
         } else if v == 0. {
             (0., 0.)
         } else {
-            let (p, q) = (v / aa, cc / v);
-            (p.min(q), p.max(q))
+            (v / aa, cc / v)
         };
+        let (p, q) = (restore(p), restore(q));
+        if !p.is_finite() || !q.is_finite() {
+            *r = empty;
+            return;
+        }
+        let (l, u) = (p.min(q), p.max(q));
         if aa > 0. || h > 0. {
             r.lo = r.lo.max(if aa > 0. { l } else { u })
         }
