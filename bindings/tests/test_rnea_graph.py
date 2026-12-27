@@ -89,8 +89,10 @@ def check_gradient(xp, cast, backend, dtype):
         robot, nodes, cast(nodes), cast(np.repeat([0.0, 1.0], 4)), backend, xp
     )
     args = inputs(robot)
-    batch = [cast(np.stack((x, x))) for x in args]
-    batch[1] = cast(np.stack((args[1], np.zeros(4))))
+    large = 1e20 if dtype == "float32" else 1e160
+    batch = [cast(np.stack((x, x, x))) for x in args]
+    batch[0] = cast(np.stack((args[0], args[0], args[0] * large)))
+    batch[1] = cast(np.stack((args[1], np.zeros(4), args[1])))
     if xp.__name__ == "torch":
         result = loss(*(x.requires_grad_() for x in batch))
         grads = xp.autograd.grad(result.sum(), batch)
@@ -104,13 +106,13 @@ def check_gradient(xp, cast, backend, dtype):
         (_, result), grads = jax.jit(jax.value_and_grad(total, range(4), has_aux=True))(
             *batch
         )
-    assert host(result)[1] == 0
+    np.testing.assert_array_equal(host(result)[1:], 0.0)
     tol = 2e-7 if dtype == "float64" else 2e-4
     np.testing.assert_allclose(
         host(result)[0], reference(robot, nodes, *args), atol=tol, rtol=0
     )
     for g, fd in zip(grads, finite_difference(robot, nodes, args, 1e-5)):
-        np.testing.assert_array_equal(host(g)[1], 0.0)
+        np.testing.assert_array_equal(host(g)[1:], 0.0)
         np.testing.assert_allclose(host(g)[0], fd, atol=tol, rtol=0)
 
 
@@ -175,6 +177,9 @@ def test_torch_graph(dtype):
         def cast(x):
             return torch.tensor(x, dtype=getattr(torch, dtype), device=device)
 
+        if device != "mps":
+            check_frame_limits(torch, cast, device, dtype)
+            check_torque_overflow(torch, cast, dtype)
         check_physics(torch, cast, dtype)
         check_gradient(torch, cast, "metal" if device == "mps" else device, dtype)
 
@@ -189,6 +194,10 @@ def test_jax_graph(dtype):
         def cast(x):
             return jnp.asarray(x, dtype=dtype)
 
+        check_frame_limits(
+            jnp, cast, "cuda" if jax.devices()[0].platform == "gpu" else "cpu", dtype
+        )
+        check_torque_overflow(jnp, cast, dtype)
         check_physics(jnp, cast, dtype)
         check_gradient(
             jnp, cast, "cuda" if jax.devices()[0].platform == "gpu" else "cpu", dtype
@@ -228,3 +237,117 @@ def test_offset_pivot_and_zero_pullback(backend):
     else:
         grad = jax.jit(jax.grad(loss))(q)
     np.testing.assert_array_equal(host(grad), 0.0)
+
+
+def pullback(xp, loss, *args):
+    if xp.__name__ == "torch":
+        args = tuple(x.detach().requires_grad_() for x in args)
+        return xp.autograd.grad(loss(*args), args)
+    import jax
+
+    return jax.jit(jax.grad(loss, tuple(range(len(args)))))(*args)
+
+
+def check_frame_limits(xp, cast, backend, dtype):
+    robot = model("planar2")
+    e = 2.0 ** (-29 if dtype == "float32" else -58)
+    angles = np.array([e / 2, e, 2 * e, -e])
+    q = cast([[[0, 1], [0.5, a], [1, -1]] for a in angles])
+    v = cast(np.broadcast_to([1, -2], q.shape))
+
+    def frame(q, v):
+        return rnea.frame_velocity_rows(robot, q, v, "l1", e / 8, p_local=(0.8, 0, 0))
+
+    torque = rnea.torque_rows(robot, q, v, 0 * v, -30, 30)
+    spec, p = dynamics.tensor_problem(
+        (0.0, 0.5, 1.0), torque, frame(q, v), backend=backend, mu=0.003
+    )
+    if backend == "cpu" and dtype == "float32":
+        p = p.double() if xp.__name__ == "torch" else p.astype(xp.float64)
+    y, ok = trajectory.solve_with_status(spec, p)
+    assert host(ok).all()
+    ratio = 1.6 * np.abs(np.sin(angles / 2)) * np.sqrt(host(y)[:, 1]) / (e / 8)
+    assert np.all((ratio > 0.99) & (ratio <= 1.0))
+    q, v = cast([[0.5, 0]]), cast([[1, -2]])
+    np.testing.assert_array_equal(host(frame(q, v))[0, 0], [0, 0, -1, 2])
+    for g in pullback(xp, lambda a, b: frame(a, b).sum(), q, v):
+        np.testing.assert_array_equal(host(g), 0)
+    axial = rnea.frame_velocity_rows(
+        robot, q, v, "l0", 1.0, p_local=robot.joints[0].axis
+    )
+    np.testing.assert_array_equal(host(axial)[0, 0], [0, 0, -1, 2])
+    unbalanced = cast(
+        [[1, np.nextafter(np.dtype(dtype).type(-2), np.dtype(dtype).type(0))]]
+    )
+    np.testing.assert_array_equal(host(frame(q, unbalanced))[0, 0], [0, 0, 1, 2])
+
+    def metric(S):
+        return host(
+            rnea.frame_velocity_rows(
+                robot,
+                cast([[0, 0]]),
+                cast([[0, 1]]),
+                "l1",
+                2**-28,
+                p_local=(1, 0, -1),
+                S=S,
+            )
+        )[0, 0]
+
+    S = np.array([[1.0, 0, -1], [0, 1, 0], [-1, 0, 1]])
+    np.testing.assert_array_equal(metric(S), [0, 0, -1, 2])
+    S[2, 2] += 2**-52
+    row = metric(S)
+    assert row[1] / row[3] == 16
+    for invalid in (np.diag([1e20, -1, 1]), [[1e20, 0, 0], [0, 1, 2], [0, 2, 1]]):
+        with pytest.raises(ValueError, match="positive semidefinite"):
+            rnea.frame_velocity_rows(robot, q, v, "l1", 1, kind="angular", S=invalid)
+
+
+def check_torque_overflow(xp, cast, dtype):
+    robot = model("planar2")
+    q = cast([[0.3, -0.4], [0.5, 0.2], [0.7, -0.1]])
+    big = 1e20 if dtype == "float32" else 1e160
+    maximum = float(np.finfo(dtype).max)
+    v = cast([[[0.5, -0.2], [0.4, 0.3], [-0.2, 0.4]], [[big, big]] * 3, [[1, 1]] * 3])
+    lo = cast([-30, -30, -0.7 * maximum])[:, None, None]
+    fc = cast([0.1, 0.1, 0.5 * maximum])[:, None, None]
+
+    def rows(q, v, h, lo, fc):
+        return rnea.torque_rows(
+            robot,
+            xp.broadcast_to(q, v.shape),
+            v,
+            h,
+            lo,
+            30,
+            coulomb=fc,
+            reversal="zero",
+            stops=cast([0, 0, 0]) != 0,
+        )
+
+    args = v, xp.zeros_like(v), lo, fc
+    actual = host(rows(q, *args))
+    assert np.isfinite(actual).all()
+    np.testing.assert_array_equal(
+        actual[1:], np.broadcast_to([0, 0, 1, 2], actual[1:].shape)
+    )
+
+    def loss(*xs):
+        return rows(*xs).sum()
+
+    shared, *separate = pullback(xp, loss, q, *args)
+    expected, *valid = pullback(xp, loss, q, *(a[:1] for a in args))
+    assert np.any(host(expected) != 0)
+    np.testing.assert_allclose(host(shared), host(expected))
+    for grad, ref in zip(separate, valid):
+        np.testing.assert_allclose(host(grad)[:1], host(ref))
+        np.testing.assert_array_equal(host(grad)[1:], 0)
+
+
+def test_torch_stops_device():
+    torch = pytest.importorskip("torch")
+    q = torch.zeros((3, 2), device="cuda" if torch.cuda.is_available() else "cpu")
+    stops = torch.zeros(3, dtype=torch.bool, device="cpu" if q.is_cuda else "meta")
+    with pytest.raises(ValueError, match="expected stops on the same device"):
+        rnea.torque_rows(model("planar2"), q, q, q, -30, 30, stops=stops)
