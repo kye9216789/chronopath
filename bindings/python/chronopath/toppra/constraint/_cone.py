@@ -1,5 +1,6 @@
 from fractions import Fraction
 from math import frexp, ldexp
+from sys import float_info
 
 import numpy as np
 
@@ -36,6 +37,12 @@ def _append_linear(linear, cones, i, a, b, lo, hi):
             )
 
 
+def _hint_bound(value):
+    if abs(value) == np.inf:
+        return value
+    return float(max(-float_info.max, min(float_info.max, value)))
+
+
 def _project_terminal(rows, cones, dtype, endpoint):
     reduced = list(rows)
     general = []
@@ -68,19 +75,28 @@ def _project_terminal(rows, cones, dtype, endpoint):
     if general and lo < hi:
         magnitude = max(max(abs(a), max(abs(p[:, 0]))) for a, _, _, p in general)
         magnitude = max(magnitude, max((abs(row[0]) for row in reduced), default=0))
-        span = ldexp(1.0, max(0, frexp(magnitude)[1] - 1))
+        span = ldexp(1.0, min(500, max(0, frexp(magnitude)[1] - 1)))
         auxiliary = [(0, "left", *row) for row in general]
         linear = []
         for a, b, left, right in reduced:
-            _append_linear(linear, auxiliary, 0, a, b, float(left), float(right))
+            _append_linear(
+                linear, auxiliary, 0, a, b, _hint_bound(left), _hint_bound(right)
+            )
         for step in dict.fromkeys((1.0, span)):
-            candidate = solve_cone_reachability(
-                [0.0, step], linear, auxiliary, 0.0, 0.0
-            ).feasible[0]
+            try:
+                candidate = solve_cone_reachability(
+                    [0.0, step], linear, auxiliary, 0.0, 0.0
+                ).feasible[0]
+            except ValueError as error:
+                if str(error) != "cone: Numerical":
+                    raise
+                continue
             if candidate is not None:
                 left, right = candidate
                 hints.extend((left, right, left / 2 + right / 2))
-    return _certified_projection((lo, hi), rows, cones, dtype, hints)
+    return _certified_projection(
+        (lo, hi), rows, cones, dtype, hints, necessary, endpoint
+    )
 
 
 def cone_rows(path, constraints, grid, *, fixed=None, endpoint=None, dtype=float):

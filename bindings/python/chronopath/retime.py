@@ -402,7 +402,8 @@ def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, retur
     from .toppra.constraint._terminal import _certify_terminal_u
 
     solver = _exact_backend(backend)
-    fixed = {0: start**2, len(grid) - 1: end**2} if mu else None
+    start_x, end_x = start**2, end**2
+    fixed = {0: start_x, len(grid) - 1: end_x} if mu else None
 
     def failure(status, message):
         return RetimeResult(
@@ -411,7 +412,7 @@ def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, retur
 
     try:
         rows = cone_rows(
-            path, constraints, grid, fixed=fixed, endpoint=end**2,
+            path, constraints, grid, fixed=fixed, endpoint=end_x,
             dtype=np.float32 if backend == "cuda32" else float,
         )
     except ArithmeticError as error:
@@ -419,7 +420,7 @@ def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, retur
     if rows is None:
         return failure(RetimeStatus.Infeasible, "Infeasible fixed endpoint")
     linear, cones, *terminal = rows
-    args = (grid, linear, cones, start**2, end**2)
+    args = (grid, linear, cones, start_x, end_x)
     if mu:
         try:
             raw = solve_cone_barrier(*args, mu=mu, backend=solver)

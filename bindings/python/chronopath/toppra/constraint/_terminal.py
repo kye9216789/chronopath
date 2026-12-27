@@ -41,8 +41,35 @@ def _quadratic_intervals(a, b, c, bits):
     return [(-inf, center - radius), (center + radius, inf)]
 
 
-def _certify_terminal_u(x_val, terminal_linear, terminal_cones):
-    x = Fraction(x_val)
+def _nonneg_quad(alpha, beta, d):
+    if beta >= 0:
+        return alpha >= 0 or beta * beta * d >= alpha * alpha
+    return alpha >= 0 and alpha * alpha >= beta * beta * d
+
+
+def _quadratic_witness(bounds, quadratics):
+    lo, hi = bounds
+    for a, b, c in quadratics:
+        if not a:
+            continue
+        p = -b / (2 * a)
+        d = p * p - c / a
+        if d <= 0:
+            continue
+        for sign in (-1, 1):
+            if lo != -inf and not _nonneg_quad(p - lo, sign, d):
+                continue
+            if hi != inf and not _nonneg_quad(hi - p, -sign, d):
+                continue
+            if all(
+                _nonneg_quad(A * (p * p + d) + B * p + C, sign * (2 * A * p + B), d)
+                for A, B, C in quadratics
+            ):
+                return True
+    return None
+
+
+def _linear_slice(x, terminal_linear):
     bounds = (-inf, inf)
     for a, b, lo, hi in terminal_linear:
         a, offset = Fraction(a), Fraction(b) * x
@@ -50,6 +77,12 @@ def _certify_terminal_u(x_val, terminal_linear, terminal_cones):
             bounds = _clip(bounds, a, Fraction(hi) - offset)
         if lo != -inf:
             bounds = _clip(bounds, -a, offset - Fraction(lo))
+    return bounds
+
+
+def _certify_terminal_u(x_val, terminal_linear, terminal_cones):
+    x = Fraction(x_val)
+    bounds = _linear_slice(x, terminal_linear)
     quadratics = []
     for a, b, rhs, matrix in terminal_cones:
         a, slack = Fraction(a), Fraction(rhs) - Fraction(b) * x
@@ -84,7 +117,7 @@ def _certify_terminal_u(x_val, terminal_linear, terminal_cones):
                 witness = (lo + hi) / 2
             if all((a * witness + b) * witness + c >= 0 for a, b, c in quadratics):
                 return True
-    return None
+    return _quadratic_witness(bounds, quadratics)
 
 
 def _linear_projection(rows):
@@ -113,8 +146,7 @@ def _recession(linear, cones):
         for a, b, lo, hi in linear
     ]
     directions = [
-        (a, b, 0, [(u, v, 0) for u, v, _ in matrix])
-        for a, b, _, matrix in cones
+        (a, b, 0, [(u, v, 0) for u, v, _ in matrix]) for a, b, _, matrix in cones
     ]
     return _certify_terminal_u(1, homogeneous, directions)
 
@@ -130,7 +162,71 @@ def _anchor_probes(lo, hi, unbounded, dtype):
             yield float(dtype(lo + (hi - lo) * (i / subdivisions)))
 
 
-def _certified_projection(projection, linear, cones, dtype, hints):
+def _trial(lo, hi):
+    if lo != -inf and hi != inf:
+        return (lo + hi) / 2
+    if lo <= 0 <= hi:
+        return Fraction(0)
+    if hi == inf:
+        return lo + max(abs(lo), 1)
+    return hi - max(abs(hi), 1)
+
+
+def _separating_cut(u, x, cones):
+    largest = 0
+    cut = None
+    scale = 1 << 128
+    for a, b, rhs, matrix in cones:
+        a, b, rhs = Fraction(a), Fraction(b), Fraction(rhs)
+        columns = [tuple(map(Fraction, row)) for row in matrix]
+        q = [v * u + w * x + z for v, w, z in columns]
+        _, radius = _sqrt_bounds(sum(t * t for t in q), 128)
+        for t, (v, w, z) in zip(q, columns):
+            weight = Fraction(int(scale * t / radius), scale) if radius else 0
+            a += weight * v
+            b += weight * w
+            rhs -= weight * z
+        violation = a * u + b * x - rhs
+        if violation > largest:
+            largest = violation
+            cut = (a, b, -inf, rhs)
+    return cut
+
+
+def _refine_projection(projection, necessary, linear, cones, dtype):
+    rows = list(necessary)
+    maximum = float(np.finfo(dtype).max)
+    lo, hi = projection
+    for _ in range(64):
+        x = (lo + hi) / 2 if hi != inf else lo + max(lo, 1)
+        if x <= maximum:
+            rounded = float(dtype(x))
+            if _certify_terminal_u(rounded, linear, cones):
+                return rounded
+            if rounded != x and _certify_terminal_u(x, linear, cones):
+                toward = maximum if rounded < x else 0
+                neighbor = float(np.nextafter(dtype(rounded), dtype(toward)))
+                if _certify_terminal_u(neighbor, linear, cones):
+                    return neighbor
+                break
+        left, right = _linear_slice(x, rows)
+        cut = _separating_cut(_trial(left, right), x, cones)
+        if cut is None:
+            break
+        rows.append(cut)
+        lo, hi = _linear_projection(rows)
+        if lo > hi:
+            return None
+    if lo <= maximum:
+        for probe in _anchor_probes(
+            float(dtype(lo)), float(dtype(min(hi, maximum))), hi == inf, dtype
+        ):
+            if _certify_terminal_u(probe, linear, cones):
+                return probe
+    raise ArithmeticError("unresolved terminal projection")
+
+
+def _certified_projection(projection, linear, cones, dtype, hints, necessary, endpoint):
     outer_lo, outer_hi = projection
     maximum = float(np.finfo(dtype).max)
     if outer_lo > maximum:
@@ -157,19 +253,19 @@ def _certified_projection(projection, linear, cones, dtype, hints):
             yield adjacent(hi, lo)
             yield lo / 2 + hi / 2
 
-    points = {float(dtype(max(0.0, x))) for x in seeds() if isfinite(x) and lo <= x <= hi}
+    points = {
+        float(dtype(max(0.0, x))) for x in seeds() if isfinite(x) and lo <= x <= hi
+    }
     inside = [x for x in points if certified(x)]
     if not inside:
         independent = [row for row in linear if not row[1]]
         constant = [row for row in cones if not row[1] and not row[3][:, 1].any()]
         if _certify_terminal_u(0, independent, constant) is False:
             return None
-        for x in _anchor_probes(lo, hi, outer_hi == inf, dtype):
-            if certified(x):
-                inside.append(x)
-                break
-        else:
-            raise ArithmeticError("unresolved terminal projection")
+        anchor = _refine_projection(projection, necessary, linear, cones, dtype)
+        if anchor is None:
+            return None
+        inside.append(anchor)
 
     def boundary(x, edge):
         unsigned = np.uint32 if dtype == np.float32 else np.uint64
@@ -199,6 +295,8 @@ def _certified_projection(projection, linear, cones, dtype, hints):
     if outer_hi == inf:
         unbounded = _recession(linear, cones)
         if unbounded is None:
+            if endpoint is not None:
+                return endpoint, endpoint
             raise ArithmeticError("unresolved terminal recession")
         if unbounded:
             return lower, inf

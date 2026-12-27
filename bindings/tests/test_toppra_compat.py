@@ -504,7 +504,12 @@ def test_terminal_quadratic_witnesses():
     assert not _certify_terminal_u(0, [(1, 0, -np.inf, np.nextafter(2.0, 0))], [tangent])
     lower = (-1, 0, 0, [[0, 0, 1], [0, 0, 1]])
     upper = (0, 0, 2, [[1, 0, 0], [1, 0, 0]])
-    assert _certify_terminal_u(0, [], [lower, upper]) is None
+    assert _certify_terminal_u(0, [], [lower, upper]) is True
+    below = np.nextafter(np.sqrt(2), 0)
+    assert _certify_terminal_u(0, [(1, 0, -np.inf, below)], [lower, upper]) is False
+    assert _certify_terminal_u(0, [(1, 0, np.sqrt(2), np.inf)], [lower, upper]) is False
+    negative = (1, 0, 0, lower[3])
+    assert _certify_terminal_u(0, [], [negative, upper]) is True
     for rhs, expected in [(np.nextafter(2.0, 0), False), (np.nextafter(2.0, 3), True)]:
         assert _certify_terminal_u(0, [], [lower, (0, 0, rhs, upper[3])]) is expected
 
@@ -628,3 +633,127 @@ def test_terminal_retime_precision_and_scaled_linear_rows(backend):
             assert result.status == "Ok"
             if not mu:
                 np.testing.assert_array_equal(result.diagnostics.X[-1], interval)
+
+
+def terminal_limit(a, b, rhs):
+    return c.LinearConstraint([a], [b], [0.0], [[1.0]], np.array([100.0] * 4 + [rhs]))
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_coupled_terminal_infeasibility(backend):
+    def inverse_dynamics(q, qd, qdd):
+        return np.array([qdd[0] + qd[0] ** 2 + 0.485 * q[0]])
+
+    collocation = c.DiscretizationType.Collocation
+    torque = c.JointTorqueConstraint(
+        inverse_dynamics, np.array([[-0.515, 0.515]]), [0.0], collocation
+    )
+    robust = c.RobustLinearConstraint
+    acc = c.JointAccelerationConstraint([4.0])
+    for constraints in (
+        [VEL, acc, robust(torque, [0.5] * 3, collocation)],
+        [
+            acc,
+            robust(terminal_limit(0, 1, 1), [0, 0.5, 0.5], collocation),
+            terminal_limit(0, -1, -0.48),
+        ],
+    ):
+        solver = TOPPRA(constraints, PATH, GRID[::2], backend=backend)
+        assert np.isnan(solver.compute_feasible_sets()[-1]).all()
+        assert np.isnan(solver.compute_controllable_sets(0, 2)[-1]).all()
+        assert np.isnan(solver.compute_reachable_sets(0, 0)[-1]).all()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_separating_and_tangent_terminal_disks(backend):
+    for offset in (1 / 32, 0):
+        disks = TerminalRows(
+            [
+                (
+                    0,
+                    0,
+                    5 * abs(d) - offset,
+                    [[1, 0, 0], [0, 1, 0], [-1 - 3 * d, -25 / 16 - 4 * d, 0]],
+                )
+                for d in (-1 / 16, 5 / 16)
+            ]
+        )
+        solver = TOPPRA([disks], PATH, GRID[::2], backend=backend)
+        interval = solver.compute_feasible_sets()[-1]
+        if offset:
+            assert np.isnan(interval).all()
+        else:
+            np.testing.assert_array_equal(interval, [25 / 16] * 2)
+
+
+def ray_constraints(axis):
+    bounds = np.tile([-4.0, 4.0], (5, 1))
+    bounds[-1] = [-np.inf, np.inf]
+    return [
+        c.LinearConstraint(ubound=bounds),
+        c.RobustLinearConstraint(terminal_limit(-3, 0, 0), [1, 4, 0], 0),
+        c.RobustLinearConstraint(terminal_limit(0, -3, 1), [axis, 1, 0], 0),
+    ]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_irrational_terminal_recession(backend):
+    grid = GRID[::2]
+    for axis in (np.nextafter(2.0, 0), 2.0, np.nextafter(2.0, np.inf)):
+        constraints = ray_constraints(axis)
+        solver = TOPPRA(constraints, PATH, grid, backend=backend)
+        lo, hi = solver.compute_feasible_sets()[-1]
+        assert lo == 0
+        if axis <= 2:
+            assert hi == np.inf
+        else:
+            factor = 2 * (Fraction(axis) ** 2 - 4)
+            dtype = np.float32 if backend == "cuda32" else np.float64
+            above = np.nextafter(dtype(hi), dtype(np.inf))
+            assert factor * Fraction(hi) ** 2 <= 6 * Fraction(hi) + 1
+            assert factor * Fraction(float(above)) ** 2 > 6 * Fraction(float(above)) + 1
+        np.testing.assert_array_equal(
+            solver.compute_controllable_sets(1, 1)[-1], [1, 1]
+        )
+        assert solver.compute_trajectory(0, 1).duration == pytest.approx(
+            0.8169872981077807, rel=1e-7
+        )
+        for mu in (0, 1e-3):
+            result = cp.retime(
+                PATH, constraints, gridpoints=grid, backend=backend, v_end=1, mu=mu
+            )
+            assert result.status == "Ok"
+
+
+def test_fixed_terminal_independent_of_unknown_recession(monkeypatch):
+    from chronopath.toppra.constraint import _terminal
+
+    monkeypatch.setattr(_terminal, "_recession", lambda linear, cones: None)
+    constraints = ray_constraints(2)
+    solver = TOPPRA(constraints, PATH, GRID[::2])
+    with pytest.raises(ArithmeticError, match="unresolved terminal recession"):
+        solver.compute_feasible_sets()
+    assert solver.compute_trajectory(0, 1) is not None
+    result = cp.retime(PATH, constraints, gridpoints=GRID[::2], v_end=1, mu=0)
+    assert result.status == "Ok"
+    np.testing.assert_array_equal(result.diagnostics.X[-1], [1, 1])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_terminal_hint_overflow(backend):
+    cap = np.diag([0, 1, 0])
+    huge = TerminalRows([(1e308, 0, 1, cap)])
+    reduced = TerminalRows([(1e308, 0, -1e308, np.diag([0, 0, 1e308])), (0, 0, 2, cap)])
+    for terminal in (huge, reduced):
+        constraints = [c.JointAccelerationConstraint([4.0]), terminal]
+        solver = TOPPRA(constraints, PATH, GRID[::2], backend=backend)
+        lo, hi = solver.compute_feasible_sets()[-1]
+        assert lo == 0
+        if terminal is huge:
+            assert hi == np.finfo(np.float32 if backend == "cuda32" else float).max
+        else:
+            assert hi == 2
+        result = cp.retime(
+            PATH, constraints, gridpoints=GRID[::2], backend=backend, v_end=1
+        )
+        assert result.status == "Ok"
