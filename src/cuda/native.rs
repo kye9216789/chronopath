@@ -1,6 +1,6 @@
 use super::{Error, ParamsF64};
 use crate::{
-    barrier::{replay_cuda_f64, replay_gpu},
+    barrier::{QuadraticCost, replay_cuda},
     budget::Budget,
     grid::{Endpoint, Grid},
     interior::{PhaseFailure, Problem},
@@ -122,6 +122,8 @@ pub struct Cuda {
 }
 #[derive(Debug)]
 pub struct Forward {
+    pub objective: f64,
+    custom: bool,
     pub mu: f64,
     pub x: Vec<f64>,
     pub seconds: f64,
@@ -141,6 +143,7 @@ pub struct OwnedBatch {
     engine: Cuda,
     n: usize,
     stride: usize,
+    cost_width: usize,
     counts: Vec<usize>,
     inexact: Vec<Vec<(usize, f64)>>,
     state: Mutex<Handle>,
@@ -150,6 +153,9 @@ pub struct OwnedBatch {
 }
 impl Forward {
     pub fn assess(&self, grid: &Grid, target: f64) -> Budget {
+        if self.custom {
+            return Budget::Unverified;
+        }
         grid.assess_export(&self.x, self.seconds, self.mu, None, target)
     }
 }
@@ -284,6 +290,7 @@ fn prepare(g: &Grid, mu: f64, s: &mut [f32], inexact: &mut Vec<(usize, f64)>) ->
     Ok(())
 }
 const FP32_SOURCE: &str = concat!(
+    include_str!("cost.cuh"),
     include_str!("solver.cu"),
     r#"
 extern "C" __global__ void pack_jvp(float *scratch,const float *seed,const bool *mask,
@@ -302,9 +309,9 @@ extern "C" __global__ void pack_jvp(float *scratch,const float *seed,const bool 
         ordinary=ordinary && modest(data[i]);
     }
     for(uint i=0;i<p.n;i++)io[1+i]=grid[i].kind>0?data[uint(grid[i].kind)-1]:0;
-    uint m=(p.stride-2-12*p.n)/8,corrected=0;
-    float *dr=io+1+p.n,*pairs=dr+4*m;
-    for(uint i=0;i<4*m;i++)dr[i]=data[uint(layout.fixed_count)+i];
+    uint m=p.rows(),corrected=0;
+    float *dr=io+1+p.n,*pairs=dr+4*m+p.cost_size();
+    for(uint i=0;i<4*m+p.cost_size();i++)dr[i]=data[uint(layout.fixed_count)+i];
     for(uint j=0;j<m;j++){
         uint endpoint=uint(ends[j]);
         const GridPoint& g=grid[endpoint>>1];
@@ -484,6 +491,14 @@ impl Cuda {
     }
 
     pub fn solve(&self, grids: &[Grid], mus: &[f64]) -> Result<OwnedBatch, Error> {
+        self.solve_with_cost(grids, mus, None)
+    }
+    pub fn solve_with_cost(
+        &self,
+        grids: &[Grid],
+        mus: &[f64],
+        cost: Option<&[QuadraticCost]>,
+    ) -> Result<OwnedBatch, Error> {
         let batch = grids.len();
         let n = grids.first().ok_or(Error::Shape)?.fixed.len();
         if batch != mus.len()
@@ -501,7 +516,11 @@ impl Cuda {
         if rows > 8192 {
             return Err(Error::Shape);
         }
-        let stride = 2 + 12 * n + 8 * rows;
+        if cost.is_some_and(|c| c.len() != batch) {
+            return Err(Error::Shape);
+        }
+        let base = 2 + 12 * n + 8 * rows;
+        let stride = base + if cost.is_some() { 1 + 8 * n } else { 0 };
         let width = 4 + n;
         if batch * (stride + width) > 1 << 26 {
             return Err(Error::Allocation);
@@ -516,6 +535,24 @@ impl Cuda {
         {
             if prepare(g, mu, s, meta).is_err() {
                 s[0] = 0.;
+            }
+        }
+        if let Some(cost) = cost {
+            for (c, lane) in cost.iter().zip(input.chunks_exact_mut(stride)) {
+                if !c.valid(n - 1) {
+                    lane[0] = 0.;
+                    continue;
+                }
+                for (dst, &v) in lane[base..]
+                    .iter_mut()
+                    .zip(std::iter::once(&c.time_weight).chain(c.stages.as_flattened()))
+                {
+                    *dst = v as f32;
+                    if *dst as f64 != v {
+                        lane[0] = 0.;
+                        break;
+                    }
+                }
             }
         }
         let upload = size_of_val(input.as_slice());
@@ -545,7 +582,8 @@ impl Cuda {
                     _ => return Err(Error::Numerical),
                 }
                 let x: Vec<_> = y[4..].iter().map(|&x| x as f64).collect();
-                let (t, residual) = replay_gpu(&grids[i], &x, mus[i]).ok_or(Error::Audit)?;
+                let (t, residual) = replay_cuda(&grids[i], &x, mus[i], cost.map(|c| &c[i]), false)
+                    .ok_or(Error::Audit)?;
                 let seconds = y[1] as f64;
                 if (y[0] == 0. && residual > 1e-4)
                     || !seconds.is_finite()
@@ -553,7 +591,14 @@ impl Cuda {
                 {
                     return Err(Error::Audit);
                 }
+                let objective =
+                    cost.map_or(seconds, |c| c[i].objective(&x, &grids[i].spans, seconds));
+                if !objective.is_finite() {
+                    return Err(Error::Numerical);
+                }
                 let profile = Forward {
+                    objective,
+                    custom: cost.is_some_and(|c| !c[i].is_minimum_time()),
                     mu: mus[i],
                     x,
                     seconds,
@@ -574,6 +619,7 @@ impl Cuda {
             engine: self.clone(),
             n,
             stride,
+            cost_width: if cost.is_some() { 1 + 5 * (n - 1) } else { 0 },
             inexact,
             counts: input.chunks_exact(stride).map(|s| s[1] as usize).collect(),
             state: Mutex::new(state),
@@ -606,7 +652,8 @@ impl OwnedBatch {
             return Err(Error::Shape);
         }
         let n = self.n;
-        let width = 1 + n + scratch.max(2 * n) + 4 * self.counts.iter().max().unwrap();
+        let width =
+            self.cost_width + 1 + n + scratch.max(2 * n) + 4 * self.counts.iter().max().unwrap();
         if count * (width + self.stride) > 1 << 26 {
             return Err(Error::Allocation);
         }
@@ -652,6 +699,20 @@ impl OwnedBatch {
         })
     }
     pub fn jvp(&self, d: &[Parameters]) -> Result<Products<Profile>, Error> {
+        self.jvp_with_cost(d, None)
+    }
+    pub fn jvp_with_cost(
+        &self,
+        d: &[Parameters],
+        cost: Option<&[QuadraticCost]>,
+    ) -> Result<Products<Profile>, Error> {
+        if cost.is_some_and(|c| {
+            c.len() != d.len()
+                || self.cost_width == 0
+                || c.iter().any(|r| r.stages.len() != self.n - 1)
+        }) {
+            return Err(Error::Shape);
+        }
         let n = self.n;
         self.products(
             d.len(),
@@ -675,7 +736,21 @@ impl OwnedBatch {
                     ordinary &= ordinary_seed(*out);
                 }
 
-                let (raw, corrections) = lane[1 + n..].split_at_mut(4 * m);
+                let (raw, tail) = lane[1 + n..].split_at_mut(4 * m);
+                let (weights, corrections) = tail.split_at_mut(self.cost_width);
+                if let Some(cost) = cost {
+                    let c = &cost[i];
+                    for (dst, &v) in weights
+                        .iter_mut()
+                        .zip(std::iter::once(&c.time_weight).chain(c.stages.as_flattened()))
+                    {
+                        *dst = fp(v)?;
+                        if f64::from(*dst) != v {
+                            return Err(Error::Unsupported);
+                        }
+                        ordinary &= ordinary_seed(*dst);
+                    }
+                }
                 let mut corrected = 0;
                 for &(j, signed_span) in &self.inexact[i] {
                     let da = f64::from(raw[4 * j]);
@@ -713,6 +788,35 @@ impl OwnedBatch {
         )
     }
     pub fn vjp(&self, w: &[Profile]) -> Result<Products<Parameters>, Error> {
+        self.pullback(w, |p, _| p)
+    }
+    pub fn vjp_with_cost(
+        &self,
+        w: &[Profile],
+    ) -> Result<Products<(Parameters, QuadraticCost)>, Error> {
+        if self.cost_width == 0 {
+            return Err(Error::Shape);
+        }
+        self.pullback(w, |p, c| {
+            (
+                p,
+                QuadraticCost {
+                    time_weight: c[0].into(),
+                    stages: c[1..]
+                        .as_chunks::<5>()
+                        .0
+                        .iter()
+                        .map(|r| r.map(f64::from))
+                        .collect(),
+                },
+            )
+        })
+    }
+    fn pullback<T>(
+        &self,
+        w: &[Profile],
+        read: impl Fn(Parameters, &[f32]) -> T,
+    ) -> Result<Products<T>, Error> {
         let n = self.n;
         self.products(
             w.len(),
@@ -733,14 +837,19 @@ impl OwnedBatch {
                 }
                 Ok(if ordinary { 2. } else { -2. })
             },
-            |i, lane| Parameters {
-                fixed: lane[1..=n].iter().map(|&v| v as f64).collect(),
-                rows: lane[n + 1..n + 1 + 4 * self.counts[i]]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|r| r.map(f64::from))
-                    .collect(),
+            |i, lane| {
+                read(
+                    Parameters {
+                        fixed: lane[1..=n].iter().map(|&v| v as f64).collect(),
+                        rows: lane[n + 1..n + 1 + 4 * self.counts[i]]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|r| r.map(f64::from))
+                            .collect(),
+                    },
+                    &lane[n + 1 + 4 * self.counts[i]..][..self.cost_width],
+                )
             },
         )
     }
@@ -773,7 +882,11 @@ impl CudaF64 {
     }
 
     fn open(stream: *mut c_void, ordinal: i32) -> Result<Self, Error> {
-        let src = concat!(include_str!("solver_f64.cu"), "\0");
+        let src = concat!(
+            include_str!("cost.cuh"),
+            include_str!("solver_f64.cu"),
+            "\0"
+        );
         let mut created = 0;
         let mut limit = 0;
         let device = NonNull::new(unsafe {
@@ -932,6 +1045,7 @@ pub struct OwnedBatchF64 {
     engine: CudaF64,
     n: usize,
     stride: usize,
+    cost_width: usize,
     counts: Vec<usize>,
     state: Mutex<Handle>,
     results: Vec<Result<Forward, Error>>,
@@ -940,15 +1054,36 @@ pub struct OwnedBatchF64 {
 
 impl CudaF64 {
     pub fn solve_f64(&self, grids: &[Grid], mus: &[f64]) -> Result<OwnedBatchF64, Error> {
-        self.solve_filled(grids, mus, 0.)
+        self.solve_with_cost(grids, mus, None)
     }
 
-    fn solve_filled(&self, grids: &[Grid], mus: &[f64], fill: f64) -> Result<OwnedBatchF64, Error> {
+    pub fn solve_with_cost(
+        &self,
+        grids: &[Grid],
+        mus: &[f64],
+        cost: Option<&[QuadraticCost]>,
+    ) -> Result<OwnedBatchF64, Error> {
+        self.solve_filled(grids, mus, 0., cost)
+    }
+    fn solve_filled(
+        &self,
+        grids: &[Grid],
+        mus: &[f64],
+        fill: f64,
+        cost: Option<&[QuadraticCost]>,
+    ) -> Result<OwnedBatchF64, Error> {
         let (batch, n, rows) = dimensions(grids)?;
         if mus.len() != batch {
             return Err(Error::Shape);
         }
-        let dims = ParamsF64::forward(batch, n, rows)?;
+        let mut dims = ParamsF64::forward(batch, n, rows)?;
+        let base = dims.stride as usize;
+        if let Some(c) = cost {
+            if c.len() != batch {
+                return Err(Error::Shape);
+            }
+            dims.stride += 1 + 11 * n as u32;
+        }
         let stride = dims.stride as usize;
         let width = dims.width as usize;
         let bytes = batch * (stride + width) * 8;
@@ -961,6 +1096,15 @@ impl CudaF64 {
             lane[0] = mu;
             lane[1] = 0.;
             pack_grid(g, n, &mut lane[2..]);
+            if let Some(cost) = cost {
+                let c = &cost[counts.len()];
+                if !c.valid(n - 1) {
+                    lane[0] = 0.;
+                } else {
+                    lane[base] = c.time_weight;
+                    lane[base + 1..base + 1 + 5 * (n - 1)].copy_from_slice(c.stages.as_flattened());
+                }
+            }
             counts.push(lane[2 + 3 * n - 1] as usize);
         }
         let upload = size_of_val(input.as_slice());
@@ -987,7 +1131,8 @@ impl CudaF64 {
                 }
                 let x = y[4..].to_vec();
                 let (time, residual) =
-                    replay_cuda_f64(&grids[i], &x, mus[i]).ok_or(Error::PrecisionLimit)?;
+                    replay_cuda(&grids[i], &x, mus[i], cost.map(|c| &c[i]), true)
+                        .ok_or(Error::PrecisionLimit)?;
                 if residual > 1e-9
                     || !y[1].is_finite()
                     || !y[2].is_finite()
@@ -996,7 +1141,13 @@ impl CudaF64 {
                 {
                     return Err(Error::Audit);
                 }
+                let objective = cost.map_or(y[1], |c| c[i].objective(&x, &grids[i].spans, y[1]));
+                if !objective.is_finite() {
+                    return Err(Error::Numerical);
+                }
                 Ok(Forward {
+                    objective,
+                    custom: cost.is_some_and(|c| !c[i].is_minimum_time()),
                     mu: mus[i],
                     x,
                     seconds: y[1],
@@ -1010,6 +1161,7 @@ impl CudaF64 {
             engine: self.clone(),
             n,
             stride,
+            cost_width: if cost.is_some() { 1 + 5 * (n - 1) } else { 0 },
             counts,
             state: Mutex::new(state),
             results,
@@ -1039,7 +1191,9 @@ impl OwnedBatchF64 {
             return Err(Error::Shape);
         }
         let n = self.n;
-        let dims = ParamsF64::products(count, n, *self.counts.iter().max().unwrap())?;
+        let mut dims = ParamsF64::products(count, n, *self.counts.iter().max().unwrap())?;
+        dims.stride = self.stride as u32;
+        dims.width += self.cost_width as u32;
         let width = dims.width as usize;
         let buffer_bytes = count * (self.stride + width) * 8;
         if buffer_bytes as u64 > self.engine.limit {
@@ -1088,6 +1242,20 @@ impl OwnedBatchF64 {
     }
 
     pub fn jvp_f64(&self, d: &[Parameters]) -> Result<Products<Profile>, Error> {
+        self.jvp_with_cost(d, None)
+    }
+    pub fn jvp_with_cost(
+        &self,
+        d: &[Parameters],
+        cost: Option<&[QuadraticCost]>,
+    ) -> Result<Products<Profile>, Error> {
+        if cost.is_some_and(|c| {
+            c.len() != d.len()
+                || self.cost_width == 0
+                || c.iter().any(|r| r.stages.len() != self.n - 1)
+        }) {
+            return Err(Error::Shape);
+        }
         let n = self.n;
         self.products(
             d.len(),
@@ -1098,6 +1266,11 @@ impl OwnedBatchF64 {
                 }
                 lane[1..=n].copy_from_slice(&d[i].fixed);
                 lane[1 + n..1 + n + 4 * m].copy_from_slice(d[i].rows.as_flattened());
+                if let Some(cost) = cost {
+                    let j = lane.len() - 2 * n - self.cost_width;
+                    lane[j] = cost[i].time_weight;
+                    lane[j + 1..j + self.cost_width].copy_from_slice(cost[i].stages.as_flattened());
+                }
                 Ok(())
             },
             |_, lane| {
@@ -1112,6 +1285,35 @@ impl OwnedBatchF64 {
     }
 
     pub fn vjp_f64(&self, w: &[Profile]) -> Result<Products<Parameters>, Error> {
+        self.pullback(w, |p, _| p)
+    }
+    pub fn vjp_with_cost(
+        &self,
+        w: &[Profile],
+    ) -> Result<Products<(Parameters, QuadraticCost)>, Error> {
+        if self.cost_width == 0 {
+            return Err(Error::Shape);
+        }
+        self.pullback(w, |p, c| {
+            (
+                p,
+                QuadraticCost {
+                    time_weight: c[0],
+                    stages: c[1..]
+                        .as_chunks::<5>()
+                        .0
+                        .iter()
+                        .map(|r| r.map(f64::from))
+                        .collect(),
+                },
+            )
+        })
+    }
+    fn pullback<T>(
+        &self,
+        w: &[Profile],
+        read: impl Fn(Parameters, &[f64]) -> T,
+    ) -> Result<Products<T>, Error> {
         let n = self.n;
         self.products(
             w.len(),
@@ -1126,12 +1328,17 @@ impl OwnedBatchF64 {
                 lane[start + 2 * n - 1] = w[i].seconds;
                 Ok(())
             },
-            |i, lane| Parameters {
-                fixed: lane[1..=n].to_vec(),
-                rows: lane[n + 1..n + 1 + 4 * self.counts[i]]
-                    .as_chunks::<4>()
-                    .0
-                    .to_vec(),
+            |i, lane| {
+                read(
+                    Parameters {
+                        fixed: lane[1..=n].to_vec(),
+                        rows: lane[n + 1..n + 1 + 4 * self.counts[i]]
+                            .as_chunks::<4>()
+                            .0
+                            .to_vec(),
+                    },
+                    &lane[lane.len() - 2 * n - self.cost_width..][..self.cost_width],
+                )
             },
         )
     }
@@ -1224,7 +1431,7 @@ mod tests {
             4
         ];
         let run = |fill| {
-            let batch = gpu.solve_filled(&grids, &[1e-3; 4], fill).unwrap();
+            let batch = gpu.solve_filled(&grids, &[1e-3; 4], fill, None).unwrap();
             let y = batch.results()[0].as_ref().unwrap();
             let mut bits = vec![y.seconds, y.residual];
             bits.extend(&y.x);

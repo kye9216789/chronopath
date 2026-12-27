@@ -227,7 +227,7 @@ def launcher(tmp_path_factory):
     bridge.cpc_open.restype = ct.c_void_p
     name, size, created = ct.create_string_buffer(256), ct.c_uint64(), ct.c_int()
     engine = bridge.cpc_open(
-        (src / "solver.cu").read_bytes(),
+        (src / "cost.cuh").read_bytes() + (src / "solver.cu").read_bytes(),
         name,
         ct.c_size_t(256),
         ct.byref(size),

@@ -1601,3 +1601,118 @@ fn reachability_fp32_cruise_and_adjacent_caps() {
         );
     }
 }
+
+#[test]
+fn quadratic_cost_and_time_certificate() {
+    use chronopath::{barrier::QuadraticCost, budget::Budget};
+    let g = grid(4, 1.);
+    let cost = QuadraticCost {
+        time_weight: 0.,
+        stages: vec![[1., 0.5, 0.25, 0., -0.25]; 4],
+    };
+    let options = Options {
+        mu: 0.0625,
+        tolerance: 1e-13,
+        ..Options::default()
+    };
+    let cpu = g
+        .clone()
+        .prepare_with_cost(options, Some(cost.clone()))
+        .unwrap();
+    assert!(matches!(cpu.assess(10.), Budget::Unverified));
+    assert!(matches!(g.assess(cpu.solution(), 10.), Budget::Unverified));
+    let grids = [g];
+    let costs = [cost];
+    let single = Cuda::new()
+        .unwrap()
+        .solve_with_cost(&grids, &[options.mu], Some(&costs))
+        .unwrap();
+    let double = CudaF64::new()
+        .unwrap()
+        .solve_with_cost(&grids, &[options.mu], Some(&costs))
+        .unwrap();
+    for (batch, tol) in [(single.results(), 2e-5), (double.results(), 1e-12)] {
+        let y = batch[0].as_ref().unwrap();
+        assert!(matches!(y.assess(&grids[0], 10.), Budget::Unverified));
+        assert!((y.objective - cpu.solution().objective).abs() < tol);
+        for (a, b) in y.x.iter().zip(&cpu.solution().x) {
+            assert!((a - b).abs() < tol);
+        }
+    }
+}
+
+#[test]
+fn cost_tangent_round_trip_and_constant_shift() {
+    use chronopath::barrier::{QuadraticCost, implicit::Parameters};
+    let mut g = Grid::new(&[0., 0.5, 1.], &[Some(1.), None, Some(1.)]).unwrap();
+    for i in 0..2 {
+        g.add(
+            i,
+            Left,
+            Row::new(1., 0., Bounds::new(-3., 3.).unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+    let stage = |s| [s, s, s, 0., -1.];
+    let primal = |s| QuadraticCost {
+        time_weight: 0.,
+        stages: vec![[1., 0., 0., 0., 0.], stage(s)],
+    };
+    let grids = [g];
+    let gpu = Cuda::new().unwrap();
+    let batch = gpu
+        .solve_with_cost(&grids, &[0.0625], Some(&[primal(0.)]))
+        .unwrap();
+    let d = [Parameters {
+        fixed: vec![0.; 3],
+        rows: vec![[0.; 4]; 2],
+    }];
+    let derivative = |stages| {
+        let costs = [QuadraticCost {
+            time_weight: 0.,
+            stages,
+        }];
+        batch
+            .jvp_with_cost(&d, Some(&costs))
+            .unwrap()
+            .results
+            .pop()
+            .unwrap()
+    };
+    let delta = 2f64.powi(-25);
+    let offset = |k| vec![[0., 0., 0., k, 0.], [0., 0., 0., k + delta, 0.]];
+    assert!((derivative(offset(0.)).unwrap().x[1] - delta * 128. / 135.).abs() < 1e-14);
+    assert!(matches!(derivative(offset(1.)), Err(Error::Unsupported)));
+    let s = 2f64.powi(26);
+    assert!((derivative(vec![[0.; 5], stage(s)]).unwrap().x[1] - 128. / 135.).abs() < 1e-6);
+    let double = CudaF64::new().unwrap();
+    let fp64 = double
+        .solve_with_cost(&grids, &[0.0625], Some(&[primal(0.)]))
+        .unwrap();
+    for k in [14, 26, 29, 45, 55] {
+        let shift = 2f64.powi(k);
+        let mut cost = primal(0.);
+        cost.stages[0][3] = shift;
+        cost.stages[1] = [0., 0., 0., shift, 0.];
+        let costs = [cost.clone()];
+        let a = gpu
+            .solve_with_cost(&grids, &[0.0625], Some(&costs))
+            .unwrap();
+        let b = double
+            .solve_with_cost(&grids, &[0.0625], Some(&costs))
+            .unwrap();
+        for (result, tol) in [(a.results(), 2e-6), (b.results(), 1e-12)] {
+            assert!((result[0].as_ref().unwrap().x[1] - 1.057503548642828).abs() < tol);
+        }
+        cost.stages[0][0] = 0.;
+        cost.stages[1][4] = -1.;
+        let single = derivative(cost.stages.clone()).unwrap();
+        let dual = fp64.jvp_with_cost(&d, Some(&[cost])).unwrap();
+        assert!((single.x[1] - 128. / 135.).abs() < 1e-6);
+        assert!((dual.results[0].as_ref().unwrap().x[1] - 128. / 135.).abs() < 1e-12);
+    }
+    let shifted = gpu
+        .solve_with_cost(&grids, &[0.0625], Some(&[primal(s)]))
+        .unwrap();
+    assert!((shifted.results()[0].as_ref().unwrap().x[1] - 2.).abs() < 1e-6);
+}

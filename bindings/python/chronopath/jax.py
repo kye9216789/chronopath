@@ -14,7 +14,7 @@ from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 
 from . import Problem, _native, has_cuda
-from ._torch_layout import cuda_stride, layout_data
+from ._torch_layout import cuda_row_settings, cuda_stride, layout_data
 
 _TARGET = "chronopath_solve_v1"
 jax.ffi.register_ffi_target(
@@ -36,7 +36,7 @@ _CAPACITY = 16
 _prepared = SimpleNamespace(cache_clear=_native.clear_jax_cache)
 
 
-def _attributes(spec, mode):
+def _attributes(spec, mode, dtype=None):
     return dict(
         nodes=np.asarray(spec.nodes, dtype=np.float64),
         kinds=np.asarray(
@@ -45,19 +45,19 @@ def _attributes(spec, mode):
         rows=np.asarray(spec.rows, dtype=np.int64).ravel(),
         options=np.asarray([spec.mu, spec.tolerance], dtype=np.float64),
         settings=np.asarray(
-            [mode, spec.backend == "metal", spec.iterations], dtype=np.uint64
+            [mode, (2 + int(dtype == np.float32)) if spec.quadratic else spec.backend == "metal", spec.iterations], dtype=np.uint64
         ),
     )
 
 
 def _call(*args, spec, mode):
     shape = _shape(*args, spec=spec, mode=mode)
-    call = jax.ffi.ffi_call(_TARGET, jax.ShapeDtypeStruct(shape, spec.dtype))
-    return call(*args, **_attributes(spec, mode))
+    call = jax.ffi.ffi_call(_TARGET, jax.ShapeDtypeStruct(shape, args[0].dtype))
+    return call(*args, **_attributes(spec, mode, args[0].dtype))
 
 
 def _lower(ctx, *args, spec, mode):
-    return _lower_ffi(ctx, *args, **_attributes(spec, mode))
+    return _lower_ffi(ctx, *args, **_attributes(spec, mode, ctx.avals_in[0].dtype))
 
 
 def _abstract(p, *args, spec, mode):
@@ -128,7 +128,9 @@ def _device_call(seed, *residual, spec, mode):
         if not mode
         else 1 + 3 * n + (6 if mode == 1 and not double else 4) * m
     )
-    if batch * (stride + max(width, 1 + 3 * n + 4 * m)) > 1 << (25 if double else 26):
+    if mode:
+        width += spec.cost_inputs
+    if batch * (stride + max(width, 1 + 3 * n + 4 * m + spec.cost_inputs)) > 1 << (25 if double else 26):
         raise ValueError("CUDA allocation limit exceeded")
     result = spec.inputs if mode == 2 else spec.outputs
     shapes = [
@@ -160,7 +162,7 @@ def _device_call(seed, *residual, spec, mode):
         args.extend((state.reshape(batch, stride), mask.reshape(batch)))
     else:
         shapes.append(jax.ShapeDtypeStruct((batch,), jnp.bool_))
-    settings = np.array([mode, n, m, spec.kinds.count("fixed"), k], np.uint32)
+    settings = np.array([mode, n, m, spec.kinds.count("fixed"), cuda_row_settings(spec, k)], np.uint32)
     outputs = jax.ffi.ffi_call(_CUDA_TARGET, shapes, vmap_method="broadcast_all")(
         *args, settings=settings
     )
@@ -254,7 +256,7 @@ def solve(spec, p):
             p.dtype == np.float64 and not jax.config.x64_enabled
         ):
             raise TypeError("CUDA JAX requires float32 or x64-enabled float64")
-    elif p.dtype != spec.dtype:
+    elif p.dtype != spec.dtype and not (spec.quadratic and p.dtype == np.float32):
         raise TypeError("JAX dtype must match the backend, enable x64 for CPU")
     if p.ndim < 1 or p.shape[-1] != spec.inputs or 0 in p.shape[:-1]:
         raise ValueError("invalid parameter layout")

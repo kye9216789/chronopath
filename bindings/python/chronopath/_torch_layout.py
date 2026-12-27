@@ -22,9 +22,14 @@ def _single(spans, spec):
     return mu, list(zip(head, tail, remainder)) + [(0, 0, 0)]
 
 
+def cuda_row_settings(spec, max_rows):
+    return max_rows | (int(spec.quadratic) << 16)
+
+
 def cuda_stride(spec, double):
     n, m = len(spec.nodes), len(spec.rows)
-    return 2 + 18 * n + 11 * m if double else 2 + 12 * n + 8 * m
+    base = 2 + 18 * n + 11 * m if double else 2 + 12 * n + 8 * m
+    return base + (1 + (11 if double else 8) * n if spec.quadratic else 0)
 
 
 def layout_data(spec, double=False):

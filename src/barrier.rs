@@ -4,6 +4,7 @@ use crate::{
     interior::{PhaseFailure, Problem, number},
     ldlt::Ldlt,
 };
+use implicit::stage_hessian;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -24,6 +25,7 @@ impl Default for Options {
 pub enum Failure {
     Phase(PhaseFailure),
     InvalidOptions,
+    InvalidInput,
     Numerical,
     IllConditioned,
     Unbounded,
@@ -43,6 +45,8 @@ pub enum Status {
 
 #[derive(Debug, Clone)]
 pub struct Solution {
+    pub objective: f64,
+    pub(crate) custom: bool,
     pub x: Vec<f64>,
     pub seconds: f64,
     pub mu: f64,
@@ -87,7 +91,39 @@ impl System {
         (absolute, relative)
     }
 }
+#[derive(Debug, Clone)]
+pub struct QuadraticCost {
+    pub time_weight: f64,
+    pub stages: Vec<[f64; 5]>,
+}
+impl QuadraticCost {
+    pub fn is_minimum_time(&self) -> bool {
+        self.time_weight == 1. && self.stages.as_flattened().iter().all(|&x| x == 0.)
+    }
+    pub fn valid(&self, n: usize) -> bool {
+        use crate::grid::q;
+        self.time_weight.is_finite()
+            && self.time_weight >= 0.
+            && self.stages.len() == n
+            && self.stages.iter().all(|r| {
+                let [a, b, c, _, _] = *r;
+                if !r.iter().all(|x| x.is_finite()) || a < 0. || c < 0. {
+                    return false;
+                }
+                let ac = a * c;
+                let bb = b * b;
+                if ac != bb {
+                    return ac > bb;
+                }
+                if b == 0. {
+                    return true;
+                }
+                q(a) * q(c) >= q(b) * q(b)
+            })
+    }
+}
 struct Newton<'a> {
+    cost: Option<&'a QuadraticCost>,
     grid: &'a Grid,
     rows: Vec<Constraint>,
     mu: f64,
@@ -107,6 +143,7 @@ impl<'a> Newton<'a> {
         }
         Ok(Self {
             grid: p.grid,
+            cost: None,
             rows,
             mu,
         })
@@ -135,7 +172,12 @@ impl<'a> Newton<'a> {
                 rows.push(Constraint { i, row, derivative });
             }
         }
-        Ok(Self { grid, rows, mu })
+        Ok(Self {
+            grid,
+            rows,
+            mu,
+            cost: None,
+        })
     }
 
     // Enclose the original difference-form physical evaluation. A strict
@@ -213,10 +255,30 @@ impl<'a> Newton<'a> {
                 if self.grid.fixed[j].is_some() {
                     continue;
                 }
-                let g = 0.5 * t / sum / speed;
+                let g = 0.5 * t / sum / speed * self.cost.map_or(1., |c| c.time_weight);
                 h.accumulate(j, -g, g * (0.5 / x[j] + 1. / speed / sum));
                 if k == 0 && self.grid.fixed[j + 1].is_none() {
                     h.off[i] += g / v[1] / sum;
+                }
+            }
+        }
+        if let Some(cost) = self.cost {
+            for (i, fixed) in self.grid.fixed.iter().enumerate() {
+                if fixed.is_none() {
+                    h.accumulate(i, cost.nodal_gradient(&self.grid.spans, i, |j| x[j]), 0.);
+                }
+            }
+            for (i, &r) in cost.stages.iter().enumerate() {
+                let span = self.grid.spans[i];
+                let [left, mixed, right] = stage_hessian(r, span);
+                if self.grid.fixed[i].is_none() {
+                    h.diag[i] += left;
+                    if self.grid.fixed[i + 1].is_none() {
+                        h.off[i] += mixed;
+                    }
+                }
+                if self.grid.fixed[i + 1].is_none() {
+                    h.diag[i + 1] += right;
                 }
             }
         }
@@ -258,6 +320,17 @@ impl<'a> Newton<'a> {
                 }
             }
             change -= span / old * (delta / new);
+        }
+        if let Some(cost) = self.cost {
+            change *= cost.time_weight;
+            let mid = |j: usize| x[j] + 0.5 * (y[j] - x[j]);
+            for (i, (&old, &new)) in x.iter().zip(y).enumerate() {
+                if new != old {
+                    change = cost
+                        .nodal_gradient(&self.grid.spans, i, mid)
+                        .mul_add(new - old, change);
+                }
+            }
         }
         for (i, fixed) in self.grid.fixed.iter().enumerate() {
             if fixed.is_none() {
@@ -397,6 +470,16 @@ impl Grid {
     }
 
     fn solve_system(&self, options: Options) -> Result<(Solution, System), Failure> {
+        self.solve_cost(options, None)
+    }
+    fn solve_cost(
+        &self,
+        options: Options,
+        cost: Option<&QuadraticCost>,
+    ) -> Result<(Solution, System), Failure> {
+        if cost.is_some_and(|c| !c.valid(self.spans.len())) {
+            return Err(Failure::InvalidInput);
+        }
         if !options.mu.is_normal()
             || options.mu <= 0.
             || !(0. < options.tolerance && options.tolerance < 1.)
@@ -412,6 +495,7 @@ impl Grid {
             let slacks = solver.slacks(&seed.x).ok_or(Failure::Numerical)?;
             (seed, slacks, solver)
         };
+        solver.cost = cost;
         let mut x = seed.x;
         let restart = if options.mu < 1e-3 && options.max_iterations > 0 {
             solver.mu = (options.mu * 16384.).min(0.02);
@@ -495,8 +579,14 @@ impl Grid {
                 }
                 Status::Stalled
             };
+            let objective = cost.map_or(h.seconds, |c| c.objective(&x, &self.spans, h.seconds));
+            if !objective.is_finite() {
+                return Err(Failure::Numerical);
+            }
             return Ok((
                 Solution {
+                    objective,
+                    custom: cost.is_some_and(|c| !c.is_minimum_time()),
                     x,
                     seconds: h.seconds,
                     mu: options.mu,
@@ -528,12 +618,24 @@ pub(crate) fn audit_gradient(problem: &Problem<'_>, x: &[f64], mu: f64) -> Optio
     all(feature = "cuda", target_os = "linux")
 ))]
 pub(crate) fn replay_gpu(grid: &Grid, x: &[f64], mu: f64) -> Option<(f64, f64)> {
-    replay_with(grid, x, mu, |solver| solver.slacks(x))
+    replay_with(grid, x, mu, None, |solver| solver.slacks(x))
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-pub(crate) fn replay_cuda_f64(grid: &Grid, x: &[f64], mu: f64) -> Option<(f64, f64)> {
-    replay_with(grid, x, mu, |solver| {
+pub(crate) fn replay_cuda(
+    grid: &Grid,
+    x: &[f64],
+    mu: f64,
+    cost: Option<&QuadraticCost>,
+    double: bool,
+) -> Option<(f64, f64)> {
+    if !double && cost.is_none() {
+        return replay_gpu(grid, x, mu);
+    }
+    replay_with(grid, x, mu, cost, |solver| {
+        if !double {
+            return solver.slacks(x);
+        }
         solver.slacks_with(x, Adjacent::compensated_slacks)
     })
 }
@@ -546,6 +648,7 @@ fn replay_with(
     grid: &Grid,
     x: &[f64],
     mu: f64,
+    cost: Option<&QuadraticCost>,
     slacks: impl FnOnce(&Newton<'_>) -> Option<Vec<f64>>,
 ) -> Option<(f64, f64)> {
     if x.iter()
@@ -554,7 +657,8 @@ fn replay_with(
     {
         return None;
     }
-    let solver = Newton::from_grid(grid, mu).ok()?;
+    let mut solver = Newton::from_grid(grid, mu).ok()?;
+    solver.cost = cost;
     let h = solver.system(x, &slacks(&solver)?).ok()?;
     Some((h.seconds, h.residual().1))
 }
@@ -602,5 +706,132 @@ mod tests {
             seconds: 1.,
         };
         assert!(matches!(direction(&ill), Err(Failure::IllConditioned)));
+    }
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+    use crate::budget::Budget;
+
+    #[test]
+    fn rank_one_constant_on_nonuniform_spans() {
+        let s = 2f64.powi(55);
+        for h in [0.5, 1., 1.5] {
+            let r = [s * h * h, s * h, s, 0., -1.];
+            let stage = QuadraticCost {
+                time_weight: 0.,
+                stages: vec![r],
+            };
+            let gradient = [0, 1].map(|i| stage.nodal_gradient(&[h], i, |j| [2., 1.][j]));
+            let hessian = stage_hessian(r, h);
+            assert_eq!(gradient, [-1., s]);
+            assert_eq!(hessian, [0., 0., s]);
+            let cost = QuadraticCost {
+                time_weight: 0.,
+                stages: vec![[h * h, h, 1., 0., 0.]],
+            };
+            assert_eq!(cost.objective(&[2f64.powi(30), 1.], &[h], 1.), 0.5);
+        }
+    }
+
+    #[test]
+    fn telescoping_force_and_tangent() {
+        use crate::{
+            grid::Endpoint,
+            physical::{Bounds, Row},
+        };
+        use implicit::{Parameters, Profile};
+        for (h, root) in [(1., 1.057503548642828), (2., 1.0580619259512616)] {
+            let mut grid =
+                Grid::new(&[0., 0.5, 0.5 + h / 2.], &[Some(1.), None, Some(1.)]).unwrap();
+            for i in 0..2 {
+                grid.add(
+                    i,
+                    Endpoint::Left,
+                    Row::new(1., 0., Bounds::new(-3., 3.).unwrap()).unwrap(),
+                )
+                .unwrap();
+            }
+            let solve = |s, c| {
+                grid.clone()
+                    .prepare_with_cost(
+                        Options {
+                            mu: 0.0625,
+                            tolerance: 1e-13,
+                            ..Options::default()
+                        },
+                        Some(QuadraticCost {
+                            time_weight: 0.,
+                            stages: vec![[1., 0., 0., s, 0.], [0., 0., 0., s * h, c]],
+                        }),
+                    )
+                    .unwrap()
+            };
+            for k in [14, 26, 29, 45, 55] {
+                let s = 2f64.powi(k);
+                assert!((solve(s, 0.).solution().x[1] - root).abs() < 1e-12);
+            }
+            if h == 1. {
+                let linear = solve(0., -1.).linearize().unwrap();
+                let s = 2f64.powi(55);
+                let seed = QuadraticCost {
+                    time_weight: 0.,
+                    stages: vec![[0., 0., 0., s, 0.], [0., 0., 0., s, -1.]],
+                };
+                let d = Parameters {
+                    fixed: vec![0.; 3],
+                    rows: vec![[0.; 4]; 2],
+                };
+                let j = linear.jvp_with_cost(&d, Some(&seed)).unwrap();
+                let (_, g) = linear
+                    .vjp_with_cost(&Profile {
+                        x: vec![0., 1., 0.],
+                        u: vec![0.; 2],
+                        seconds: 0.,
+                    })
+                    .unwrap();
+                assert!((j.x[1] - 128. / 135.).abs() < 1e-13);
+                assert!(
+                    (j.x[1] - ((g.stages[0][3] + g.stages[1][3]) * s - g.stages[1][4])).abs()
+                        < 1e-13
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn psd_and_budget() {
+        let mut cost = QuadraticCost {
+            time_weight: 0.,
+            stages: vec![[1., 0.5, 0.25, 0., 0.]],
+        };
+        for scale in [f64::MIN_POSITIVE, 1., f64::MAX] {
+            cost.stages[0] = [scale, scale, scale, 0., 0.];
+            assert!(cost.valid(1));
+            cost.stages[0][0] = scale.next_down();
+            assert!(!cost.valid(1));
+        }
+        let grid = Grid::new(&[0., 1.], &[Some(1.), Some(1.)]).unwrap();
+        assert!(matches!(
+            grid.clone()
+                .prepare_with_cost(Options::default(), Some(cost.clone())),
+            Err(Failure::InvalidInput)
+        ));
+        cost.stages[0] = [0.; 5];
+        let identity = QuadraticCost {
+            time_weight: 1.,
+            ..cost.clone()
+        };
+        let solved = grid
+            .clone()
+            .prepare_with_cost(Options::default(), Some(identity))
+            .unwrap();
+        assert!(matches!(solved.assess(1.), Budget::Met(_)));
+        let solved = grid
+            .prepare_with_cost(Options::default(), Some(cost))
+            .unwrap();
+        assert!(matches!(solved.assess(1.), Budget::Unverified));
+        assert_eq!(solved.solution().objective, 0.);
     }
 }

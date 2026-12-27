@@ -390,6 +390,9 @@ impl Problem<'_> {
 impl Grid {
     /// Audit does not trust a stored residual, convergence flag or slack.
     pub fn assess(&self, p: &Solution, seconds: f64) -> Budget {
+        if p.custom {
+            return Budget::Unverified;
+        }
         self.assess_export(&p.x, p.seconds, p.mu, Some(p.inequalities), seconds)
     }
     pub(crate) fn assess_export(

@@ -79,6 +79,7 @@ fn budget_info(diag: &mut BTreeMap<String, f64>, budget: Option<Budget>) -> &'st
 }
 
 struct Layout {
+    quadratic: bool,
     nodes: Vec<f64>,
     kinds: Vec<u8>,
     rows: Vec<(usize, bool)>,
@@ -109,13 +110,34 @@ impl Layout {
             kinds,
             rows,
             moving,
+            quadratic: false,
         })
     }
     fn inputs(&self) -> usize {
+        self.base_inputs()
+            + if self.quadratic {
+                1 + 5 * (self.nodes.len() - 1)
+            } else {
+                0
+            }
+    }
+    fn base_inputs(&self) -> usize {
         self.moving.len() + 4 * self.rows.len()
+    }
+    fn cost(&self, p: &[f64]) -> Option<chronopath::barrier::QuadraticCost> {
+        self.quadratic.then(|| {
+            let c = &p[self.base_inputs()..];
+            chronopath::barrier::QuadraticCost {
+                time_weight: c[0],
+                stages: c[1..].as_chunks::<5>().0.to_vec(),
+            }
+        })
     }
 
     fn build(&self, p: &[f64]) -> Result<Grid, chronopath::Error> {
+        if self.cost(p).is_some_and(|c| !c.valid(self.nodes.len() - 1)) {
+            return Err(chronopath::Error::InvalidInput);
+        }
         let mut fixed: Vec<_> = self
             .kinds
             .iter()
@@ -131,7 +153,7 @@ impl Layout {
         for (&(i, right), r) in self
             .rows
             .iter()
-            .zip(p[self.moving.len()..].as_chunks::<4>().0)
+            .zip(p[self.moving.len()..self.base_inputs()].as_chunks::<4>().0)
         {
             g.add(
                 i,
@@ -160,7 +182,10 @@ impl Layout {
         for (&i, &x) in self.moving.iter().zip(d) {
             fixed[i] = x
         }
-        let rows = d[self.moving.len()..].as_chunks::<4>().0.to_vec();
+        let rows = d[self.moving.len()..self.base_inputs()]
+            .as_chunks::<4>()
+            .0
+            .to_vec();
         Parameters { fixed, rows }
     }
     fn loss(&self, w: &[f64]) -> Profile {
@@ -177,6 +202,12 @@ impl Layout {
             .map(|&i| p.fixed[i])
             .chain(p.rows.into_iter().flatten())
             .collect()
+    }
+    fn pull_cost(&self, (p, c): (Parameters, chronopath::barrier::QuadraticCost)) -> Vec<f64> {
+        let mut v = self.pull(p);
+        v.push(c.time_weight);
+        v.extend(c.stages.into_iter().flatten());
+        v
     }
     fn cpu_forward(&self, p: &chronopath::barrier::Solution, audit: Option<Budget>) -> Lane {
         let mut diag = BTreeMap::new();
@@ -195,6 +226,9 @@ impl Layout {
             diag.insert("min_slack".into(), v);
         }
         diag.insert("mu_used".into(), p.mu);
+        if self.quadratic {
+            diag.insert("objective".into(), p.objective);
+        }
         let budget = budget_info(&mut diag, audit);
         (
             format!("{:?}", p.status),
@@ -215,7 +249,10 @@ impl Layout {
         };
         diag.insert("condition".into(), l.condition());
         let out = if mode == 1 {
-            l.jvp(&self.tangent(arg)).map(flat)
+            l.jvp_with_cost(&self.tangent(arg), self.cost(arg).as_ref())
+                .map(flat)
+        } else if self.quadratic {
+            l.vjp_with_cost(&self.loss(arg)).map(|p| self.pull_cost(p))
         } else {
             l.vjp(&self.loss(arg)).map(|p| self.pull(p))
         };
@@ -300,7 +337,7 @@ impl Prepared {
                     all(feature = "cuda", target_os = "linux")
                 ))]
                 {
-                    device(&l, grids, op.mu, target, scale_mu, backend == 3)?
+                    device(&l, grids, params, op.mu, target, scale_mu, backend == 3)?
                 }
                 #[cfg(not(any(
                     all(feature = "metal", target_os = "macos"),
@@ -310,14 +347,18 @@ impl Prepared {
             } else {
                 let (lanes, states) = grids
                     .into_iter()
-                    .map(|grid| {
+                    .zip(params)
+                    .map(|(grid, p)| {
                         let result = grid.map_err(failed).and_then(|g| {
                             let mut options = op;
-                            if let Some(t) = target.filter(|_| scale_mu) {
+                            let cost = l.cost(p);
+                            if let Some(t) = target.filter(|_| {
+                                scale_mu && cost.as_ref().is_none_or(|c| c.is_minimum_time())
+                            }) {
                                 options.mu = g.budget_mu(t).map_err(failed)?;
                             }
                             CPU_SOLVES.fetch_add(1, Relaxed);
-                            Ok(g.prepare(options))
+                            Ok(g.prepare_with_cost(options, cost))
                         });
                         match result {
                             Ok(Ok(solved)) => {
@@ -351,21 +392,22 @@ impl Prepared {
 
     fn products(&self, mode: u8, args: &[Vec<f64>]) -> Result<Vec<Lane>, String> {
         let l = &self.layout;
-        match &self.state {
-            State::Cpu(lanes) => Ok(lanes
+        let results: Vec<Lane> = match &self.state {
+            State::Cpu(lanes) => lanes
                 .iter()
                 .zip(args)
                 .map(|(lane, arg)| match lane {
                     Ok(cpu) => l.product(cpu, mode, arg),
                     Err(e) => e.clone(),
                 })
-                .collect()),
+                .collect(),
             #[cfg(any(
                 all(feature = "metal", target_os = "macos"),
                 all(feature = "cuda", target_os = "linux")
             ))]
-            State::Device(device) => device.product(l, mode, args),
-        }
+            State::Device(device) => device.product(l, mode, args)?,
+        };
+        Ok(results)
     }
 }
 
@@ -457,10 +499,20 @@ impl DeviceBatch {
                 .iter()
                 .map(|&i| l.tangent(&args[i]))
                 .collect::<Vec<_>>();
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            let costs = l.quadratic.then(|| {
+                valid
+                    .iter()
+                    .map(|&i| l.cost(&args[i]).unwrap())
+                    .collect::<Vec<_>>()
+            });
             match batch {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
                 Retained::Single(b) => b.jvp(&d),
                 #[cfg(all(feature = "cuda", target_os = "linux"))]
-                Retained::Double(b) => b.jvp_f64(&d),
+                Retained::Single(b) => b.jvp_with_cost(&d, costs.as_deref()),
+                #[cfg(all(feature = "cuda", target_os = "linux"))]
+                Retained::Double(b) => b.jvp_with_cost(&d, costs.as_deref()),
             }
             .map_err(device_error)?
             .results
@@ -469,16 +521,39 @@ impl DeviceBatch {
             .collect::<Vec<_>>()
         } else {
             let w = valid.iter().map(|&i| l.loss(&args[i])).collect::<Vec<_>>();
-            match batch {
-                Retained::Single(b) => b.vjp(&w),
-                #[cfg(all(feature = "cuda", target_os = "linux"))]
-                Retained::Double(b) => b.vjp_f64(&w),
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            let custom = if l.quadratic {
+                let result = match batch {
+                    Retained::Single(b) => b.vjp_with_cost(&w),
+                    Retained::Double(b) => b.vjp_with_cost(&w),
+                }
+                .map_err(device_error)?;
+                Some(
+                    result
+                        .results
+                        .into_iter()
+                        .map(|r| r.map(|p| l.pull_cost(p)))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            let custom = None;
+            if let Some(v) = custom {
+                v
+            } else {
+                match batch {
+                    Retained::Single(b) => b.vjp(&w),
+                    #[cfg(all(feature = "cuda", target_os = "linux"))]
+                    Retained::Double(b) => b.vjp_f64(&w),
+                }
+                .map_err(device_error)?
+                .results
+                .into_iter()
+                .map(|r| r.map(|p| l.pull(p)))
+                .collect()
             }
-            .map_err(device_error)?
-            .results
-            .into_iter()
-            .map(|r| r.map(|p| l.pull(p)))
-            .collect()
         };
         for (k, (result, &i)) in products.into_iter().zip(valid).enumerate() {
             out[i] = match result {
@@ -497,6 +572,7 @@ impl DeviceBatch {
 fn device(
     l: &Layout,
     grids: Vec<Result<Grid, chronopath::Error>>,
+    _params: &[Vec<f64>],
     mu: f64,
     target: Option<f64>,
     scale_mu: bool,
@@ -525,7 +601,14 @@ fn device(
     let mus = if let Some(t) = target.filter(|_| scale_mu) {
         inputs
             .iter()
-            .map(|g| g.budget_mu(t).unwrap_or(0.))
+            .zip(valid)
+            .map(|(g, &i)| {
+                if l.cost(&_params[i]).is_some_and(|c| !c.is_minimum_time()) {
+                    mu
+                } else {
+                    g.budget_mu(t).unwrap_or(0.)
+                }
+            })
             .collect()
     } else {
         vec![mu; inputs.len()]
@@ -546,18 +629,25 @@ fn device(
         Retained::Single(engine.solve(&inputs, &mus).map_err(device_error)?)
     };
     #[cfg(all(feature = "cuda", target_os = "linux"))]
+    let costs = l.quadratic.then(|| {
+        valid
+            .iter()
+            .map(|&i| l.cost(&_params[i]).unwrap())
+            .collect::<Vec<_>>()
+    });
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
     let batch = if double {
         Retained::Double(
             gpu::CudaF64::new()
                 .map_err(device_error)?
-                .solve_f64(&inputs, &mus)
+                .solve_with_cost(&inputs, &mus, costs.as_deref())
                 .map_err(device_error)?,
         )
     } else {
         Retained::Single(
             gpu::Cuda::new()
                 .map_err(device_error)?
-                .solve(&inputs, &mus)
+                .solve_with_cost(&inputs, &mus, costs.as_deref())
                 .map_err(device_error)?,
         )
     };
@@ -567,6 +657,10 @@ fn device(
             continue;
         };
         let mut diag = batch.diagnostics(k);
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if l.quadratic {
+            diag.insert("objective".into(), p.objective);
+        }
         let audit = target.map(|t| p.assess(&inputs[k], t));
         let flag = budget_info(&mut diag, audit);
         let status = match &batch.results()[k] {
@@ -580,6 +674,9 @@ fn device(
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
+const QUADRATIC_LAYOUT: u32 = 1 << 16;
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
 fn cuda_sizes(
     double: bool,
     mode: u32,
@@ -587,6 +684,7 @@ fn cuda_sizes(
     n: u32,
     m: u32,
     k: u32,
+    quadratic: bool,
 ) -> Result<[u32; 3], String> {
     let stride = if double {
         gpu::ParamsF64::products(batch as usize, n as usize, m as usize)
@@ -600,8 +698,16 @@ fn cuda_sizes(
         1 if !double => 1 + 3 * n + 6 * m,
         _ => 1 + 3 * n + 4 * m,
     };
+    let stride = stride
+        + if quadratic {
+            1 + n * if double { 11 } else { 8 }
+        } else {
+            0
+        };
+    let costs = if quadratic { 1 + 5 * (n - 1) } else { 0 };
+    let width = width + if mode == 0 { 0 } else { costs };
     let limit = if double { 1 << 25 } else { 1 << 26 };
-    if u64::from(batch) * u64::from(stride + width.max(1 + 3 * n + 4 * m)) > limit {
+    if u64::from(batch) * u64::from(stride + width.max(1 + 3 * n + 4 * m + costs)) > limit {
         return Err("CUDA allocation limit exceeded".into());
     }
     let node_width = if double { 3 } else { 5 };
@@ -727,6 +833,8 @@ mod _native {
             return Err(PyValueError::new_err("conflicting CUDA product modes"));
         }
         let (batch, n, m, fixed, k) = dims;
+        let quadratic = k & QUADRATIC_LAYOUT != 0;
+        let k = k & !QUADRATIC_LAYOUT;
         if !(1..=65536).contains(&batch)
             || !(2..=1024).contains(&n)
             || m > 8192
@@ -772,12 +880,12 @@ mod _native {
             0
         };
         let [stride, width, layout_size] =
-            cuda_sizes(double, mode, batch, n, m, k).map_err(PyValueError::new_err)?;
+            cuda_sizes(double, mode, batch, n, m, k, quadratic).map_err(PyValueError::new_err)?;
         let lanes = |size: u32| u64::from(batch) * u64::from(size);
         let sizes = [
             lanes(stride),
             lanes(width),
-            lanes(fixed + 4 * m),
+            lanes(fixed + 4 * m + if quadratic { 1 + 5 * (n - 1) } else { 0 }),
             lanes(2 * n),
             lanes(1),
             u64::from(layout_size),
@@ -1023,7 +1131,10 @@ mod _native {
         target: Option<f64>,
         scale_mu: bool,
     ) -> PyResult<(Vec<Lane>, Prepared)> {
-        let l = Layout::new(nodes, kinds, rows).map_err(PyValueError::new_err)?;
+        let mut l = Layout::new(nodes, kinds, rows).map_err(PyValueError::new_err)?;
+        l.quadratic = matches!(backend, 4 | 6 | 7);
+
+        let backend = if l.quadratic { backend - 4 } else { backend };
         if params.is_empty() || params.iter().any(|p| p.len() != l.inputs()) {
             return Err(PyValueError::new_err("invalid batch layout"));
         }
