@@ -17,6 +17,7 @@ pub mod barrier;
 pub mod budget;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod duration;
 pub mod dynamics;
 pub mod grid;
 pub mod interior;

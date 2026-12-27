@@ -1716,3 +1716,36 @@ fn cost_tangent_round_trip_and_constant_shift() {
         .unwrap();
     assert!((shifted.results()[0].as_ref().unwrap().x[1] - 2.).abs() < 1e-6);
 }
+
+#[test]
+fn duration_batch() {
+    use chronopath::{duration::DurationStatus::*, grid::ReachGrid, reachability::Interval};
+    let nodes: Vec<_> = (0..=128).map(|i| i as f64 / 128.).collect();
+    let mut g = ReachGrid::new(&nodes).unwrap();
+    for i in 0..128 {
+        g.add(i, 1., 0., -1., 1.).unwrap();
+        g.add(i, 0., 1., 0., 4.).unwrap();
+    }
+    let rest = Interval::new(0., 0.).unwrap();
+    let lane = (g, rest, rest);
+    for precision in [ReachPrecision::F64, ReachPrecision::F32] {
+        let gpu = DurationCuda::new(precision).unwrap();
+        let batch = gpu
+            .solve(&vec![lane.clone(); 4], &[1., 3., 2., f64::NAN])
+            .unwrap();
+        let r = &batch.results;
+        assert_eq!(
+            r.iter().map(|v| v.status).collect::<Vec<_>>(),
+            [BelowMinimumDuration, Ok, Ok, InvalidInput]
+        );
+        assert!(!r[0].escalated && !r[1].escalated && r[2].escalated);
+        assert!(r[2].d_alpha_dt.is_none());
+        let tol = if matches!(precision, ReachPrecision::F64) {
+            1e-12
+        } else {
+            1e-5
+        };
+        assert!((r[1].seconds.unwrap() - 3.).abs() < tol);
+        assert!((r[1].d_alpha_dt.unwrap() + 8. / 27.).abs() < tol);
+    }
+}

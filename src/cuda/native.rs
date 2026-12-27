@@ -1516,6 +1516,12 @@ unsafe extern "C" {
         stream: *mut c_void,
         ordinal: i32,
     ) -> *mut c_void;
+    fn cpc_open_duration(
+        src: *const c_char,
+        fp32: i32,
+        stream: *mut c_void,
+        ordinal: i32,
+    ) -> *mut c_void;
 }
 
 #[derive(Clone, Copy)]
@@ -1628,7 +1634,34 @@ impl ReachCuda {
             .max()
             .unwrap();
         let layout = ReachLayout::new(problems.len(), n, rows)?;
+        let width = layout.0[3] as usize;
+        let (output, timing) = self.dispatch(problems, layout, None)?;
+        let results = output
+            .chunks_exact(width)
+            .zip(problems)
+            .map(|(lane, (grid, start, end))| {
+                if lane[0] == 4. {
+                    let mut exact = grid
+                        .reachability(*start, *end)
+                        .map_err(|_| Error::Numerical)?;
+                    exact.unresolved_predicates = lane[2] as usize;
+                    Ok(exact)
+                } else {
+                    unpack_reach(lane, n)
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ReachBatch { results, timing })
+    }
+
+    fn dispatch(
+        &self,
+        problems: &[(ReachGrid, Interval, Interval)],
+        layout: ReachLayout,
+        targets: Option<&[f64]>,
+    ) -> Result<(Vec<f64>, Timing), Error> {
         let [batch, _, stride, width] = layout.0.map(|d| d as usize);
+        let n = layout.0[1] as usize;
         let mut input = vec![0.; batch * stride];
         for ((grid, start, end), lane) in problems.iter().zip(input.chunks_exact_mut(stride)) {
             if grid.nodes() != n
@@ -1655,6 +1688,11 @@ impl ReachCuda {
                 nodes[3 * i + 2] = j as f64;
             }
         }
+        if let Some(ts) = targets {
+            for (lane, t) in input.chunks_exact_mut(stride).zip(ts) {
+                lane[stride - 1] = *t;
+            }
+        }
         let upload = size_of_val(input.as_slice());
         let state = Handle(
             NonNull::new(unsafe {
@@ -1678,30 +1716,15 @@ impl ReachCuda {
                 (io, t, batch * width * 8)
             }
         };
-        let results = output
-            .chunks_exact(width)
-            .zip(problems)
-            .map(|(lane, (grid, start, end))| {
-                if lane[0] == 4. {
-                    let mut exact = grid
-                        .reachability(*start, *end)
-                        .map_err(|_| Error::Numerical)?;
-                    exact.unresolved_predicates = lane[2] as usize;
-                    Ok(exact)
-                } else {
-                    unpack_reach(lane, n)
-                }
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(ReachBatch {
-            results,
-            timing: Timing {
+        Ok((
+            output,
+            Timing {
                 device_seconds,
                 upload,
                 readback,
                 buffer_bytes: upload + readback,
             },
-        })
+        ))
     }
 }
 
@@ -1742,4 +1765,143 @@ fn unpack_reach(lane: &[f64], n: usize) -> Result<Reachability, Error> {
         active_ties: lane[3] != 0.,
         monotone_successor: lane[4] != 0.,
     })
+}
+
+use crate::duration::{DurationResult, DurationStatus, solve_duration};
+
+pub struct DurationCuda(ReachCuda);
+pub struct DurationBatch {
+    pub results: Vec<DurationResult>,
+    pub timing: Timing,
+}
+
+#[derive(Clone, Copy)]
+pub struct DurationLayout(ReachLayout);
+impl DurationLayout {
+    pub fn new(batch: usize, nodes: usize, rows: usize) -> Result<Self, Error> {
+        let mut layout = ReachLayout::new(batch, nodes, rows)?;
+        layout.0[2] += 1;
+        layout.0[3] = 6 + 6 * nodes as u32;
+        Ok(Self(layout))
+    }
+    pub fn dimensions(self) -> [u32; 4] {
+        self.0.dimensions()
+    }
+}
+
+impl DurationCuda {
+    pub fn new(precision: ReachPrecision) -> Result<Self, Error> {
+        unsafe { Self::for_stream(precision, std::ptr::null_mut(), -1) }
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn for_stream(
+        precision: ReachPrecision,
+        stream: *mut c_void,
+        ordinal: i32,
+    ) -> Result<Self, Error> {
+        let src = match precision {
+            ReachPrecision::F32 => concat!(
+                "#define REACH_FLOAT\n",
+                include_str!("reachability.cu"),
+                include_str!("duration.cu"),
+                "\0"
+            ),
+            ReachPrecision::F64 => concat!(
+                include_str!("reachability.cu"),
+                include_str!("duration.cu"),
+                "\0"
+            ),
+        };
+        let device = NonNull::new(unsafe {
+            cpc_open_duration(
+                src.as_ptr().cast(),
+                matches!(precision, ReachPrecision::F32) as i32,
+                stream,
+                ordinal,
+            )
+        })
+        .ok_or(Error::Unavailable)?;
+        Ok(Self(ReachCuda {
+            ctx: Context { device },
+            precision,
+        }))
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn launch(
+        &self,
+        stream: *mut c_void,
+        input_f64: usize,
+        output: usize,
+        layout: DurationLayout,
+    ) -> Result<(), Error> {
+        unsafe { self.0.launch(stream, input_f64, output, layout.0) }
+    }
+
+    pub fn solve(
+        &self,
+        problems: &[(ReachGrid, Interval, Interval)],
+        targets: &[f64],
+    ) -> Result<DurationBatch, Error> {
+        if targets.len() != problems.len() {
+            return Err(Error::Shape);
+        }
+        let n = problems.first().ok_or(Error::Shape)?.0.nodes();
+        let rows = problems
+            .iter()
+            .map(|(g, _, _)| g.stages.iter().map(Vec::len).sum())
+            .max()
+            .unwrap();
+        let layout = DurationLayout::new(problems.len(), n, rows)?;
+        let (output, timing) = self.0.dispatch(problems, layout.0, Some(targets))?;
+        let results = output
+            .chunks_exact(layout.dimensions()[3] as usize)
+            .zip(problems)
+            .zip(targets)
+            .map(|((lane, (grid, start, end)), &target)| {
+                let status = match lane[0] {
+                    0. => DurationStatus::Ok,
+                    1. => DurationStatus::Infeasible,
+                    2. => DurationStatus::BelowMinimumDuration,
+                    3. => DurationStatus::AboveMaximumDuration,
+                    5. => DurationStatus::InvalidInput,
+                    _ => {
+                        let mut exact = solve_duration(grid, *start, *end, target);
+                        exact.escalated = true;
+                        return exact;
+                    }
+                };
+                let mut r = DurationResult {
+                    status,
+                    ..Default::default()
+                };
+                if matches!(
+                    status,
+                    DurationStatus::Infeasible | DurationStatus::InvalidInput
+                ) {
+                    return r;
+                }
+                r.t_min = Some(lane[1]);
+                r.t_max = Some(lane[2]);
+                r.dwell_limit = lane[2].is_infinite();
+                for pair in lane[6..6 + 2 * n].as_chunks::<2>().0 {
+                    r.slow.push(pair[0]);
+                    r.fast.push(pair[1]);
+                }
+                if status == DurationStatus::Ok {
+                    r.alpha = Some(lane[3]);
+                    r.seconds = Some(lane[4]);
+                    r.d_alpha_dt = Some(lane[5]);
+                    let v = &lane[6 + 2 * n..];
+                    r.x = v[..n].to_vec();
+                    r.u = v[n..2 * n - 1].to_vec();
+                    r.dx_dt = v[2 * n..3 * n].to_vec();
+                    r.du_dt = v[3 * n..4 * n - 1].to_vec();
+                }
+                r
+            })
+            .collect();
+        Ok(DurationBatch { results, timing })
+    }
 }
