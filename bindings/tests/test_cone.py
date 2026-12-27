@@ -252,3 +252,70 @@ def test_distant_vertex_lower_bound(backend):
         tol = 2*np.finfo(np.float32 if backend == "cuda32" else float).eps
         np.testing.assert_allclose(r.reachable[1], [1/(h-v), 1.5], atol=0, rtol=tol)
         np.testing.assert_array_equal(r.x, [.5, 1.5, .5])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_cancelling_affine_bound(backend):
+    for k, start, seconds in ((52, .5, np.sqrt(2.)), (12, .6, 1.3203961049172612)):
+        cones = [(0, "left", 1., 0., 1., [[-1.+2.**-k, 0., 1.]])]
+        for h in (1., .25):
+            rows = [(1, "left", 1., 0., -1., h)]
+            r = solve_cone_reachability(NODES[:3], rows, cones, start, .5, backend=backend)
+            assert r.status == "Ok"
+            assert r.reachable[1] == [0., start]
+            assert r.controllable[1] == [max(0., .5-h), 1.5]
+            np.testing.assert_array_equal(r.x, [start, start, .5])
+            np.testing.assert_allclose(r.seconds, seconds, rtol=1e-15)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_anchored_bounds(backend):
+    delta = 2.**-50
+    for sign, width, start, end in ((-1., 4400., 700., 5000.), (1., 4400., 5000., 700.),
+                                    (1., 4900., 5000., (0., 5000.))):
+        cones = [(0, "left", sign*(1.-delta), 0., width*delta, [[1., 0., 0.]])]
+        r = solve_cone_reachability(NODES[:2], [], cones, start, end, backend=backend)
+        assert r.status == "Ok"
+        bounds = r.controllable[0] if sign < 0 else r.reachable[1]
+        assert bounds == [5000.-width, 5000.+width*delta/(2.-delta)]
+        np.testing.assert_array_equal(r.x, [start, 5000. if isinstance(end, tuple) else end])
+    cones = [(0, "left", 1.+2.**-51, 2.**-52, .5, [[1., 1., -1.]])]
+    fixed = solve_cone_reachability(NODES[:2], [], cones, .5, .2, backend=backend)
+    assert fixed.status == "Ok" and fixed.reachable[1] == [0., .25]
+    np.testing.assert_array_equal(fixed.x, [.5, .2])
+    r = solve_cone_reachability(NODES[:2], [], cones, .5, (0., .25), backend=backend)
+    assert r.status == "Ok" and r.reachable[1] == [0., .25]
+    np.testing.assert_array_equal(r.x, [.5, .25])
+    np.testing.assert_allclose(r.seconds, 1/(np.sqrt(.5)+.5), rtol=1e-15)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_irrational_deceleration(backend):
+    for n, a, b in ((5, 1., 3.), (20, 1., 1.), (5, .3, .7), (10, .3, .7),
+                    (20, .3, .7), (2, .3, .7)):
+        cones = [(i, "left", 0., 0., 1., [[a, 0., 0.], [b, 0., 0.]]) for i in range(n)]
+        start, end = (.7, (0., .5)) if n == 2 else (.5, .5)
+        r = solve_cone_reachability(np.arange(n+1)*.5, [], cones, start, end, backend=backend)
+        assert r.status == "Ok"
+        if backend == "cuda64":
+            assert not r.escalated
+        steps = np.arange(n+1)
+        limit = 1/np.hypot(a, b)
+        expected = np.minimum(start+steps*limit, .5+(n-steps)*limit)
+        np.testing.assert_allclose(r.x, expected, rtol=3e-6 if backend == "cuda32" else 1e-14)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_interior_multistage_cones(backend):
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        cones = []
+        for i in range(10):
+            p = rng.normal(size=(2, 3))
+            p[:, 1:] *= .1
+            radius = 1.1+np.linalg.norm(p[:, 1]*.5+p[:, 2])
+            cones.append((i, "left", 0., 0., radius, p))
+        r = solve_cone_reachability(np.arange(11)*.5, [], cones, .5, .5, backend=backend)
+        assert r.status == "Ok" and r.x[0] == r.x[-1] == .5
+        for i, _, _, _, radius, p in cones:
+            assert np.linalg.norm(p @ [r.u[i], r.x[i], 1.]) <= radius+4*np.spacing(radius)

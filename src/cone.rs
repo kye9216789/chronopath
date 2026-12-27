@@ -6,7 +6,7 @@ use crate::{
     interior::PhaseFailure,
     physical::{Bounds, Row},
 };
-use num_traits::ToPrimitive;
+use num_traits::{Signed, ToPrimitive};
 
 #[derive(Clone, Debug)]
 pub struct ConeRow {
@@ -82,6 +82,41 @@ fn middle(r: Interval) -> f64 {
     } else {
         r.lo.midpoint(r.hi)
     }
+}
+
+fn inward(mut edge: f64, limit: f64, valid: impl Fn(f64) -> bool) -> Option<f64> {
+    for _ in 0..16 {
+        if valid(edge) {
+            return Some(edge);
+        }
+        if edge == limit {
+            return None;
+        }
+        edge = if edge > limit {
+            edge.next_down()
+        } else {
+            edge.next_up()
+        };
+    }
+    let interior = if limit.is_infinite() {
+        edge + edge.abs().max(1.)
+    } else {
+        edge.midpoint(limit)
+    };
+    if !valid(interior) {
+        return None;
+    }
+    let mut witness = interior.abs();
+    edge = edge.abs();
+    while witness.to_bits().abs_diff(edge.to_bits()) > 1 {
+        let mid = f64::from_bits(witness.to_bits().midpoint(edge.to_bits()));
+        if valid(mid) {
+            witness = mid;
+        } else {
+            edge = mid;
+        }
+    }
+    Some(witness)
 }
 
 impl ConeGrid {
@@ -342,10 +377,44 @@ impl Face {
             *r = empty;
             return;
         }
+        let affine = |v: &[f64; 3]| q(v[0]) * q(x) + q(v[2]);
+        if d == 0.
+            && let [v] = self.z.as_slice()
+        {
+            let rhs = affine(v).abs() - affine(&self.t);
+            if h == 0. {
+                if rhs > q(0.) {
+                    *r = empty;
+                }
+            } else {
+                let bound = (rhs / q(h)).to_f64().unwrap();
+                if h > 0. {
+                    r.lo = r.lo.max(bound);
+                } else {
+                    r.hi = r.hi.min(bound);
+                }
+            }
+            return;
+        }
         if d == 0. && h == 0. {
             if t < n {
                 *r = empty;
             }
+            return;
+        }
+        if d > 0. && a == 0. && h == 0. && self.z.iter().all(|v| v[0] == -v[1] && v[2] == 0.) {
+            if c < 0. {
+                *r = empty;
+                return;
+            }
+            let radius = c / d;
+            let lower = if radius > x * 0.5 && radius < x * 2. && c.is_normal() {
+                x.mul_add(d, -c) / d
+            } else {
+                x - radius
+            };
+            r.lo = r.lo.max(lower);
+            r.hi = r.hi.min(x + radius);
             return;
         }
         let s1 = binade(d.max(h.abs()));
@@ -386,7 +455,6 @@ impl Face {
             let offset = minor(v, pivot, 2);
             let w = slope.mul_add(x, offset);
             if offset != 0. && w.abs() <= 8. * f64::EPSILON * offset.abs() {
-                let affine = |p: &[f64; 3]| q(p[0]) * q(x) + q(p[2]);
                 return ((affine(v) - q(v[1]) * affine(pivot) / q(pivot[1])) / q(s0))
                     .to_f64()
                     .unwrap();
@@ -395,49 +463,28 @@ impl Face {
         };
         let perp = norm(self.perpendicular(residual, d));
         if perp == 0. {
-            let d = d / s1;
-            let signed = n.copysign(z(pivot)) * pivot[1].signum();
-            let anchored = pivot[0] == -pivot[1] && pivot[2] == 0.;
-            let tight =
-                d > 0. && d.mul_add(t, -h * signed).abs() <= 8. * f64::EPSILON * d.max(h.abs()) * n;
-            let centered = tight || (anchored && h.abs() <= d);
-            let (center, slack) = if !centered {
-                (0., t)
-            } else if anchored {
-                (x, residual(&self.t))
-            } else {
-                let y = -(q(pivot[0]) * q(x) + q(pivot[2])) / q(pivot[1]);
-                let margin = (q(a) * q(x) + q(self.t[1]) * &y + q(c)) / q(s0);
-                (y.to_f64().unwrap(), margin.to_f64().unwrap())
-            };
-            if centered && h.abs() <= d && slack < 0. {
-                *r = empty;
+            if a == 0. && c == 0. && self.z.iter().all(|v| v[0] == 0.) && h.abs() > d / s1 {
+                let signed = n.copysign(z(pivot)) * pivot[1].signum();
+                let axis = d / s1;
+                let y = signed / (h - axis);
+                let z = -signed / (h + axis);
+                half_line(r, if h > 0. { y.max(z) } else { y.min(z) });
                 return;
             }
-            let shifted = centered && center.is_finite() && slack.is_finite();
-            for (slope, rhs) in [(d - h, t - signed), (-d - h, t + signed)] {
-                if slope == 0. {
-                    let margin = if shifted { slack } else { rhs };
-                    if margin < 0. {
+            let intercept = affine(&self.t);
+            let displacement = affine(pivot) / q(pivot[1]);
+            for axis in [q(d), -q(d)] {
+                let slope = &axis - q(self.t[1]);
+                let rhs = &intercept - axis * &displacement;
+                if slope == q(0.) {
+                    if rhs < q(0.) {
                         *r = empty;
+                        return;
                     }
                     continue;
                 }
-                let bound = if shifted {
-                    let y = center + restore(slack / slope);
-                    if y.abs() >= 0.5 * center.abs() {
-                        y
-                    } else {
-                        restore(rhs / slope)
-                    }
-                } else {
-                    restore(rhs / slope)
-                };
-                if bound.is_nan() {
-                    *r = empty;
-                    return;
-                }
-                if slope > 0. {
+                let bound = (rhs / &slope).to_f64().unwrap();
+                if slope > q(0.) {
                     r.hi = r.hi.min(bound);
                 } else {
                     r.lo = r.lo.max(bound);
@@ -635,6 +682,30 @@ impl ConeGrid {
                 .collect(),
         )
     }
+    fn has_successor(&self, i: usize, stage: &Stage, x: f64, next: Interval) -> bool {
+        let valid = |y| self.certify(i, x, y, false);
+        if next.lo == next.hi {
+            return valid(next.lo);
+        }
+        let r = stage.slice(x, next);
+        let lo = r.lo.min(next.hi);
+        let hi = r.hi.max(next.lo);
+        valid(middle(Interval { lo, hi })) || valid(hi) || valid(lo)
+    }
+    fn controllable_range(
+        &self,
+        i: usize,
+        stage: &Stage,
+        next: Interval,
+        mut r: Interval,
+    ) -> Option<Interval> {
+        let valid = |x| self.has_successor(i, stage, x, next);
+        r.lo = inward(r.lo, r.hi, valid)?;
+        if r.hi.is_finite() {
+            r.hi = inward(r.hi, r.lo, valid)?;
+        }
+        Some(r)
+    }
     pub fn reachability(&self, start: Interval, end: Interval) -> Result<ConeReachability, Error> {
         Interval::new(start.lo, start.hi)?;
         Interval::new(end.lo, end.hi)?;
@@ -646,8 +717,21 @@ impl ConeGrid {
         let mut l = k.clone();
         k[n] = feasible[n].and_then(|r| intersect(r, end));
         l[0] = feasible[0].and_then(|r| intersect(r, start));
+        let mut certified = k.clone();
+        let mut unresolved = false;
         for i in (0..n).rev() {
-            k[i] = k[i + 1].and_then(|r| self.stage(i, false).project(POS, r))
+            let Some(next) = k[i + 1] else { break };
+            let stage = self.stage(i, false);
+            k[i] = stage.project(POS, next);
+            if let (Some(range), Some(inner)) = (k[i], certified[i + 1]) {
+                let candidate = if inner.lo == next.lo && inner.hi == next.hi {
+                    Some(range)
+                } else {
+                    stage.project(POS, inner)
+                };
+                certified[i] = candidate.and_then(|r| self.controllable_range(i, &stage, inner, r));
+                unresolved |= certified[i].is_none();
+            }
         }
         for i in 0..n {
             l[i + 1] = l[i].and_then(|r| self.stage(i, true).project(feasible[i + 1]?, r))
@@ -662,18 +746,14 @@ impl ConeGrid {
             status: ConeStatus::Infeasible,
             escalated: false,
         };
-        let Some(initial) = out.controllable[0].and_then(|r| intersect(r, start)) else {
+        if unresolved {
+            out.status = ConeStatus::UnresolvedPredicate;
+            return Ok(out);
+        }
+        let Some(initial) = certified[0].and_then(|r| intersect(r, start)) else {
             return Ok(out);
         };
         let mut x = initial.hi;
-        if start.lo != start.hi && x.is_finite() && n == 1 && end.lo == end.hi {
-            for _ in 0..64 {
-                if self.certify(0, x, end.lo, false) || x <= initial.lo {
-                    break;
-                }
-                x = x.next_down().max(initial.lo)
-            }
-        }
         let mut xs = vec![x];
         let mut us = vec![];
         let mut time = 0.;
@@ -683,31 +763,28 @@ impl ConeGrid {
                 out.status = ConeStatus::Unbounded;
                 return Ok(out);
             }
-            let next = out.controllable[i + 1].ok_or(Error::Numerical)?;
+            let next = certified[i + 1].ok_or(Error::Numerical)?;
             let r = self.stage(i, false).slice(x, next);
-            let mut y = r.hi.min(next.hi);
+            let y = r.hi.min(next.hi);
             if y == f64::INFINITY {
                 out.status = ConeStatus::Unbounded;
                 return Ok(out);
             }
+            let future_stage = (i + 1 < n).then(|| self.stage(i + 1, false));
             let valid = |y| {
                 self.certify(i, x, y, false)
-                    && if i + 1 == n {
-                        self.certify(n, y, y, false)
+                    && if let Some(stage) = &future_stage {
+                        self.has_successor(i + 1, stage, y, certified[i + 2].unwrap())
                     } else {
-                        let future = out.controllable[i + 2].unwrap();
-                        future.lo != future.hi || self.certify(i + 1, y, future.lo, false)
+                        self.certify(n, y, y, false)
                     }
             };
-            for _ in 0..64 {
-                if y < next.lo || valid(y) {
-                    break;
-                }
-                y = y.next_down()
-            }
-            if y < next.lo || !valid(y) {
+            if y < next.lo {
                 return Ok(out);
             }
+            let Some(y) = inward(y, r.lo.min(y), valid) else {
+                return Ok(out);
+            };
             if x + y == 0. {
                 out.status = ConeStatus::GreedyStop;
                 return Ok(out);
@@ -759,6 +836,19 @@ impl ConeGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_intercepts() {
+        for (delta, x) in [(2f64.powi(-52), 0.5), (2f64.powi(-12), 0.6)] {
+            let face = Face {
+                t: [1., -1., 1.],
+                z: vec![[1. - delta, delta - 1., 1.]],
+            };
+            let mut r = POS;
+            face.restrict(x, &mut r);
+            assert_eq!((r.lo, r.hi), (0., x));
+        }
+    }
 
     #[test]
     fn distant_vertex_half_lines() {

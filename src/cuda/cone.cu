@@ -1,11 +1,13 @@
 #ifdef CONE_FLOAT
 using R=float;
+#define adjacent nextafterf
 #define fused __fmaf_rn
 #define unit_eps 0x1p-23f
 #define root sqrtf
 #define ln1 log1pf
 #else
 using R=double;
+#define adjacent nextafter
 #define fused __fma_rn
 #define unit_eps 0x1p-52
 #define root sqrt
@@ -98,6 +100,7 @@ struct Range{
         V z=c0+slope*fixed;
         R d=v.norm(),n=z.norm();
         if(!(isfinite(t)&&isfinite(h)&&isfinite(d)&&isfinite(n))){lo=1;hi=-1;return;}
+        if(d==0&&fixed!=0&&slope.peak()!=0&&(l!=0||c0.peak()!=0))ambiguous=true;
         if(d==0&&h==0){
             if(t<n){lo=1;hi=-1;}
             return;
@@ -115,6 +118,7 @@ struct Range{
             R p=v.pivot(v),parallel=copysign(n/s0,z.pivot(v))*copysign(R(1),p);
             R axis=d/s1,tilt=h/s1;
             bool anchored=slope.pivot(v)==-p&&c0.pivot(v)==0;
+            if(fabs(t)<R(0.5)*fabs(offset)||n<R(0.5)*c0.peak())ambiguous=true;
             bool tight=axis>0&&fabs(fused(axis,t/s0,-tilt*parallel))<=8*unit_eps*fmax(axis,fabs(tilt))*(n/s0);
             bool centered=tight||(anchored&&fabs(h)<=d);
             R center=0,slack=0;
@@ -131,12 +135,14 @@ struct Range{
             for(int i=0;i<2;++i){
                 R a=(i?-axis:axis)-tilt;
                 R rhs=t/s0+(i?parallel:-parallel);
+                bool cancellation=fabs(rhs)<R(0.5)*fmax(fabs(t/s0),n/s0);
+                if(!centered&&cancellation)ambiguous=true;
                 if(a==0){
                     if(!((centered?slack:rhs)>=0)){lo=1;hi=-1;return;}
                     continue;
                 }
                 R bound=centered?center+restore(slack/a,s0,s1):restore(rhs/a,s0,s1);
-                if(fabs(bound)<R(0.5)*fabs(center))bound=restore(rhs/a,s0,s1);
+                if(centered&&cancellation&&fabs(bound)<R(0.5)*fabs(center)&&!(anchored&&h==0))ambiguous=true;
                 if(isnan(bound)){lo=1;hi=-1;return;}
                 if(a>0)hi=fmin(hi,bound);else lo=fmax(lo,bound);
             }
@@ -278,6 +284,30 @@ D bool certified(const double *p,const double *rows,double x,double y,bool stric
     }
     return true;
 }
+D bool has_successor(Stage stage,R x,Range next){
+    if(next.lo==next.hi)return certified(stage.p,stage.rows,x,next.lo,false);
+    Range r=stage.slice(x,next,false);
+    R lo=fmin(r.lo,next.hi),hi=fmax(r.hi,next.lo);
+    R mid=isfinite(hi)?lo+(hi-lo)/2:lo+fmax(R(1),lo);
+    return certified(stage.p,stage.rows,x,mid,false)||certified(stage.p,stage.rows,x,hi,false)||certified(stage.p,stage.rows,x,lo,false);
+}
+template<class Predicate>
+D bool inward(R &edge,R limit,Predicate valid){
+    for(int j=0;j<16;++j){
+        if(valid(edge))return true;
+        if(edge==limit)return false;
+        edge=adjacent(edge,limit);
+    }
+    R witness=isfinite(limit)?edge+(limit-edge)/2:edge+fmax(R(1),edge);
+    if(!valid(witness))return false;
+    for(;;){
+        R mid=edge+(witness-edge)/2;
+        if(mid==edge||mid==witness)break;
+        if(valid(mid))witness=mid;else edge=mid;
+    }
+    edge=witness;
+    return true;
+}
 extern "C" __global__ void cone_reach(const double *in,R *out,Layout dim){
     unsigned id=blockIdx.x*blockDim.x+threadIdx.x;
     if(id>=dim.batch)return;
@@ -304,6 +334,10 @@ extern "C" __global__ void cone_reach(const double *in,R *out,Layout dim){
             Stage stage={p+4*(i-(pass==2)),rows,pass==2,ambiguous};
             Range r=stage.project(pass==2?f[i]:Range{0,inf},pass==0?Range{-inf,inf}:pass==1?k[i+1]:l[i-1]);
             if(ambiguous||!r.valid())return;
+            if(pass==1){
+                auto valid=[&](R v){return has_successor(stage,v,k[i+1]);};
+                if(!inward(r.lo,r.hi,valid)||(isfinite(r.hi)&&!inward(r.hi,r.lo,valid))||ambiguous)return;
+            }
             (pass==0?f:pass==1?k:l)[i]=r;
         }
     }
@@ -314,18 +348,13 @@ extern "C" __global__ void cone_reach(const double *in,R *out,Layout dim){
         Stage stage={p+4*i,rows,false,ambiguous};
         Range r=k[i+1];
         if(r.lo!=r.hi)r=stage.slice(x[i],r,false);
-        if(ambiguous||!r.valid()||!isfinite(r.hi))return;
+        if(ambiguous||!isfinite(r.hi)||r.hi<k[i+1].lo)return;
         x[i+1]=r.hi;
-        for(int j=0;j<16;++j){
-            if(certified(p+4*i,rows,x[i],x[i+1],false)&&
-                (i+2>=n||k[i+2].lo!=k[i+2].hi||certified(p+4*i+4,rows,x[i+1],k[i+2].lo,false)))break;
-#ifdef CONE_FLOAT
-            x[i+1]=nextafterf(x[i+1],-inf);
-#else
-            x[i+1]=nextafter(x[i+1],-inf);
-#endif
-            if(x[i+1]<k[i+1].lo||j==15)return;
-        }
+        Stage future={p+4*i+4,rows,false,ambiguous};
+        auto valid=[&](R y){
+            return certified(stage.p,rows,x[i],y,false)&&(i+2>=n||has_successor(future,y,k[i+2]));
+        };
+        if(!inward(x[i+1],fmin(r.lo,r.hi),valid)||ambiguous)return;
         R sum=root(x[i])+root(x[i+1]);
         if(!(sum>0))return;
         out[1]+=R(p[4*i])/sum;

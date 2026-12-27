@@ -378,3 +378,29 @@ fn shifted_parallel_phase() {
         }
     }
 }
+
+#[test]
+fn certified_deceleration_ramp() {
+    let mut grid = ConeGrid::new(&[0., 0.5, 1., 1.5, 2., 2.5]).unwrap();
+    for i in 0..5 {
+        grid.add(
+            i,
+            Left,
+            ConeRow {
+                a: 0.,
+                b: 0.,
+                rhs: 1.,
+                p: vec![[1., 0., 0.], [3., 0., 0.]],
+            },
+        )
+        .unwrap();
+    }
+    let fixed = Interval::new(0.5, 0.5).unwrap();
+    let r = grid.reachability(fixed, fixed).unwrap();
+    assert_eq!(r.status, ConeStatus::Ok);
+    for (i, &x) in r.x.iter().enumerate() {
+        let expected = 0.5 + i.min(5 - i) as f64 / 10f64.sqrt();
+        assert!((x - expected).abs() <= 4. * f64::EPSILON);
+    }
+    assert_eq!(r.x.len(), 6);
+}
