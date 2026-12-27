@@ -266,3 +266,235 @@ def test_discretized_speed_sign_and_infeasibility():
     batch = cp.retime([LINE, reverse], bounds, gridpoints=GRID, v_start=0.6)
     assert batch[0].status == "Ok"
     assert batch[1].status == "Infeasible" and batch[1].trajectory is None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_smooth_terminal_collocation(backend):
+    grid = np.linspace(0, 1, 5)
+    acceleration = pc.JointAccelerationConstraint([2.0], 0)
+    path = ta.PolynomialPath([0, 1] + [0] * 6 + [-0.125])
+    cap = pc.LinearConstraint([0], [1], [0], [[1]], [4, 4, 4, 4, 0.25])
+    for curve, constraints in ((path, [acceleration]), (LINE, [acceleration, cap])):
+        result = cp.retime(
+            curve, constraints, gridpoints=grid, mu=0.01, v_end=1, backend=backend
+        )
+        assert result.status == "Infeasible" and result.trajectory is None
+
+
+def test_shared_free_terminal_acceleration():
+    def solve(lower):
+        bounds = np.tile([-2.0, 2.0], (len(GRID), 1))
+        bounds[-1] = [lower, 4.0]
+        return cp.retime(
+            LINE,
+            [
+                pc.JointAccelerationConstraint([1.0], 0),
+                pc.LinearConstraint(ubound=bounds),
+            ],
+            gridpoints=GRID,
+            mu=0.01,
+        )
+
+    assert solve(1.01).status == "Infeasible"
+    feasible = solve(1.0)
+    assert feasible.status == "Ok" and feasible.profile.u[-1] < 0
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("degree", [1, 3])
+def test_nurbs_grid_probes(dtype, degree):
+    path = DynamicNurbsPath(
+        np.repeat(np.array([0, 1], dtype), degree + 1),
+        degree,
+        np.array([0, 1] if degree == 1 else [0, 0.2, 0.7, 1], dtype)[:, None],
+    )
+    assert len(ta.propose_gridpoints(path)) >= 100
+    for grid in (None, GRID):
+        assert ta.algorithm.TOPPRA(LIMITS, path, grid).compute_trajectory() is not None
+        for mu in (0, 0.01):
+            result = cp.retime(path, LIMITS, gridpoints=grid, mu=mu)
+            assert result.status == "Ok", result.diagnostics
+            np.testing.assert_allclose(result.trajectory(result.profile.T), [1.0])
+
+
+@pytest.mark.parametrize("mode", ["const_accel", "spline"])
+def test_order_path(mode):
+    class OrderPath:
+        path_interval = (0, 1)
+
+        def __call__(self, s, order):
+            return (np.asarray(s) if order == 0 else np.full_like(s, 2 - order))[
+                ..., None
+            ]
+
+    grid = np.linspace(0, 1, 5)
+    path = OrderPath()
+    expected = cp.retime(LINE, LIMITS, gridpoints=grid, parametrizer=mode).trajectory
+    for curve in (
+        cp.retime(path, LIMITS, gridpoints=grid, parametrizer=mode).trajectory,
+        ta.algorithm.TOPPRA(LIMITS, path, grid, parametrizer=mode).compute_trajectory(),
+    ):
+        assert curve.dof == 1
+        for t in (0.25, np.array([0, 0.25, 1.0, 2.0])):
+            for order in range(3):
+                np.testing.assert_allclose(curve(t, order), expected(t, order))
+            if mode == "spline":
+                np.testing.assert_allclose(
+                    curve.check(t)["path_deviation"],
+                    expected.check(t)["path_deviation"],
+                )
+
+
+def test_interpolation_export():
+    path = ta.PolynomialPath([0, 1, 0, 0.5])
+    for constraint in (
+        pc.JointAccelerationConstraint([2.0]),
+        pc.SecondOrderConstraint(
+            lambda q, v, a: a + q,
+            lambda q: np.array([[1 + q[0]], [-1.0]]),
+            lambda q: np.array([2.0, 3.0 + q[0]]),
+            1,
+        ),
+    ):
+        constraint.set_discretization_type(0)
+        a, b, c, F, g, *_ = constraint.compute_constraint_params(path, GRID)
+        assert a.shape == b.shape == c.shape == (len(GRID), 1)
+        constraint.set_discretization_type(1)
+        A, B, C, H, h, *_ = constraint.compute_constraint_params(path, GRID)
+        assert A.shape == B.shape == C.shape == (len(GRID), 2)
+        assert H.shape == F.shape[:-2] + (4, 2)
+        assert h.shape == g.shape[:-1] + (4,)
+        for i in range(len(GRID)):
+            j = min(i + 1, len(GRID) - 1)
+            np.testing.assert_allclose(
+                A[i], [a[i, 0], a[j, 0] + 2 * (GRID[j] - GRID[i]) * b[j, 0]]
+            )
+            for actual, raw in ((B, b), (C, c)):
+                np.testing.assert_allclose(actual[i], raw[[i, j], 0])
+            if F.ndim == 3:
+                np.testing.assert_allclose(
+                    H[i], [[F[i, 0, 0], 0], [-1, 0], [0, F[j, 0, 0]], [0, -1]]
+                )
+                np.testing.assert_allclose(h[i], np.r_[g[i], g[j]])
+            else:
+                np.testing.assert_allclose(H, np.kron(np.eye(2), F))
+                np.testing.assert_allclose(h, np.tile(g, 2))
+
+
+def test_phase_and_fixed_endpoints():
+    for start, end, extra in [
+        (1.5, 0, []),
+        (0, 1.5, []),
+        (0, 0, [pc.LinearConstraint(xbound=[1, 4])]),
+    ]:
+        result = cp.retime(
+            LINE,
+            LIMITS + extra,
+            gridpoints=np.linspace(0, 1, 11),
+            v_start=start,
+            v_end=end,
+            mu=0.01,
+        )
+        assert result.status == "Infeasible" and result.trajectory is None
+    for row in (
+        pc.LinearConstraint([1], [0], [0], [[1], [-1]], [1, 1]),
+        pc.SecondOrderConstraint(
+            lambda q, v, a: a, lambda q: np.array([[1], [-1]]), lambda q: [1, 1], 1
+        ),
+    ):
+        result = cp.retime(
+            LINE, [row], gridpoints=GRID, v_start=0.2, v_end=0.4, mu=0.01
+        )
+        assert result.status == "Ok", result.diagnostics
+        np.testing.assert_allclose(result.profile.sd[[0, -1]], [0.2, 0.4])
+        assert np.max(abs(result.profile.u)) < 1
+
+
+def test_empty_and_underflow_intervals():
+    limit = pc.JointVelocityConstraint([[0.5, 2]])
+    reverse = ta.PolynomialPath([0, -1])
+    bounds = limit.compute_constraint_params(reverse, GRID)[-1]
+    assert np.isposinf(bounds[:, 0]).all() and np.isneginf(bounds[:, 1]).all()
+    solver = ta.algorithm.TOPPRA(LIMITS, LINE, GRID)
+    with pytest.raises(ValueError, match="underflow"):
+        solver.compute_reachable_sets(1e-300, 1)
+    with pytest.raises(ValueError, match="underflow"):
+        solver.compute_controllable_sets(0, 1e-300)
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_tensor_terminal_and_traced_grid(framework):
+    backend = "cuda" if cp.has_cuda() else "cpu"
+    if framework == "torch":
+        import torch as xp
+
+        def array(value):
+            return xp.tensor(value, device=backend, dtype=xp.float64)
+    else:
+        import jax
+        import jax.numpy as xp
+
+        jax.config.update("jax_enable_x64", True)
+
+        def array(value):
+            return xp.asarray(value, dtype=xp.float64)
+
+    def terminal(scale):
+        coeff = array([-0.125] + [0.0] * 6 + [1.0, 0.0]).reshape(9, 1, 1)
+        path = ta.PiecewisePolynomialPath(array([0.0, 1.0]), coeff * scale)
+        return cp.retime(
+            path,
+            [pc.JointAccelerationConstraint([2.0], 0)],
+            gridpoints=np.linspace(0, 1, 5),
+            v_end=1.0,
+            mu=0.01,
+            backend=backend,
+        )
+
+    result = terminal(array(1.0))
+    assert result.status == "Infeasible" and result.trajectory is None
+    if framework != "jax":
+        return
+
+    def terminal_loss(scale):
+        result = terminal(scale)
+        return result.profile.T, result.diagnostics.converged
+
+    gradient, valid = jax.jit(jax.grad(terminal_loss, has_aux=True))(1.0)
+    assert not valid and gradient == 0
+
+    for nurbs in (False, True):
+        nodes = [0.0, 0.0, 1.0, 1.0] if nurbs else [0.0, 1.0]
+        knots = array(nodes)
+        for inside in (False, True):
+
+            def loss(scale, span):
+                x = array(nodes) * span if inside else knots
+                if nurbs:
+                    path = DynamicNurbsPath(x, 1, array([[0.0], [1.0]]) * scale)
+                else:
+                    path = ta.PiecewisePolynomialPath(
+                        x, array([[[1.0]], [[0.0]]]) * scale
+                    )
+                result = cp.retime(
+                    path,
+                    LIMITS,
+                    gridpoints=GRID,
+                    mu=0.02,
+                    backend=backend,
+                    parametrizer="spline" if inside else "const_accel",
+                )
+                assert result.status in ("Traced", "Ok")
+                return result.profile.T + result.trajectory(0.25)[
+                    0
+                ], result.diagnostics.converged
+
+            differentiate = jax.jit(jax.grad(loss, has_aux=True))
+            gradient, valid = differentiate(1.0, 1.0)
+            h = 1e-5
+            fd = (loss(1.0 + h, 1.0)[0] - loss(1.0 - h, 1.0)[0]) / (2 * h)
+            assert valid and float(gradient) == pytest.approx(float(fd), abs=2e-6)
+            if inside:
+                for span in (0.9, 1.1):
+                    gradient, valid = differentiate(1.0, span)
+                    assert not valid and gradient == 0

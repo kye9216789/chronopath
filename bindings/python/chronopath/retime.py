@@ -80,23 +80,31 @@ def _geometry(path):
     return path
 
 
-def _grid(path, gridpoints):
+def _propose(path, **options):
+    from .toppra.constraint import _like
+
     interval = np.array([float(v) for v in path.path_interval])
+    ref = getattr(path, "ctrlpts", getattr(path, "c", interval))
+
+    class HostPath:
+        path_interval = interval
+
+        def __call__(self, s, order):
+            return _host(path(_like(s, ref), order))
+
+    return propose_gridpoints(HostPath(), **options)
+
+
+def _grid(path, gridpoints):
+    from .toppra.parametrizer import _tracing
+
     if gridpoints is None:
-        from .toppra.constraint import _like
-
-        ref = getattr(path, "ctrlpts", getattr(path, "c", interval))
-        if _namespace(ref) is np:
-            return propose_gridpoints(path, gridpoints=interval)
-
-        class HostPath:
-            path_interval = interval
-
-            def __call__(self, s, order):
-                return _host(path(_like(s, ref), order))
-
-        return propose_gridpoints(HostPath())
+        return _propose(path)
     grid = _mesh(_host(gridpoints))
+    interval = path.path_interval
+    if any(_tracing(v) for v in interval):
+        return grid
+    interval = [float(v) for v in interval]
     if not np.array_equal(grid[[0, -1]], interval):
         raise ValueError("grid must span path interval")
     return grid
@@ -109,11 +117,7 @@ def _sample(path, grid):
     ref = getattr(path, "ctrlpts", getattr(path, "c", grid))
     s = _like(grid, ref) if _namespace(ref) is not np else grid
     _check(s[1:] > s[:-1], "grid collapsed in path precision")
-    jets = (
-        path.jets(s, 2)
-        if hasattr(path, "jets")
-        else tuple(path(s, i) for i in range(3))
-    )
+    jets = trajectory._path_jets(path, s)
     xp = _namespace(jets[0])
     for value in jets:
         if (
@@ -212,9 +216,66 @@ def _sets(values):
     return np.array([(np.nan, np.nan) if pair is None else pair for pair in values])
 
 
+def _terminal_feasible(rows, x, xp):
+    if xp is np:
+        lower, upper = -np.inf, np.inf
+        x = Fraction(float(x))
+        for a, b, lo, hi in rows.tolist():
+            if not np.isfinite([a, b]).all() or not lo <= hi:
+                raise ValueError("invalid terminal row")
+            if a < 0:
+                a, b, lo, hi = -a, -b, -hi, -lo
+            offset = Fraction(b) * x
+            if not a:
+                if not lo <= offset <= hi:
+                    return False
+                continue
+            left = (Fraction(lo) - offset) / Fraction(a) if np.isfinite(lo) else lo
+            right = (Fraction(hi) - offset) / Fraction(a) if np.isfinite(hi) else hi
+            lower, upper = max(lower, left), min(upper, right)
+        return -np.inf < upper and lower < np.inf and lower <= upper
+
+    a, b, lo, hi = (rows[:, i] for i in range(4))
+    offset = b * x
+    static = a == 0
+    divisor = xp.where(static, 1.0, a)
+    left = (xp.where(a < 0, hi, lo) - offset) / divisor
+    right = (xp.where(a < 0, lo, hi) - offset) / divisor
+    lower = xp.where(static, -xp.inf, left).max()
+    upper = xp.where(static, xp.inf, right).min()
+    return (
+        xp.isfinite(rows).all()
+        & (lo <= hi).all()
+        & (~static | ((lo <= offset) & (offset <= hi))).all()
+        & (lower <= upper)
+        & (lower < xp.inf)
+        & (upper > -xp.inf)
+    )
+
+
+def _enclose_sides(grid, topology, body, kinds, start, end):
+    from .dynamics import _finite_sides
+
+    stops = [kind == "stop" for kind in kinds]
+    spans = 2 * np.diff(grid)
+    if stops[0] and stops[-1]:
+        _finite_sides(spans, topology, body, stops)
+        return
+    caps = [[0.0, 1.0, 0.0, float(v) ** 2] for v in (start, end)]
+    rows = np.vstack((caps[0], body, caps[1]))
+    _finite_sides(
+        spans,
+        ((0, False), *topology, (len(grid) - 2, True)),
+        rows,
+        stops,
+    )
+    body[:] = rows[1:-1]
+
+
 def _smooth(path, constraints, grid, start, end, mu, backend):
     from . import Problem
     from .constraints import _endpoint
+    from .toppra.parametrizer import _tracing
     from .toppra.constraint import DiscretizationType
 
     s, jets = _sample(path, grid)
@@ -234,16 +295,29 @@ def _smooth(path, constraints, grid, start, end, mu, backend):
     endpoints = tuple(_endpoint(v, s[0] * 0, xp) for v in (start, end))
     kinds = (endpoints[0][0],) + ("free",) * (len(grid) - 2) + (endpoints[1][0],)
     prefix = [v.reshape(1) ** 2 for kind, v in endpoints if kind == "fixed"]
-    stages, sides, initial = [], [], []
+    stages, sides, initial, terminal = [], [], [], []
+    collocation = False
     for scheme, rows in _blocks(path, constraints, grid, jets, endpoints):
         if scheme == "node":
             initial.append(rows[0].reshape(-1))
         else:
+            collocation |= scheme == DiscretizationType.Collocation
+            terminal.append(rows[-1])
             stages.append(rows[:-1])
             sides.extend([False] * rows.shape[1])
         if scheme == "node" or scheme == DiscretizationType.Interpolation:
             stages.append(rows[1:])
             sides.extend([True] * rows.shape[1])
+    interval = path.path_interval
+    feasible = True
+    if any(_tracing(v) for v in interval):
+        feasible = (s[0] == interval[0]) & (s[-1] == interval[1])
+    if collocation:
+        feasible = feasible & _terminal_feasible(
+            xp.concatenate(terminal, 0), endpoints[1][1] ** 2, xp
+        )
+    if not _tracing(feasible) and not bool(feasible):
+        return s, None, False, "Infeasible", None
     prefix.extend(initial)
     topology = ((0, False),) * (sum(len(a) for a in initial) // 4)
     topology += tuple((i, right) for i in range(len(grid) - 1) for right in sides)
@@ -253,8 +327,6 @@ def _smooth(path, constraints, grid, start, end, mu, backend):
         dtype = np.float32 if backend in ("cuda32", "metal") else np.float64
         body = params[kinds.count("fixed") :].reshape(-1, 4)
         if not np.isfinite(body).all():
-            from .dynamics import _finite_sides
-
             if (
                 dtype != np.float64
                 or not np.isfinite(body[:, :2]).all()
@@ -263,9 +335,7 @@ def _smooth(path, constraints, grid, start, end, mu, backend):
                 raise ValueError(
                     "one-sided barrier constraints require finite FP64 coefficients"
                 )
-            _finite_sides(
-                2 * np.diff(grid), topology, body, [kind == "stop" for kind in kinds]
-            )
+            _enclose_sides(grid, topology, body, kinds, start, end)
         result = spec.solve(params.astype(dtype))
         message = result.status[0]
         return (
@@ -276,7 +346,9 @@ def _smooth(path, constraints, grid, start, end, mu, backend):
             result,
         )
     packed, valid = trajectory.solve_with_status(spec, params)
-    return s, packed, valid, "", (spec, params)
+    if _tracing(feasible):
+        packed = xp.where(feasible, packed, xp.nan)
+    return s, packed, valid & feasible, "", (spec, params)
 
 
 def _result(path, s, packed, parametrizer, diagnostics, data):
@@ -386,7 +458,7 @@ def retime(
         if not _tracing(valid) and not bool(valid):
             status = (
                 RetimeStatus.Infeasible
-                if message == "Infeasible"
+                if message in ("Infeasible", "Phase(Infeasible)")
                 else RetimeStatus.SolverFailure
             )
             return RetimeResult(status, None, None, diagnostics, data)

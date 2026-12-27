@@ -41,13 +41,15 @@ class ParametrizeConstAccel(AbstractGeometricPath):
 
     @property
     def dof(self):
-        return (
-            self.path.dof if hasattr(self.path, "dof") else self.path.ctrlpts.shape[-1]
-        )
+        if hasattr(self.path, "dof"):
+            return self.path.dof
+        if hasattr(self.path, "ctrlpts"):
+            return self.path.ctrlpts.shape[-1]
+        return self.path(self.s[:1], 0).size
 
     @property
     def waypoints(self):
-        return self.times, self.path(self.s)
+        return self.times, self.path(self.s, 0)
 
     def ts_sample(self, dt_or_n):
         if isinstance(dt_or_n, Integral):
@@ -76,6 +78,12 @@ class ParametrizeConstAccel(AbstractGeometricPath):
 def _clamped(times, values, start, end):
     xp = _namespace(times)
     h = times[1:] - times[:-1]
+    if _tracing(h):
+        valid = (h > 0).all()
+        h = xp.where(valid, h, 1.0)
+        values = xp.where(valid, values, 0.0)
+        start = xp.where(valid, start, 0.0)
+        end = xp.where(valid, end, 0.0)
     width = h.reshape((-1,) + (1,) * (values.ndim - 1))
     slope = (values[1:] - values[:-1]) / width
     upper, rhs = [h[0] * 0], [start]

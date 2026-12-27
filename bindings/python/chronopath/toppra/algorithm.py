@@ -3,9 +3,17 @@ from enum import Enum
 
 import numpy as np
 
-from ..retime import RetimeStatus, _geometry, _grid, _reach, _sets, _stages, retime
+from ..retime import (
+    RetimeStatus,
+    _geometry,
+    _grid,
+    _propose,
+    _reach,
+    _sets,
+    _stages,
+    retime,
+)
 from .parametrizer import ParametrizeConstAccel, ParametrizeSpline
-from ..grid import propose_gridpoints as _propose
 
 
 def propose_gridpoints(
@@ -18,11 +26,11 @@ def propose_gridpoints(
 ):
     return _propose(
         path,
-        max_err_threshold,
-        max_iteration,
-        max_seg_length,
-        min_nb_points,
-        path.path_interval if gridpoints is None else gridpoints,
+        max_err_threshold=max_err_threshold,
+        max_iteration=max_iteration,
+        max_seg_length=max_seg_length,
+        min_nb_points=min_nb_points,
+        gridpoints=gridpoints,
     )
 
 
@@ -94,7 +102,9 @@ class TOPPRA:
     def _intervals(self, key, sdmin, sdmax):
         if not 0 <= sdmin <= sdmax or not np.isfinite(sdmin):
             raise ValueError("invalid speed interval")
-        interval = (sdmin**2, sdmax**2)
+        if any(v > 0 and float(v) ** 2 == 0 for v in (sdmin, sdmax)):
+            raise ValueError("squared endpoint speed underflow")
+        interval = (float(sdmin) ** 2, float(sdmax) ** 2)
         free = (0.0, np.inf)
         start = interval if key == "reachable" else free
         end = interval if key == "controllable" else free

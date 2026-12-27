@@ -40,6 +40,20 @@ def solve_with_status(spec, params):
     return y, xp.isfinite(y).all(-1)
 
 
+def _path_jets(path, query):
+    if hasattr(path, "jets"):
+        return path.jets(query, 2)
+    if not hasattr(path, "path_interval"):
+        return path(query)
+    from inspect import signature
+
+    try:
+        signature(path).bind(query, 0)
+    except (TypeError, ValueError):
+        return path(query)
+    return tuple(path(query, order) for order in range(3))
+
+
 def evaluate(path, s, profile, t):
     """Evaluate a clock profile at scalar or (..., Q) times.
 
@@ -54,7 +68,7 @@ def evaluate(path, s, profile, t):
     if isinstance(path, DynamicNurbsPath):
         jets = path.jets(query, 2, valid=state.valid)
     else:
-        jets = path.jets(query, 2) if hasattr(path, "jets") else path(query)
+        jets = _path_jets(path, query)
     if not isinstance(jets, (tuple, list)) or len(jets) not in (3, 4):
         raise ValueError("expected a tuple of three or four path jets")
     q, first, second = jets[:3]

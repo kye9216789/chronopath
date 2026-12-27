@@ -72,10 +72,13 @@ class LinearConstraint:
             return result + self.params[5:] if len(result) == 5 else result
         return self.params
 
+    def _raw_params(self, path, grid):
+        return self.compute_constraint_params(path, grid)
+
     def blocks(self, path, grid, jets):
         if _namespace(jets[0]) is not np:
             raise NotImplementedError("canonical callbacks require host geometry")
-        a, b, c, F, g, ub, xb = self.compute_constraint_params(path, grid)
+        a, b, c, F, g, ub, xb = self._raw_params(path, grid)
         n = len(grid)
         if a is not None:
             F = np.asarray(F, dtype=float)
@@ -129,7 +132,9 @@ class JointVelocityConstraint(LinearConstraint):
             lower = np.max(
                 np.where(b > 0, lo / b, np.where(lo <= 0, 0.0, np.inf)), axis=1
             )
-            upper = np.min(np.where(b > 0, hi / b, np.inf), axis=1)
+            upper = np.min(
+                np.where(b > 0, hi / b, np.where(lo <= 0, np.inf, -np.inf)), axis=1
+            )
         return None, None, None, None, None, None, np.stack((lower, upper), -1)
 
     def limits(self, grid, tangent):
@@ -152,13 +157,40 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
         return tangent, bounds[..., 0], bounds[..., 1]
 
 
-class JointAccelerationConstraint(LinearConstraint):
+class _SecondOrderRows(LinearConstraint):
+    def compute_constraint_params(self, path, gridpoints):
+        params = self._raw_params(path, gridpoints)
+        if self.discretization_type == DiscretizationType.Collocation:
+            return params
+        a, b, c, F, g, ub, xb = params
+
+        def successor(values):
+            return np.concatenate((values[1:], values[-1:]))
+
+        right = successor(a).astype(float, copy=False)
+        right[:-1] += 2 * np.diff(gridpoints)[:, None] * b[1:]
+        rows, outputs = F.shape[-2:]
+        blocks = np.zeros((*F.shape[:-2], 2 * rows, 2 * outputs))
+        blocks[..., :rows, :outputs] = F
+        blocks[..., rows:, outputs:] = F if F.ndim == 2 else successor(F)
+        return (
+            np.concatenate((a, right), -1),
+            np.concatenate((b, successor(b)), -1),
+            np.concatenate((c, successor(c)), -1),
+            blocks,
+            np.concatenate((g, g if g.ndim == 1 else successor(g)), -1),
+            ub,
+            xb,
+        )
+
+
+class JointAccelerationConstraint(_SecondOrderRows):
     def __init__(self, alim, discretization_scheme=DiscretizationType.Interpolation):
         super().__init__(discretization_scheme=discretization_scheme)
         self.alim = _limits(alim)
         self.dof = len(self.alim)
 
-    def compute_constraint_params(self, path, gridpoints):
+    def _raw_params(self, path, gridpoints):
         tangent, curvature = (
             np.asarray(path(gridpoints, i)).reshape(len(gridpoints), self.dof)
             for i in (1, 2)
@@ -192,7 +224,7 @@ class JointAccelerationConstraint(LinearConstraint):
         )
 
 
-class SecondOrderConstraint(LinearConstraint):
+class SecondOrderConstraint(_SecondOrderRows):
     def __init__(
         self,
         inv_dyn,
@@ -212,7 +244,7 @@ class SecondOrderConstraint(LinearConstraint):
         )
         self.dof, self.custom_term, self.coefficients = dof, custom_term, coefficients
 
-    def compute_constraint_params(self, path, gridpoints):
+    def _raw_params(self, path, gridpoints):
         q, qs, qss = [
             np.asarray(path(gridpoints, i)).reshape(len(gridpoints), self.dof)
             for i in range(3)
@@ -286,7 +318,7 @@ class JointTorqueConstraint(SecondOrderConstraint):
                 stops=np.zeros(len(grid), bool),
             )
         else:
-            a, b, c, *_ = self.compute_constraint_params(path, grid)
+            a, b, c, *_ = self._raw_params(path, grid)
             rows = linear_rows(a, b, c, *self.tau_lim.T, xp=np)
         yield self.discretization_type, rows
 
