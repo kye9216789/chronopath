@@ -423,3 +423,85 @@ def test_joint_norm_and_linear_terminal_bound(backend, mu):
             PATH, constraints, gridpoints=GRID, backend=backend, mu=mu, v_end=end
         )
         assert result.status == expected
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("axes", [(0, 0, 1), (0, 1e-6, 1), (1, 0, 1)])
+def test_terminal_acceleration_below_speed_ulp(backend, axes):
+    class Terminal(c.ConicConstraint):
+        def compute_constraint_params(self, path, gridpoints):
+            a = np.zeros((len(gridpoints), 2))
+            a[-1] = [1e18, -1e18]
+            k = np.full_like(a, -10.0)
+            k[-1] = [0, -limit]
+            matrix = np.zeros((*a.shape, 3, 3))
+            matrix[-1] = np.diag(axes)
+            return a, a * 0, k, matrix, None, None
+
+    bounds = np.tile([-4.0, 4.0], (len(GRID), 1))
+    bounds[-1] = [0.0, 2.0]
+    for limit, extra, expected in [
+        (0, [], "Infeasible"),
+        (4, [], "Ok"),
+        (4, [c.LinearConstraint(ubound=bounds)], "Infeasible"),
+    ]:
+        constraints = [VEL, ACC, Terminal(), *extra]
+        interval = TOPPRA(constraints, PATH, GRID, backend=backend).compute_feasible_sets()[-1]
+        if expected == "Ok":
+            np.testing.assert_array_equal(interval, [0, 4])
+        else:
+            assert np.isnan(interval).all()
+        for mu in (0, 1e-3):
+            result = cp.retime(
+                PATH, constraints, gridpoints=GRID, backend=backend, mu=mu, v_end=1
+            )
+            assert result.status == expected
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("radius", [0.0, 1.0, None])
+def test_paired_fixed_stop(backend, radius):
+    for margin, expected in [(0.0, "Ok"), (-0.1, "Infeasible")]:
+        limits = np.full(len(GRID), 5.0)
+        limits[-1] = (radius or 0.0) + margin
+        base = c.LinearConstraint(
+            [0.0], [1.0], [0.0], [[1.0]], limits, discretization_scheme=1
+        )
+        extra = (
+            [base, c.RobustLinear(ACC, AXES, 0)]
+            if radius is None
+            else [c.RobustLinear(base, [0, 0, radius], 1)]
+        )
+        result = cp.retime(
+            PATH, [VEL, ACC, *extra], gridpoints=GRID, backend=backend, mu=1e-3
+        )
+        assert result.status == expected
+
+
+@pytest.mark.parametrize("index", range(4))
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_nonfinite_cone_coefficients(index, value):
+    class Bad(c.ConicConstraint):
+        def compute_constraint_params(self, path, gridpoints):
+            a = np.ones((len(gridpoints), 1))
+            data = [a, a * 0, -a, np.zeros((*a.shape, 3, 3))]
+            data[index][-1, 0] = value
+            return (*data, None, None)
+
+    with pytest.raises(ValueError, match="finite cone"):
+        TOPPRA([Bad()], PATH, GRID).compute_feasible_sets()
+    for mu in (0, 1e-3):
+        assert cp.retime(PATH, [Bad()], gridpoints=GRID, mu=mu).status == "InvalidInput"
+
+
+def test_terminal_quadratic_witnesses():
+    from chronopath.toppra.constraint._terminal import _certify_terminal_u
+
+    tangent = (0, 0, 1, [[1, 0, -2], [0, 0, 1]])
+    assert _certify_terminal_u(0, [], [tangent])
+    assert not _certify_terminal_u(0, [(1, 0, -np.inf, np.nextafter(2.0, 0))], [tangent])
+    lower = (-1, 0, 0, [[0, 0, 1], [0, 0, 1]])
+    upper = (0, 0, 2, [[1, 0, 0], [1, 0, 0]])
+    assert _certify_terminal_u(0, [], [lower, upper]) is None
+    for rhs, expected in [(np.nextafter(2.0, 0), False), (np.nextafter(2.0, 3), True)]:
+        assert _certify_terminal_u(0, [], [lower, (0, 0, rhs, upper[3])]) is expected

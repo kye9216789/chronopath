@@ -399,18 +399,24 @@ def _exact(paths, constraints, grid, start, end, backend, parametrizer, return_d
 def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, return_data):
     from .cone import solve_cone_barrier, solve_cone_reachability
     from .toppra.constraint._cone import cone_rows
+    from .toppra.constraint._terminal import _certify_terminal_u
 
     solver = _exact_backend(backend)
     fixed = {0: start**2, len(grid) - 1: end**2} if mu else None
-    rows = cone_rows(path, constraints, grid, fixed=fixed)
-    if rows is None:
+
+    def failure(status, message):
         return RetimeResult(
-            RetimeStatus.Infeasible,
-            None,
-            None,
-            Diagnostics(mu, backend, message="Infeasible fixed endpoint", converged=False),
+            status, None, None, Diagnostics(mu, backend, message=message, converged=False)
         )
-    args = (grid, *rows, start**2, end**2)
+
+    try:
+        rows = cone_rows(path, constraints, grid, fixed=fixed, endpoint=end**2)
+    except ArithmeticError as error:
+        return failure(RetimeStatus.UnresolvedPredicate, str(error))
+    if rows is None:
+        return failure(RetimeStatus.Infeasible, "Infeasible fixed endpoint")
+    linear, cones, *terminal = rows
+    args = (grid, linear, cones, start**2, end**2)
     if mu:
         try:
             raw = solve_cone_barrier(*args, mu=mu, backend=solver)
@@ -446,6 +452,8 @@ def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, retur
             return RetimeResult(
                 status, None, None, diagnostics, raw if return_data else None
             )
+    if not _certify_terminal_u(raw.x[-1], *terminal):
+        return failure(RetimeStatus.UnresolvedPredicate, "Uncertified terminal speed")
     return _result(
         path,
         grid,

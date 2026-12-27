@@ -152,10 +152,14 @@ class ReachabilityAlgorithm(ParameterizationAlgorithm):
             from ...cone import solve_cone_reachability
             from ..constraint._cone import cone_rows
 
-            rows = cone_rows(self.path, self.constraints, self.gridpoints)
+            dtype = np.float32 if self.backend == "cuda32" else float
+            linear, cones, *_ = cone_rows(
+                self.path, self.constraints, self.gridpoints, dtype=dtype
+            )
             raw = solve_cone_reachability(
                 self.gridpoints,
-                *rows,
+                linear,
+                cones,
                 start,
                 end,
                 backend=_exact_backend(self.backend),

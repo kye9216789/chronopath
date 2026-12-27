@@ -1,10 +1,17 @@
 from fractions import Fraction
+from math import frexp, ldexp
 
 import numpy as np
 
 from ...cone import solve_cone_reachability
 from ...paths import _namespace
-from ...retime import _node_rows, _sample, _terminal, _terminal_feasible
+from ...retime import _node_rows, _sample
+from ._terminal import (
+    _certified_projection,
+    _certify_terminal_u,
+    _linear_projection,
+    _sqrt_bounds,
+)
 from .constraint import DiscretizationType, _is_conic
 from .linear_constraint import LinearConstraint
 
@@ -29,10 +36,67 @@ def _append_linear(linear, cones, i, a, b, lo, hi):
             )
 
 
-def cone_rows(path, constraints, grid, *, fixed=None):
+def _project_terminal(rows, cones, dtype, endpoint):
+    reduced = list(rows)
+    general = []
+    for a, b, rhs, matrix in cones:
+        if matrix[:, :2].any():
+            general.append((a, b, rhs, matrix))
+        else:
+            norm_sq = sum(Fraction(w) ** 2 for w in matrix[:, 2])
+            lower, _ = _sqrt_bounds(norm_sq, 128)
+            reduced.append((a, b, -np.inf, Fraction(rhs) - lower))
+
+    necessary = list(reduced)
+    for a, b, rhs, matrix in general:
+        for u, v, w in matrix:
+            for sign in (-1, 1):
+                necessary.append(
+                    (
+                        Fraction(a) + sign * Fraction(u),
+                        Fraction(b) + sign * Fraction(v),
+                        -np.inf,
+                        Fraction(rhs) - sign * Fraction(w),
+                    )
+                )
+    lo, hi = _linear_projection(necessary)
+    if lo > hi:
+        return None
+    if lo == hi and _certify_terminal_u(lo, rows, cones) is False:
+        return None
+    if general and lo < hi:
+        magnitude = max(max(abs(a), max(abs(p[:, 0]))) for a, _, _, p in general)
+        span = ldexp(1.0, max(0, frexp(magnitude)[1] - 1))
+        auxiliary = [(0, "left", *row) for row in general]
+        linear = []
+        for a, b, left, right in reduced:
+            _append_linear(linear, auxiliary, 0, a, b, float(left), float(right))
+        candidate = solve_cone_reachability(
+            [0.0, span], linear, auxiliary, 0.0, 0.0
+        ).feasible[0]
+        if candidate is None:
+            if endpoint is None:
+                return None
+            candidate = (endpoint, endpoint)
+        lo, hi = max(lo, candidate[0]), min(hi, candidate[1])
+        if endpoint is not None:
+            lo, hi = min(lo, endpoint), max(hi, endpoint)
+    return _certified_projection((lo, hi), rows, cones, dtype)
+
+
+def cone_rows(path, constraints, grid, *, fixed=None, endpoint=None, dtype=float):
     ordinary, linear, cones = [], [], []
     terminal_rows, terminal_cones = [], []
     last = len(grid) - 1
+    twice_step = 2 * Fraction(grid[-1] - grid[-2])
+
+    def paired(i, a, b):
+        return (
+            fixed is not None
+            and i == last - 1
+            and Fraction(a) == twice_step * Fraction(b)
+        )
+
     if _namespace(_sample(path, grid)[1][0]) is not np:
         raise NotImplementedError("conic constraints require host geometry")
     for constraint in constraints:
@@ -57,6 +121,8 @@ def cone_rows(path, constraints, grid, *, fixed=None):
             raise ValueError(
                 "expected node-by-row cone coefficients and (nodes, rows, 3, k) matrices"
             )
+        if not all(np.isfinite(data).all() for data in (a, b, c, P)):
+            raise ValueError("expected finite cone coefficients")
         interpolate_nodes = (
             constraint.get_discretization_type() == DiscretizationType.Interpolation
             and not getattr(constraint, "interpolation_rows_paired", False)
@@ -64,6 +130,11 @@ def cone_rows(path, constraints, grid, *, fixed=None):
         for i, j in np.ndindex(a.shape):
             matrix = P[i, j].T
             row = (a[i, j], b[i, j], -c[i, j], matrix)
+            if i == last:
+                if matrix.any():
+                    terminal_cones.append(row)
+                else:
+                    terminal_rows.append((row[0], row[1], -np.inf, row[2]))
             if (
                 fixed is not None
                 and i in fixed
@@ -75,45 +146,40 @@ def cone_rows(path, constraints, grid, *, fixed=None):
                 continue
             if interpolate_nodes and i:
                 cones.append((i - 1, "right", *row))
-            if i == last:
-                if matrix.any():
-                    terminal_cones.append((0, "left", *row))
-                else:
-                    terminal_rows.append((a[i, j], b[i, j], -np.inf, -c[i, j]))
-            else:
+            if paired(i, *row[:2]) and all(
+                Fraction(u) == twice_step * Fraction(v) for u, v, _ in matrix
+            ):
+                if not _fixed_cone_satisfied(*row[1:], fixed[last]):
+                    return None
+            elif i != last:
                 cones.append((i, "left", *row))
 
     if ordinary:
         for i, rows in enumerate(_node_rows(path, ordinary, grid)):
             for a, b, lo, hi in rows:
-                if fixed is not None and i in fixed and a == 0:
+                if lo == np.inf or hi == -np.inf:
+                    raise ValueError("invalid infinite constraint bound")
+                if i == last:
+                    terminal_rows.append((a, b, lo, hi))
+                elif paired(i, a, b):
+                    if not lo <= Fraction(b) * Fraction(fixed[last]) <= hi:
+                        return None
+                elif fixed is not None and i in fixed and a == 0:
                     if not lo <= Fraction(b) * Fraction(fixed[i]) <= hi:
                         return None
-                elif i == last:
-                    terminal_rows.append((a, b, lo, hi))
                 else:
                     _append_linear(linear, cones, i, a, b, lo, hi)
 
-    if fixed is not None and not _terminal_feasible(
-        np.asarray(terminal_rows), fixed[last], np
-    ):
-        return None
-    if not terminal_cones:
-        if fixed is None:
-            for row in _terminal(terminal_rows):
-                _append_linear(linear, cones, last, *row)
-    else:
-        terminal_linear = []
-        for row in terminal_rows:
-            _append_linear(terminal_linear, terminal_cones, 0, *row)
-        projection = solve_cone_reachability(
-            [0.0, 1.0], terminal_linear, terminal_cones, 0.0, 0.0
-        ).feasible[0]
-        if fixed is not None:
-            if projection is None or not projection[0] <= fixed[last] <= projection[1]:
-                return None
-        elif projection is None:
+    if endpoint is not None:
+        feasible = _certify_terminal_u(endpoint, terminal_rows, terminal_cones)
+        if feasible is None:
+            raise ArithmeticError("unresolved terminal acceleration")
+        if not feasible:
+            return None
+    if fixed is None:
+        projection = _project_terminal(terminal_rows, terminal_cones, dtype, endpoint)
+        if projection is None:
             _append_linear(linear, cones, last, 0.0, 1.0, -np.inf, -1.0)
         elif projection != (0.0, np.inf):
             _append_linear(linear, cones, last, 0.0, 1.0, *projection)
-    return linear, cones
+    return linear, cones, terminal_rows, terminal_cones
