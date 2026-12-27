@@ -3,7 +3,6 @@
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from functools import lru_cache
-from math import hypot
 from numbers import Real
 
 import numpy as np
@@ -342,7 +341,13 @@ def _chain(robot, frame):
             frame = joint.parent
     if frame != robot.links[0].name:
         raise ValueError("unknown link frame")
-    return tuple(reversed(chain))
+    return tuple(
+        (joint, i)
+        for joint, i in reversed(chain)
+        if joint.kind != "fixed"
+        or np.any(joint.translation)
+        or not np.array_equal(joint.rotation, np.eye(3))
+    )
 
 
 def _skew(axis):
@@ -350,76 +355,152 @@ def _skew(axis):
     return np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
 
 
-def _body_twist(chain, q, v, point, world, xp):
+def _error_product(xp, a, b):
+    product = a * b
+    lost = (a != 0) & (b != 0) & (product == 0)
+    return xp.where(lost, float("inf"), product)
+
+
+def _error_map(xp, matrix, error):
+    return _error_product(xp, xp.abs(matrix), error[..., None, :]).sum(-1)
+
+
+def _body_twist(chain, q, v, point, world, xp, eps):
     def const(x):
         return _constant(x, q, xp)
 
-    def cross(a, b):
-        return _cross(xp, a, b)
+    dtype = np.float32 if q.dtype == xp.float32 else np.float64
 
-    def peak(x):
-        return xp.amax(xp.abs(x), -1, keepdims=True)
+    def add(left, right):
+        a, ea = left
+        b, eb = right
+        rounding = xp.where(
+            (a != 0) & (b != 0) & (a != -b),
+            xp.minimum(
+                xp.minimum(xp.abs(a), xp.abs(b)),
+                _error_product(xp, eps, xp.abs(a) + xp.abs(b)),
+            ),
+            0.0,
+        )
+        return a + b, ea + eb + rounding
 
+    def transform(matrix, pair, exact_coefficients=True):
+        x, error = pair
+        if np.array_equal(matrix, np.eye(3)) and exact_coefficients:
+            return pair
+        m = const(matrix)
+        terms = m * x[..., None, :]
+        magnitude = xp.abs(terms).sum(-1)
+        single = (terms != 0).sum(-1) <= 1
+        rounded = matrix.astype(dtype).astype(float)
+        powers = np.frexp(np.abs(rounded))[0] == 0.5
+        exact = single & (
+            (terms == 0) | (const(powers) != 0) | (xp.abs(x[..., None, :]) == 1)
+        ).all(-1)
+        rounding = _error_product(xp, 6 * eps, magnitude)
+        if exact_coefficients:
+            rounding = xp.where(exact, 0.0, rounding)
+            if not np.array_equal(rounded, matrix):
+                rounding = rounding + _error_map(
+                    xp, const(matrix - rounded), xp.abs(x) + error
+                )
+        lost = ((const(matrix != 0) != 0) & (x[..., None, :] != 0) & (terms == 0)).any(
+            -1
+        )
+        bound = _error_map(xp, m, error) + rounding
+        return terms.sum(-1), xp.where(lost, float("inf"), bound)
+
+    def translate(linear, angular, offset, exact=True):
+        if exact and not np.any(offset):
+            return linear
+        return add(linear, transform(-_skew(offset), angular, exact))
+
+    def rotate(delta, magnitude, pair, *, increment=False):
+        x, error = pair
+        dx = _rotate(delta, x)
+        size = _error_map(xp, magnitude, xp.abs(x))
+        rounding = _error_product(xp, 12 * eps, size)
+        if increment:
+            return dx, _error_map(xp, magnitude, error) + rounding
+        propagated = _error_map(xp, const(np.eye(3)) + delta, error)
+        return add((x, propagated), (dx, rounding))
+
+    zero = v[..., :1] * const(np.zeros(3))
+    w = u = (zero, zero)
     R = const(np.eye(3))
-    w = u = v[..., :1] * const(np.zeros(3))
-    angular_scale = linear_scale = w[..., :1]
+    rotation_error = zero[..., :1]
     for joint, i in chain:
-        fixed = const(joint.rotation)
-        u = _rotate(fixed.T, u + cross(w, const(joint.translation)))
-        linear_scale = linear_scale + angular_scale * hypot(*joint.translation)
-        w = _rotate(fixed.T, w)
-        if world:
-            R = _compose(R, fixed)
+        fixed = np.asarray(joint.rotation)
+        u = transform(fixed.T, translate(u, w, joint.translation))
+        w = transform(fixed.T, w)
+        if world and not np.array_equal(fixed, np.eye(3)):
+            R = _compose(R, const(fixed))
+            rotation_error = rotation_error + 6 * eps
         if joint.kind == "fixed":
             continue
         speed = v[..., i, None]
-        axis = const(joint.axis)
+        axis = np.asarray(joint.axis)
+        rate = transform(axis[:, None], (speed, xp.zeros_like(speed)))
         if joint.kind == "prismatic":
             shift = q[..., i, None]
-            u = u + cross(w, axis * shift) + axis * speed
-            linear_scale = linear_scale + angular_scale * xp.abs(shift) + xp.abs(speed)
+            x, error = transform(-_skew(axis), w)
+            displacement = x * shift
+            lost = (x != 0) & (shift != 0) & (displacement == 0)
+            bound = _error_product(xp, xp.abs(shift), error) + _error_product(
+                xp, eps, xp.abs(displacement)
+            )
+            u = add(add(u, (displacement, xp.where(lost, float("inf"), bound))), rate)
             continue
-        pivot = const(joint.pivot)
-        K = _skew(joint.axis)
+        K = _skew(axis)
         theta = q[..., i, None, None]
-        delta = xp.sin(theta) * const(K) + 2 * xp.sin(theta / 2) ** 2 * const(K @ K)
+        skew = xp.sin(theta) * const(K)
+        symmetric = 2 * xp.sin(theta / 2) ** 2 * const(K @ K)
+        delta = skew + symmetric
+        magnitude = xp.abs(skew) + xp.abs(symmetric)
         if world:
             R = R + _compose(R, delta)
-        u = u + cross(w, pivot)
-        du = _rotate(delta.swapaxes(-1, -2), u)
-        w = w + _rotate(delta.swapaxes(-1, -2), w) + axis * speed
-        last = joint is chain[-1][0]
-        arm = point - joint.pivot if last else -np.asarray(joint.pivot)
-        linear_scale = (
-            linear_scale
-            + angular_scale * (hypot(*joint.pivot) + hypot(*arm))
-            + xp.abs(speed) * hypot(*np.cross(joint.axis, arm))
-        )
-        angular_scale = angular_scale + xp.abs(speed)
-        base = u + cross(w, const(arm))
-        if last:
-            parallel, ratio = _parallel_balance(chain, point)
-            if parallel:
-                previous = v[..., chain[0][1], None]
-                angular_scale = xp.where(previous == -speed, 0.0, angular_scale)
-            if ratio is not None:
-                balanced = (previous * ratio == -speed) & (peak(base) == 0)
-                rotation_size = xp.amax(xp.abs(delta), (-2, -1))[..., None]
-                linear_scale = xp.where(
-                    balanced, linear_scale * rotation_size, linear_scale
-                )
-        u = base + du
+            size = xp.amax(magnitude.sum(-1), -1, keepdims=True)
+            rotation_error = rotation_error + xp.where(
+                size > 0, (1 + 16 * size) * eps, 0.0
+            )
+        u = translate(u, w, joint.pivot)
+        inverse = delta.swapaxes(-1, -2), magnitude.swapaxes(-1, -2)
+        w = add(rotate(*inverse, w), rate)
+        if joint is not chain[-1][0]:
+            u = translate(rotate(*inverse, u), w, -joint.pivot)
+            continue
+        du = rotate(*inverse, u, increment=True)
+        base = translate(u, w, point - joint.pivot, not np.any(joint.pivot))
+        ratio = _parallel_balance(chain, point)
+        if ratio is not None:
+            previous = v[..., chain[0][1], None]
+            balanced = (
+                (previous * ratio == -speed)
+                & ((previous == 0) | (speed != 0))
+                & (base[0] == 0).all(-1, keepdims=True)
+            )
+            base = base[0], xp.where(balanced, 0.0, base[1])
+        u = add(base, du)
     if not chain or chain[-1][0].kind != "revolute":
-        u = u + cross(w, const(point))
-        linear_scale = linear_scale + angular_scale * hypot(*point)
+        u = translate(u, w, point)
     if world:
-        u, w = _rotate(R, u), _rotate(R, w)
-    return u, w, linear_scale, angular_scale
+
+        def to_world(pair):
+            x, error = pair
+            value = _rotate(R, x)
+            propagated = _error_map(xp, R, error)
+            size = (xp.abs(x) + error).sum(-1, keepdims=True)
+            rounding = _error_product(xp, rotation_error + 3 * eps, size)
+            bound = xp.where(rotation_error == 0, error, propagated + rounding)
+            return value, bound
+
+        u, w = to_world(u), to_world(w)
+    return u, w
 
 
 def _parallel_balance(chain, point):
     if len(chain) != 2:
-        return False, None
+        return None
     first, second = (joint for joint, _ in chain)
     if (
         first.kind != "revolute"
@@ -428,7 +509,7 @@ def _parallel_balance(chain, point):
         or not np.array_equal(first.axis, second.axis)
         or np.count_nonzero(second.axis) != 1
     ):
-        return False, None
+        return None
     ratios = set()
     for axis, t, a, b, p in zip(
         second.axis, second.translation, first.pivot, second.pivot, point
@@ -440,16 +521,16 @@ def _parallel_balance(chain, point):
         if lever:
             ratios.add(total / lever)
         elif total:
-            return True, None
+            return None
     if len(ratios) != 1:
-        return True, None
+        return None
     ratio = ratios.pop()
     if (
         abs(ratio.numerator).bit_count() == ratio.denominator.bit_count() == 1
         and max(abs(ratio.numerator), ratio.denominator) <= 2**126
     ):
-        return True, float(ratio)
-    return True, None
+        return float(ratio)
+    return None
 
 
 def frame_velocity_rows(
@@ -472,46 +553,40 @@ def frame_velocity_rows(
     peak_input = xp.maximum(xp.amax(xp.abs(v), -1, keepdims=True), xp.abs(limit))
     one = xp.ones_like(peak_input)
     boost = xp.where(peak_input < 2.0**-power, one * 2.0**power, one)
-    u, w, lu, lw = _body_twist(chain, q, v * boost, point, S is not None, xp)
-    if kind == "spatial":
-        velocity, size = xp.concatenate((u, w), -1), xp.maximum(lu, lw)
-    elif kind == "angular":
-        velocity, size = w, lw
-    else:
-        velocity, size = u, lu
-    limit = limit * boost
     dtype = np.float32 if q.dtype == xp.float32 else np.float64
     eps = np.finfo(dtype).eps.item()
-    peak = xp.amax(xp.abs(velocity), -1, keepdims=True)
-    resolved = (size == 0) | (peak > size * (8 * len(chain) * eps))
+    u, w = _body_twist(chain, q, v * boost, point, S is not None, xp, eps)
+    if kind == "spatial":
+        velocity, error = (xp.concatenate(pair, -1) for pair in zip(u, w))
+    else:
+        velocity, error = w if kind == "angular" else u
+    limit = limit * boost
+    good = valid[..., None] & xp.isfinite(limit) & (limit >= 0)
     if S is not None:
         rows, scales, rounding = _metric_factor(S, velocity.shape[-1], dtype)
         factor = _constant(rows, q, xp)
         weights = _constant(scales, q, xp)
         terms = factor * velocity[..., None, :]
+        lost = (factor != 0) & (velocity[..., None, :] != 0) & (terms == 0)
+        good = good & ~lost.any((-2, -1))[..., None]
         projection = terms.sum(-1)
-        quantization = _rotate(_constant(rounding, q, xp), xp.abs(velocity))
+        powers = _constant(np.frexp(np.abs(rows.astype(dtype)))[0] == 0.5, q, xp)
+        exact = ((terms == 0) | (powers != 0)).all(-1) & (
+            ((terms != 0).sum(-1) <= 1)
+            | (((terms != 0).sum(-1) == 2) & (projection == 0))
+        )
+        quantization = _error_map(
+            xp, _constant(rounding, q, xp), xp.abs(velocity) + error
+        )
+        propagated = _error_map(xp, factor, error) + quantization
+        projected = propagated + xp.where(
+            exact, 0.0, _error_product(xp, 8 * eps, xp.abs(terms).sum(-1))
+        )
         velocity = weights * projection
-        peak = xp.amax(xp.abs(velocity), -1, keepdims=True)
-        exact_pair = (
-            (q == 0).all(-1, keepdims=True)
-            & ((terms != 0).sum(-1) == 2)
-            & (projection == 0)
-            & ((terms == 0) | (xp.abs(factor) == 1)).all(-1)
-        )
-        error = xp.where(exact_pair, quantization, 8 * eps * xp.abs(terms).sum(-1))
-        bound = xp.amax(error * weights, -1, keepdims=True)
-        resolved = resolved & ((bound == 0) | (peak > bound))
-        resolved = resolved & ~((projection != 0) & (velocity == 0)).any(
-            -1, keepdims=True
-        )
-    good = (
-        valid[..., None]
-        & resolved
-        & xp.isfinite(peak)
-        & xp.isfinite(limit)
-        & (limit >= 0)
-    )
+        error = weights * projected
+        lost = ((projection != 0) & (velocity == 0)) | ((projected != 0) & (error == 0))
+        good = good & ~lost.any(-1, keepdims=True)
+    good = good & (xp.isfinite(velocity) & xp.isfinite(error)).all(-1, keepdims=True)
     magnitude = _bits(q_s, xp) & (
         0x7FFFFFFF if q.dtype == xp.float32 else 0x7FFFFFFFFFFFFFFF
     )
@@ -520,14 +595,24 @@ def frame_velocity_rows(
     )
     flushed = ((magnitude != 0) & (v * boost == 0)) | ((angle_bits != 0) & (q == 0))
     good = good & ~flushed.any(-1, keepdims=True)
-    active = good & (peak > 0)
-    rescale = (peak < 2.0**-power) | (peak > 2.0**power)
-    scale = _stop_gradient(xp.where(active & rescale, peak, 1.0), xp)
-    unit = xp.where(active, velocity, 0.0) / scale
-    norm = scale * xp.sqrt(xp.where(active, (unit * unit).sum(-1, keepdims=True), 1.0))
+
+    def magnitude_2(vector):
+        peak = xp.amax(xp.abs(vector), -1, keepdims=True)
+        active = good & (peak > 0)
+        rescale = (peak < 2.0**-power) | (peak > 2.0**power)
+        scale = _stop_gradient(xp.where(active & rescale, peak, 1.0), xp)
+        unit = xp.where(active, vector, 0.0) / scale
+        squared = (unit * unit).sum(-1, keepdims=True)
+        return xp.where(active, scale * xp.sqrt(xp.where(active, squared, 1.0)), 0.0)
+
+    norm = magnitude_2(velocity)
+    bound = _stop_gradient((magnitude_2(error) + 8 * eps * norm) * (1 + 16 * eps), xp)
+    tolerance = 2.0**-11 if dtype == np.float32 else 1e-6
+    speed = xp.where(bound <= tolerance * norm, norm, norm + bound)
+    good = good & xp.isfinite(speed) & ((limit > 0) | (speed == 0))
     rows = velocity_rows(
-        xp.where(active, norm, 0.0), 0.0, xp.where(good, limit, 0.0), xp=xp
+        xp.where(good, speed, 0.0), 0.0, xp.where(good, limit, 0.0), xp=xp
     )
     return xp.where(
-        good[..., None], rows, _constant_rows(good, xp.zeros_like(peak), xp)
+        good[..., None], rows, _constant_rows(good, xp.zeros_like(speed), xp)
     )

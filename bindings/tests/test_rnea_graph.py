@@ -279,7 +279,10 @@ def check_frame_limits(xp, cast, backend, dtype):
     unbalanced = cast(
         [[1, np.nextafter(np.dtype(dtype).type(-2), np.dtype(dtype).type(0))]]
     )
-    np.testing.assert_array_equal(host(frame(q, unbalanced))[0, 0], [0, 0, 1, 2])
+    row = host(frame(q, unbalanced))[0, 0]
+    assert row[1] > 0 and row[3] > 0
+    assert np.sqrt(float(row[3]) / row[1]) * 0.8 * np.finfo(dtype).eps <= e / 8
+    check_frame_cancellation(xp, cast, backend, dtype)
 
     def metric(S):
         return host(
@@ -302,6 +305,122 @@ def check_frame_limits(xp, cast, backend, dtype):
     for invalid in (np.diag([1e20, -1, 1]), [[1e20, 0, 0], [0, 1, 2], [0, 2, 1]]):
         with pytest.raises(ValueError, match="positive semidefinite"):
             rnea.frame_velocity_rows(robot, q, v, "l1", 1, kind="angular", S=invalid)
+
+
+def check_frame_cancellation(xp, cast, backend, dtype):
+    from dataclasses import replace
+    from chronopath.robot import Joint, Link
+
+    def solve(robot, q, v, limit, **kwargs):
+        q, v = cast(q), cast(v)
+        frame = robot.links[-1].name
+        rows = rnea.frame_velocity_rows(robot, q, v, frame, cast(limit), **kwargs)
+        torque = rnea.torque_rows(robot, q, v, v * 0, -100, 100)
+        spec, p = dynamics.tensor_problem(
+            (0.0, 0.5, 1.0), torque, rows, backend=backend, mu=0.003
+        )
+        if backend == "cpu" and dtype == "float32":
+            p = p.double() if xp.__name__ == "torch" else p.astype(xp.float64)
+        y, ok = trajectory.solve_with_status(spec, p)
+        assert host(ok).all()
+        return np.sqrt(host(y)[..., 1].astype(float)), host(rows)[..., 1, 0, :]
+
+    single = dtype == "float32"
+    e = 2.0 ** (-29 if single else -58)
+    robot = model("planar2")
+    links = robot.links + tuple(
+        replace(robot.links[-1], name=f"l{i}") for i in range(2, 5)
+    )
+    joints = tuple(
+        Joint(f"j{i}", links[i].name, links[i + 1].name, "prismatic", axis=axis)
+        for i, axis in enumerate(np.eye(3)[[0, 0, 1, 0, 2]])
+    )
+    slides = RobotModel(links, joints)
+    nodes = np.array([[0.0], [0.5], [1.0]])
+    v = np.tile([1, e, 1, -1, 0.5], (3, 1))
+    for tail in (0.0, e**2 / 256):
+        speed, _ = solve(slides, nodes * v, v, e / 8, S=np.diag([1, tail, tail]))
+        assert speed * np.sqrt(e**2 + 1.25 * tail) <= e / 8
+
+    metric = np.array([[1.0, 0, -1], [0, 1, 0], [-1, 0, 1]])
+    for tail in (0.0, 2.0**-52):
+        S = metric + np.diag([0, 0, tail])
+        limit = 2.0**-28 if tail else e / 8
+        speed, _ = solve(
+            robot, np.zeros((3, 2)), [[e, 1]] * 3, limit, p_local=(1, 0, -1), S=S
+        )
+        assert speed * np.hypot(0.8 * e, np.sqrt(tail) * (1 + 1.8 * e)) <= limit
+        h = 16 * e
+        v = np.tile([1, h], (3, 1))
+        limit = 0.8 * 2.0**-26 if tail else h / 8
+        speed, row = solve(
+            robot, (nodes - 0.5) * v, v, limit, p_local=(0, 0, -0.8), S=S
+        )
+        physical = 0.8 * np.hypot(h, np.sqrt(tail))
+        assert speed * physical <= limit
+        assert row[1] > 0 and np.sqrt(float(row[3]) / row[1]) * physical <= limit * (
+            1 + 4 * np.finfo(dtype).eps
+        )
+
+    delta = np.arange(65, 257) * float(np.finfo(dtype).eps)
+    q = np.tile([0.5, 0], (len(delta), 3, 1))
+    v = np.ones_like(q)
+    v[..., 1] = -2 + delta[:, None]
+    speed, _ = solve(robot, q, v, delta[:, None, None] / 8, p_local=(0.8, 0, 0))
+    assert (6.4 * speed <= 1).all()
+
+    tool = Link("tool", 0, np.zeros(3), np.zeros((3, 3)))
+    fixed = Joint("fix", "l1", "tool", "fixed")
+    extended = RobotModel(robot.links + (tool,), robot.joints + (fixed,))
+    v = np.tile([1, -1], (3, 1))
+    _, row = solve(extended, nodes * v, v, 1.0, kind="angular")
+    np.testing.assert_array_equal(row, [0, 0, -1, 2])
+    for offset, rate in ((0.5, -2.6), (0.4, -3)):
+        _, row = solve(
+            robot,
+            [[0.5, 0.1], [0.5, 0], [0.5, -0.1]],
+            [[1, rate]] * 3,
+            1.0,
+            p_local=(offset, 0, 0),
+        )
+        assert row[1] < 1e-7 * row[3]
+    scaled = [[4, 0, -2], [0, 1, 0], [-2, 0, 1]]
+    solve(robot, np.zeros((3, 2)), [[0, 1]] * 3, 2.0**-27, p_local=(2, 0, -1), S=scaled)
+
+    serial = model("serial7")
+    q = np.array([0.3, -0.5, 0.4, -0.7, 0.2, 0.6, -0.3])
+    point = (0.1, 0.2, 0.3)
+    J = host(rnea.frame_jacobian(serial, cast(q), serial.links[-1].name, p_local=point))
+    null = np.linalg.svd(J[:3])[2][-1]
+    for limit in (1.0, 100.0):
+        _, row = solve(
+            serial, np.tile(q, (3, 1)), np.tile(null, (3, 1)), limit, p_local=point
+        )
+        assert row[1] < 1e-7 * row[3]
+
+    angle = 2.0 ** (-95 if single else -600)
+    rate = 2.0 ** (-120 if single else -1000)
+    row = rnea.frame_velocity_rows(
+        robot,
+        cast([[0.5, angle]]),
+        cast([[rate, -2 * rate]]),
+        "l1",
+        0.0,
+        p_local=(0.8, 0, 0),
+    )
+    np.testing.assert_array_equal(host(row)[0, 0], [0, 0, 1, 2])
+    if single:
+        t = 2.0**-100
+        row = rnea.frame_velocity_rows(
+            robot,
+            cast([[0, 0]]),
+            cast([[0, 2.0**-60]]),
+            "l1",
+            0.0,
+            kind="angular",
+            S=[[1, t, 0], [t, t * t, 0], [0, 0, 1]],
+        )
+        np.testing.assert_array_equal(host(row)[0, 0], [0, 0, 1, 2])
 
 
 def check_torque_overflow(xp, cast, dtype):
