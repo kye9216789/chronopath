@@ -1296,3 +1296,243 @@ mod tests {
         }
     }
 }
+
+use crate::{
+    grid::ReachGrid,
+    reachability::{Interval, Reachability, Status},
+};
+
+unsafe extern "C" {
+    fn cpc_open_reach(
+        src: *const c_char,
+        fp32: i32,
+        stream: *mut c_void,
+        ordinal: i32,
+    ) -> *mut c_void;
+}
+
+#[derive(Clone, Copy)]
+pub enum ReachPrecision {
+    F32,
+    F64,
+}
+
+pub struct ReachCuda {
+    ctx: Context,
+    precision: ReachPrecision,
+}
+
+pub struct ReachBatch {
+    pub results: Vec<Reachability>,
+    pub timing: Timing,
+}
+
+#[derive(Clone, Copy)]
+pub struct ReachLayout([u32; 4]);
+
+impl ReachLayout {
+    pub fn new(batch: usize, nodes: usize, rows: usize) -> Result<Self, Error> {
+        if !(1..=65536).contains(&batch) || !(2..=65536).contains(&nodes) || rows > 1 << 22 {
+            return Err(Error::Shape);
+        }
+        let stride = 4 + 3 * nodes + 4 * rows;
+        let width = 5 + 10 * nodes;
+        if batch > (1 << 25) / (stride + width) {
+            return Err(Error::Allocation);
+        }
+        Ok(Self([
+            batch as u32,
+            nodes as u32,
+            stride as u32,
+            width as u32,
+        ]))
+    }
+
+    pub fn dimensions(self) -> [u32; 4] {
+        self.0
+    }
+}
+
+impl ReachCuda {
+    pub fn new(precision: ReachPrecision) -> Result<Self, Error> {
+        unsafe { Self::for_stream(precision, std::ptr::null_mut(), -1) }
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn for_stream(
+        precision: ReachPrecision,
+        stream: *mut c_void,
+        ordinal: i32,
+    ) -> Result<Self, Error> {
+        let src = match precision {
+            ReachPrecision::F32 => concat!(
+                "#define REACH_FLOAT\n",
+                include_str!("reachability.cu"),
+                "\0"
+            ),
+            ReachPrecision::F64 => concat!(include_str!("reachability.cu"), "\0"),
+        };
+        let device = NonNull::new(unsafe {
+            cpc_open_reach(
+                src.as_ptr().cast(),
+                matches!(precision, ReachPrecision::F32) as i32,
+                stream,
+                ordinal,
+            )
+        })
+        .ok_or(Error::Unavailable)?;
+        Ok(Self {
+            ctx: Context { device },
+            precision,
+        })
+    }
+
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn launch(
+        &self,
+        stream: *mut c_void,
+        mut input_f64: usize,
+        mut output: usize,
+        layout: ReachLayout,
+    ) -> Result<(), Error> {
+        if input_f64 == 0 || output == 0 {
+            return Err(Error::Shape);
+        }
+        let mut dims = layout.dimensions();
+        unsafe {
+            self.ctx.launch(
+                Kernel::Forward,
+                dims[0],
+                stream,
+                &mut [
+                    (&raw mut input_f64).cast(),
+                    (&raw mut output).cast(),
+                    dims.as_mut_ptr().cast(),
+                ],
+            )
+        }
+    }
+
+    pub fn solve(&self, problems: &[(ReachGrid, Interval, Interval)]) -> Result<ReachBatch, Error> {
+        let n = problems.first().ok_or(Error::Shape)?.0.nodes();
+        let rows = problems
+            .iter()
+            .map(|(g, _, _)| g.stages.iter().map(Vec::len).sum())
+            .max()
+            .unwrap();
+        let layout = ReachLayout::new(problems.len(), n, rows)?;
+        let [batch, _, stride, width] = layout.0.map(|d| d as usize);
+        let mut input = vec![0.; batch * stride];
+        for ((grid, start, end), lane) in problems.iter().zip(input.chunks_exact_mut(stride)) {
+            if grid.nodes() != n
+                || Interval::new(start.lo, start.hi).is_err()
+                || Interval::new(end.lo, end.hi).is_err()
+            {
+                return Err(Error::Shape);
+            }
+            lane[..4].copy_from_slice(&[start.lo, start.hi, end.lo, end.hi]);
+            let (nodes, rows) = lane[4..].split_at_mut(3 * n);
+            let mut j = 0;
+            for (i, stage) in grid.stages.iter().enumerate() {
+                nodes[3 * i] = grid.spans.get(i).copied().unwrap_or(0.);
+                nodes[3 * i + 1] = j as f64;
+                for r in stage {
+                    rows[4 * j..4 * j + 4].copy_from_slice(&[
+                        r.a,
+                        r.b,
+                        r.bounds.lower,
+                        r.bounds.upper,
+                    ]);
+                    j += 1;
+                }
+                nodes[3 * i + 2] = j as f64;
+            }
+        }
+        let upload = size_of_val(input.as_slice());
+        let state = Handle(
+            NonNull::new(unsafe {
+                cpc_state(self.ctx.device.as_ptr(), input.as_ptr().cast(), upload)
+            })
+            .ok_or(Error::Allocation)?,
+        );
+        let (output, device_seconds, readback) = match self.precision {
+            ReachPrecision::F32 => {
+                let mut io = vec![0f32; batch * width];
+                let t = self.ctx.dispatch(&state, 0, layout.0, &mut io)?;
+                (
+                    io.into_iter().map(f64::from).collect(),
+                    t,
+                    batch * width * 4,
+                )
+            }
+            ReachPrecision::F64 => {
+                let mut io = vec![0f64; batch * width];
+                let t = self.ctx.dispatch(&state, 0, layout.0, &mut io)?;
+                (io, t, batch * width * 8)
+            }
+        };
+        let results = output
+            .chunks_exact(width)
+            .zip(problems)
+            .map(|(lane, (grid, start, end))| {
+                if lane[0] == 4. {
+                    let mut exact = grid
+                        .reachability(*start, *end)
+                        .map_err(|_| Error::Numerical)?;
+                    exact.unresolved_predicates = lane[2] as usize;
+                    Ok(exact)
+                } else {
+                    unpack_reach(lane, n)
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ReachBatch {
+            results,
+            timing: Timing {
+                device_seconds,
+                upload,
+                readback,
+                buffer_bytes: upload + readback,
+            },
+        })
+    }
+}
+
+fn unpack_reach(lane: &[f64], n: usize) -> Result<Reachability, Error> {
+    let status = match lane[0] {
+        0. => Status::Ok,
+        1. => Status::Infeasible,
+        2. => Status::GreedyStop,
+        3. => Status::Unbounded,
+        _ => return Err(Error::Dispatch),
+    };
+    let sets = |i: usize| {
+        lane[6 + 2 * n * i..6 + 2 * n * (i + 1)]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| (p[0] <= p[1]).then_some(Interval { lo: p[0], hi: p[1] }))
+            .collect()
+    };
+    let stop = (lane[1] >= 0.).then_some(lane[1] as usize);
+    let count = match status {
+        Status::Ok => n,
+        Status::GreedyStop => stop.ok_or(Error::Dispatch)? + 1,
+        Status::Unbounded if lane[6 + 8 * n].is_finite() => stop.ok_or(Error::Dispatch)? + 1,
+        _ => 0,
+    };
+    let profile = &lane[6 + 8 * n..];
+    Ok(Reachability {
+        feasible: sets(0),
+        controllable: sets(1),
+        reachable: sets(2),
+        x: profile[..count].to_vec(),
+        u: profile[n..n + count.saturating_sub(1)].to_vec(),
+        seconds: (status == Status::Ok).then_some(lane[5]),
+        status,
+        greedy_stop_stage: stop,
+        unresolved_predicates: 0,
+        active_ties: lane[3] != 0.,
+        monotone_successor: lane[4] != 0.,
+    })
+}
