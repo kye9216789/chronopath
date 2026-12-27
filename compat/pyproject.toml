@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "chronopath-toppra-compat"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["chronopath>=0.1.0"]
+readme = "README.md"
+
+[project.optional-dependencies]
+cvxpy = ["cvxpy"]
+ecos = ["ecos"]
+matplotlib = ["matplotlib"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["toppra"]

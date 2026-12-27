@@ -51,6 +51,14 @@ class ParametrizeConstAccel(AbstractGeometricPath):
     def waypoints(self):
         return self.times, trajectory._order_value(self.path, self.s, 0)
 
+    def plot_parametrization(self):
+        import matplotlib.pyplot as plt
+
+        plt.plot(self.s, self.packed[: len(self.s)] ** 0.5)
+        plt.xlabel("Path position")
+        plt.ylabel("Path velocity")
+        plt.show()
+
     def ts_sample(self, dt_or_n):
         if isinstance(dt_or_n, Integral):
             if dt_or_n < 2:
@@ -119,6 +127,15 @@ class ParametrizeSpline(ParametrizeConstAccel):
         value = self.spline(_like(t, self.s), order)
         _check(self.xp.isfinite(value), "invalid spline query")
         return value
+
+    @property
+    def ss_waypoints(self):
+        return self.times
+
+    def compute_rave_trajectory(self, *args, **kwargs):
+        from .utils import _require_openrave
+
+        _require_openrave()
 
     def check(self, t, constraint_check=None):
         """Sample deviation from q(s(t)) and optional check(q, q_dot, q_ddot)."""

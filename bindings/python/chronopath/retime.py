@@ -388,6 +388,60 @@ def _exact(paths, constraints, grid, start, end, backend, parametrizer, return_d
     return results
 
 
+def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, return_data):
+    from .cone import solve_cone_barrier, solve_cone_reachability
+    from .toppra.constraint._cone import cone_rows
+
+    if backend == "metal":
+        raise NotImplementedError("conic constraints require CPU or CUDA")
+    solver = "cuda64" if backend == "cuda" else backend
+    fixed = {0: start**2, len(grid) - 1: end**2} if mu else None
+    args = (grid, *cone_rows(path, constraints, grid, fixed=fixed), start**2, end**2)
+    if mu:
+        try:
+            raw = solve_cone_barrier(*args, mu=mu, backend=solver)
+        except ValueError as error:
+            if not str(error).startswith("cone: "):
+                raise
+            status = (
+                RetimeStatus.Infeasible
+                if "Infeasible" in str(error)
+                else RetimeStatus.SolverFailure
+            )
+            return RetimeResult(
+                status,
+                None,
+                None,
+                Diagnostics(mu, backend, message=str(error), converged=False),
+            )
+        diagnostics = Diagnostics(mu, backend, message=raw.status, converged=True)
+    else:
+        raw = solve_cone_reachability(*args, backend=solver)
+        diagnostics = Diagnostics(
+            mu,
+            backend,
+            _sets(raw.feasible),
+            _sets(raw.controllable),
+            _sets(raw.reachable),
+            message=raw.status,
+        )
+        if raw.status != "Ok":
+            status = RetimeStatus._value2member_map_.get(
+                raw.status, RetimeStatus.SolverFailure
+            )
+            return RetimeResult(
+                status, None, None, diagnostics, raw if return_data else None
+            )
+    return _result(
+        path,
+        grid,
+        np.r_[raw.x, raw.u, raw.seconds],
+        parametrizer,
+        diagnostics,
+        raw if return_data else None,
+    )
+
+
 def retime(
     path,
     constraints,
@@ -410,6 +464,8 @@ def retime(
     A successful nonmonotone greedy profile need not minimize time.
     """
     from .toppra.parametrizer import _tracing
+
+    from .toppra.constraint.constraint import _validate_constraints, _is_conic
 
     batch = isinstance(path, (list, tuple))
     paths = [_geometry(p) for p in path] if batch else [_geometry(path)]
@@ -434,6 +490,25 @@ def retime(
         grid = _grid(paths[0], gridpoints)
         for other in paths[1:]:
             _grid(other, grid)
+        _validate_constraints(constraints)
+        if batch and mu:
+            raise NotImplementedError("use a single path for positive mu")
+        if any(map(_is_conic, constraints)):
+            results = [
+                _conic(
+                    p,
+                    constraints,
+                    grid,
+                    float(v_start),
+                    float(v_end),
+                    mu,
+                    backend,
+                    parametrizer,
+                    return_data,
+                )
+                for p in paths
+            ]
+            return results if batch else results[0]
         if mu == 0:
             results = _exact(
                 paths,
@@ -446,8 +521,6 @@ def retime(
                 return_data,
             )
             return results if batch else results[0]
-        if batch:
-            raise NotImplementedError("use a single path for positive mu")
         s, packed, valid, message, raw = _smooth(
             paths[0], constraints, grid, v_start, v_end, mu, backend
         )

@@ -3,6 +3,8 @@ from numbers import Integral
 
 import numpy as np
 
+from ._deprecated import deprecated
+
 
 def _namespace(array):
     module = type(array).__module__.split(".")[0]
@@ -82,6 +84,18 @@ class AbstractGeometricPath(ABC):
     @property
     def waypoints(self):
         return None
+
+    @deprecated
+    def get_duration(self):
+        return self.duration
+
+    @deprecated
+    def get_path_interval(self):
+        return self.path_interval
+
+    @deprecated
+    def get_dof(self):
+        return self.dof
 
     def eval(self, s):
         return self(s)
@@ -228,11 +242,36 @@ class PolynomialPath(PiecewisePolynomial):
 
 class SplineInterpolator(PiecewisePolynomial):
     def __init__(self, ss_waypoints, waypoints, bc_type="not-a-knot"):
+        if len(ss_waypoints) == 1:
+            self.x = self.ss_waypoints = np.asarray(ss_waypoints, dtype=float)
+            values = np.asarray(waypoints, dtype=float)
+            if (
+                self.x.shape != (1,)
+                or values.ndim not in (1, 2)
+                or len(values) != 1
+                or not values.size
+                or not np.isfinite(values).all()
+                or not np.isfinite(self.x).all()
+            ):
+                raise ValueError("expected a finite single waypoint")
+            self.c = values[None]
+            self._xp = np
+            self.axis = 0
+            self.cspl = None
+            return
         from scipy.interpolate import CubicSpline
 
         self.cspl = CubicSpline(ss_waypoints, waypoints, bc_type=bc_type)
         super().__init__(self.cspl.x, self.cspl.c)
         self.ss_waypoints = self.x
+
+    def jets(self, s, order=3):
+        if self.cspl is not None:
+            return super().jets(s, order)
+        if not isinstance(order, Integral) or not 0 <= order <= 3:
+            raise ValueError("expected derivative order 0 through 3")
+        value = np.broadcast_to(self.c[0, 0], np.shape(s) + self.c.shape[2:])
+        return (value,) + tuple(np.zeros_like(value) for _ in range(order))
 
 
 class SimplePath(PiecewisePolynomial):

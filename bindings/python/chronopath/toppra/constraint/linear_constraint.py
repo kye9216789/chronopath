@@ -1,16 +1,10 @@
-from enum import IntEnum
-
 import numpy as np
 
-from ..constraints import linear_rows
-from ..dynamics import torque_coefficients, torque_rows
-from ..paths import _namespace
-from ..robot import RobotModel
-
-
-class DiscretizationType(IntEnum):
-    Collocation = 0
-    Interpolation = 1
+from ...constraints import linear_rows
+from ...dynamics import torque_coefficients, torque_rows
+from ...paths import _namespace
+from ...robot import RobotModel
+from .constraint import Constraint, ConstraintType, DiscretizationType
 
 
 def _like(value, ref):
@@ -35,12 +29,14 @@ def _limits(values):
     return values
 
 
-class LinearConstraint:
+class LinearConstraint(Constraint):
     """Canonical F(a u + b x + c) <= g, with optional simple bounds.
 
     Parameters can be constant or node-leading arrays. A callable first
     argument or a subclass can supply the seven canonical arrays at once.
     """
+
+    constraint_type = ConstraintType.CanonicalLinear
 
     def __init__(
         self,
@@ -54,17 +50,9 @@ class LinearConstraint:
         discretization_scheme=DiscretizationType.Collocation,
     ):
         self.dof = None
+        self.identical = F is not None and np.ndim(F) == 2
         self.params = a, b, c, F, g, ubound, xbound
         self.set_discretization_type(discretization_scheme)
-
-    def set_discretization_type(self, scheme):
-        self.discretization_type = DiscretizationType(scheme)
-
-    def get_discretization_type(self):
-        return self.discretization_type
-
-    def get_dof(self):
-        return self.dof
 
     def compute_constraint_params(self, path, gridpoints):
         if callable(self.params[0]):
@@ -78,42 +66,48 @@ class LinearConstraint:
     def blocks(self, path, grid, jets):
         if _namespace(jets[0]) is not np:
             raise NotImplementedError("canonical callbacks require host geometry")
-        a, b, c, F, g, ub, xb = self._raw_params(path, grid)
-        n = len(grid)
-        if a is not None:
-            F = np.asarray(F, dtype=float)
-            if F.ndim not in (2, 3) or not F.size:
-                raise ValueError("expected F with shape (..., rows, outputs)")
-            m, d = F.shape[-2:]
+        yield from _linear_blocks(
+            self._raw_params(path, grid), grid, self.discretization_type
+        )
 
-            def project(v):
-                v = np.asarray(v, dtype=float)
-                if d == 1 and v.shape == (n,):
-                    v = v[:, None]
-                v = np.broadcast_to(v, (n, d))
-                return (F @ v[..., None])[..., 0]
 
-            if any(v is None for v in (b, c, g)) or not all(
-                np.isfinite(v).all() for v in (a, b, c, F, g)
-            ):
-                raise ValueError("expected finite canonical parameters")
-            if m == 1 and np.shape(g) == (n,):
-                g = np.asarray(g)[:, None]
-            rhs = np.broadcast_to(g, (n, m)) - project(c)
+def _linear_blocks(params, grid, scheme):
+    a, b, c, F, g, ub, xb = params
+    n = len(grid)
+    if a is not None:
+        F = np.asarray(F, dtype=float)
+        if F.ndim not in (2, 3) or not F.size:
+            raise ValueError("expected F with shape (..., rows, outputs)")
+        m, d = F.shape[-2:]
+
+        def project(v):
+            v = np.asarray(v, dtype=float)
+            if d == 1 and v.shape == (n,):
+                v = v[:, None]
+            v = np.broadcast_to(v, (n, d))
+            return (F @ v[..., None])[..., 0]
+
+        if any(v is None for v in (b, c, g)) or not all(
+            np.isfinite(v).all() for v in (a, b, c, F, g)
+        ):
+            raise ValueError("expected finite canonical parameters")
+        if m == 1 and np.shape(g) == (n,):
+            g = np.asarray(g)[:, None]
+        rhs = np.broadcast_to(g, (n, m)) - project(c)
+        yield (
+            scheme,
+            np.stack((project(a), project(b), np.full_like(rhs, -np.inf), rhs), -1),
+        )
+    elif any(v is not None for v in (b, c, F, g)) or (ub is None and xb is None):
+        raise ValueError("incomplete canonical constraint")
+    for bounds, u in ((ub, True), (xb, False)):
+        if bounds is not None:
+            sides = np.broadcast_to(bounds, (n, 2))
+            coefficients = np.broadcast_to([float(u), float(not u)], (n, 2))
             yield (
-                self.discretization_type,
-                np.stack((project(a), project(b), np.full_like(rhs, -np.inf), rhs), -1),
+                (DiscretizationType.Collocation if u else "node"),
+                np.concatenate((coefficients, sides), -1)[:, None, :],
             )
-        elif any(v is not None for v in (b, c, F, g)) or (ub is None and xb is None):
-            raise ValueError("incomplete canonical constraint")
-        for bounds, u in ((ub, True), (xb, False)):
-            if bounds is not None:
-                sides = np.broadcast_to(bounds, (n, 2))
-                coefficients = np.broadcast_to([float(u), float(not u)], (n, 2))
-                yield (
-                    (DiscretizationType.Collocation if u else "node"),
-                    np.concatenate((coefficients, sides), -1)[:, None, :],
-                )
 
 
 class JointVelocityConstraint(LinearConstraint):
@@ -123,7 +117,7 @@ class JointVelocityConstraint(LinearConstraint):
         self.dof = len(self.vlim)
 
     def compute_constraint_params(self, path, gridpoints):
-        from ..constraints import velocity_rows
+        from ...constraints import velocity_rows
 
         tangent = np.asarray(path(gridpoints, 1)).reshape(len(gridpoints), -1)
         rows = velocity_rows(*self.limits(gridpoints, tangent), xp=np)
@@ -162,31 +156,40 @@ class _SecondOrderRows(LinearConstraint):
         params = self._raw_params(path, gridpoints)
         if self.discretization_type == DiscretizationType.Collocation:
             return params
-        a, b, c, F, g, ub, xb = params
+        return canlinear_colloc_to_interpolate(*params, gridpoints, self.identical)
 
-        def successor(values):
-            return np.concatenate((values[1:], values[-1:]))
 
-        right = successor(a).astype(float, copy=False)
-        right[:-1] += 2 * np.diff(gridpoints)[:, None] * b[1:]
-        rows, outputs = F.shape[-2:]
-        blocks = np.zeros((*F.shape[:-2], 2 * rows, 2 * outputs))
-        blocks[..., :rows, :outputs] = F
-        blocks[..., rows:, outputs:] = F if F.ndim == 2 else successor(F)
-        return (
-            np.concatenate((a, right), -1),
-            np.concatenate((b, successor(b)), -1),
-            np.concatenate((c, successor(c)), -1),
-            blocks,
-            np.concatenate((g, g if g.ndim == 1 else successor(g)), -1),
-            ub,
-            xb,
-        )
+def canlinear_colloc_to_interpolate(
+    a, b, c, F, g, xbound, ubound, gridpoints, identical=False
+):
+    if a is None:
+        return a, b, c, F, g, xbound, ubound
+    a, b, c, F, g = map(np.asarray, (a, b, c, F, g))
+
+    def successor(values):
+        return np.concatenate((values[1:], values[-1:]))
+
+    right = successor(a).astype(float, copy=False)
+    right[:-1] += 2 * np.diff(gridpoints)[:, None] * b[1:]
+    rows, outputs = F.shape[-2:]
+    blocks = np.zeros((*F.shape[:-2], 2 * rows, 2 * outputs))
+    blocks[..., :rows, :outputs] = F
+    blocks[..., rows:, outputs:] = F if F.ndim == 2 else successor(F)
+    return (
+        np.concatenate((a, right), -1),
+        np.concatenate((b, successor(b)), -1),
+        np.concatenate((c, successor(c)), -1),
+        blocks,
+        np.concatenate((g, g if g.ndim == 1 else successor(g)), -1),
+        xbound,
+        ubound,
+    )
 
 
 class JointAccelerationConstraint(_SecondOrderRows):
     def __init__(self, alim, discretization_scheme=DiscretizationType.Interpolation):
         super().__init__(discretization_scheme=discretization_scheme)
+        self.identical = True
         self.alim = _limits(alim)
         self.dof = len(self.alim)
 
@@ -303,6 +306,12 @@ class JointTorqueConstraint(SecondOrderConstraint):
             discretization_scheme,
         )
 
+        self.identical = True
+
+    def _raw_params(self, path, gridpoints):
+        a, b, c, F, g, ub, xb = super()._raw_params(path, gridpoints)
+        return a, b, c, F[0], g[0], ub, xb
+
     def blocks(self, path, grid, jets):
         if _namespace(jets[0]) is not np:
             raise NotImplementedError("torque dynamics require host geometry")
@@ -321,11 +330,3 @@ class JointTorqueConstraint(SecondOrderConstraint):
             a, b, c, *_ = self._raw_params(path, grid)
             rows = linear_rows(a, b, c, *self.tau_lim.T, xp=np)
         yield self.discretization_type, rows
-
-
-class RobustLinearConstraint:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError("robust constraints require CP-68")
-
-
-RobustLinear = RobustLinearConstraint

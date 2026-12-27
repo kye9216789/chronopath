@@ -1,0 +1,1 @@
+from .linear_constraint import JointTorqueConstraint as JointTorqueConstraint
