@@ -337,3 +337,35 @@ def torque_problem(nodes, rows, *, stops=None, **options):
     if not np.isfinite(params).all():
         _finite_sides(spans, topology, params, stops)
     return spec, params.ravel()
+
+
+def tensor_problem(nodes, torque, *frames, **options):
+    """Pack rest-to-rest tensor torque and frame rows at both stage endpoints."""
+    from .constraints import _constant_rows, compile_constraints
+    from .nurbs import _compatible
+
+    if any(r.ndim < 3 or r.shape[-1] != 4 for r in (torque, *frames)):
+        raise ValueError("expected (..., nodes, constraints, 4) rows")
+    xp = _compatible(torque, *frames)
+    packed = torque
+    if frames:
+        speed = xp.concatenate(frames, -2)
+
+        def stopped(rows):
+            a, b, lo, hi = (rows[..., i] for i in range(4))
+            valid = (a == 0) & xp.isfinite(b) & (lo <= 0) & (hi >= 0)
+            return _constant_rows(valid, xp.zeros_like(a), xp)
+
+        speed = xp.concatenate(
+            (
+                stopped(speed[..., :1, :, :]),
+                speed[..., 1:-1, :, :],
+                stopped(speed[..., -1:, :, :]),
+            ),
+            -3,
+        )
+        packed = xp.concatenate((torque, speed), -2)
+    a, b, lo, hi = (packed[..., i] for i in range(4))
+    return compile_constraints(
+        nodes, linear=(a, b, 0.0, lo, hi), start="stop", end="stop", xp=xp, **options
+    )
