@@ -113,3 +113,68 @@ def test_incompatible_coordinate_extrema(backend):
     result = solve_batch([0, .5], [lane], [.75], backend=backend)[0]
     assert result.status == "UnresolvedPredicate"
     assert result.d_alpha_dt is None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_short_stage(backend):
+    with localcontext() as ctx:
+        ctx.prec = 80
+        for k in range(14, 53):
+            e = 2. ** -k
+            r = solve_duration([0, e/2, 1], [[(1, 0, -2, 2)], [(0, 1, 0, 1+e)], []],
+                               1.5, start=(0, 1), end=(0, 1), backend=backend)
+            assert r.status == "Ok"
+            if backend != "cuda32" or k <= 23:
+                assert not r.escalated
+            alpha = (2 / (1 + (1 + D(e)).sqrt()) / D("1.5"))**2
+            da = float(-2 * alpha / D("1.5"))
+            tol = 3e-6 if backend == "cuda32" and not r.escalated else 1e-14
+            assert abs(r.u[0] - float(alpha)) < tol
+            assert abs(r.du_dt[0] - da) < tol
+            assert r.jvp([0]*3, [0]*3, 1)[2][0] == r.du_dt[0]
+            d, _, du = r.jvp([1, 1+e, 1], [1]*3)
+            assert abs(du[0] - (d + r.alpha)) < tol
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("n,v,a,b,irregular", [
+    (100, 2., 1., 0., False), (128, 1.7, 1.3, 0., False),
+    (64, 2., 1., .25, False), (128, 2., 1., 0., True)])
+def test_projected_duration(backend, n, v, a, b, irregular):
+    t = np.linspace(0, 1, n+1)
+    if irregular:
+        t = t * (.65 + .35*t)
+    rows = [[(1, b, -a, a), (0, 1, 0, v*v)]] * n + [[]]
+    r = solve_duration(t, rows, 3., backend=backend)
+    assert r.status == "Ok" and not r.escalated
+    assert abs(r.seconds - 3.) < (1e-5 if backend == "cuda32" else 1e-12)
+    for i, h in enumerate(r.spans):
+        x = Fraction(r.x[i])
+        assert 0 <= x <= v*v
+        for u in (Fraction(r.u[i]), (Fraction(r.x[i+1]) - x) / Fraction(h)):
+            assert -a <= u + Fraction(b)*x <= a
+
+
+def test_tangent_range():
+    nodes, rows = straight(8)
+    r = solve_duration(nodes, rows, 1e9)
+    assert np.isfinite(r.jvp([0, 1e-300] + [0]*7, [0]*9)[2]).all()
+    for value in (inf, -inf, np.nan):
+        with pytest.raises(ValueError, match="nonfinite duration tangent"):
+            r.jvp([0]*9, [0]*9, value)
+        with pytest.raises(ValueError, match="nonfinite duration tangent"):
+            r.jvp([value]*9, [0]*9)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_inward_saturation(backend):
+    for box, target, direction in [((0, 5, 0, 1), 1., -inf), ((0, 3, 1, 3), 2., inf)]:
+        rows = [[box, (1, 0, -1, 1)]] * 2 + [[box]]
+        bounds = (0., 1.)
+        r = solve_duration([0, .5, 1], rows, target, start=bounds, end=bounds,
+                           backend=backend, saturate=True)
+        assert r.status == "Ok" and r.d_alpha_dt is None
+        for x in r.x:
+            assert box[2] <= box[1] * Fraction(x) <= box[3]
+        if backend == "cpu":
+            assert np.all(r.x == np.nextafter(1 / box[1], direction))

@@ -23,6 +23,10 @@ __device__ bool physical_rows(const Row *rows, Node node, double x, double y, do
     return true;
 }
 
+__device__ double jump_error(double x, double y, double jump) {
+    return fabs(y)>=fabs(x) ? (y-jump)-x : y-(jump+x);
+}
+
 struct Sum {
     Real value = 0, c = 0;
     __device__ void add(Real x) {
@@ -32,17 +36,19 @@ struct Sum {
     }
 };
 
-__device__ Range endpoint_time(const Node *nodes, const Range *limits, unsigned n,
+__device__ Range endpoint_time(const Node *nodes, const Range *limits, const Range *outer, unsigned n,
                                bool fast, Real &seconds) {
     Range t = {0,0};
     Sum sum;
     for (unsigned i=0; i+1<n; ++i) {
         Real a = fast ? limits[i].hi : limits[i].lo;
         Real b = fast ? limits[i+1].hi : limits[i+1].lo;
-        if (a==0 && b==0) { seconds = inf(); return {inf(),inf()}; }
+        Real high_x = fast ? outer[i].hi : a, high_y = fast ? outer[i+1].hi : b;
+        Real low_x = fast ? a : outer[i].lo, low_y = fast ? b : outer[i+1].lo;
+        if (high_x==0 && high_y==0) { seconds = inf(); return {inf(),inf()}; }
         Real s = Real(nodes[i].span);
-        Real lo = div_down(s,add_up(root_up(a),root_up(b)));
-        Real hi = div_up(s,add_down(root_down(a),root_down(b)));
+        Real lo = div_down(lower(nodes[i].span),add_up(root_up(high_x),root_up(high_y)));
+        Real hi = div_up(upper(nodes[i].span),add_down(root_down(low_x),root_down(low_y)));
         t = {add_down(t.lo,lo),add_up(t.hi,hi)};
         sum.add(s/(root(a)+root(b)));
     }
@@ -82,13 +88,14 @@ extern "C" __global__ void duration(const double *input, Real *output, Params p)
     if (!(target>=min_normal && isfinite(target))) return;
     Range *limits=(Range *)(out+6);
     Real *x=out+6+2*n, *u=x+n, *dx=u+n, *du=dx+n;
+    Range *outer=limits+n;
     Range all={0,inf()};
     bool bad=false;
     for (unsigned i=n; i-- > 0;) {
         Stage s={rows,nodes[i]};
-        if (i+1<n && (lower(s.node.span)!=upper(s.node.span) || lower(s.node.span)<min_normal)) return;
+        if (i+1<n && lower(s.node.span)<min_normal) return;
         Range a=i+1==n ? s.feasible(false,bad).intersect(bounds(data+2,false))
-                       : s.project(Backward,all,limits[i+1],false,bad);
+                       : s.project(Backward,all,outer[i+1],false,bad);
         Range b=i+1==n ? s.feasible(true,bad).intersect(bounds(data+2,true))
                        : s.project(Backward,all,limits[i+1],true,bad);
         if (i==0) {
@@ -97,24 +104,30 @@ extern "C" __global__ void duration(const double *input, Real *output, Params p)
         }
         if (bad) return;
         if (a.empty()) { out[0]=Infeasible; return; }
-        if (a.lo!=b.lo || a.hi!=b.hi) return;
-        limits[i]=a;
+        if (!a.agrees(b)) return;
+        outer[i]=a;
+        limits[i]=b;
     }
     for (unsigned i=1; i<n; ++i) {
         Stage s={rows,nodes[i-1]};
-        Range a=s.project(Forward,limits[i],limits[i-1],false,bad);
+        Range a=s.project(Forward,outer[i],outer[i-1],false,bad);
         Range b=s.project(Forward,limits[i],limits[i-1],true,bad);
-        if (bad || a.empty() || a.lo!=b.lo || a.hi!=b.hi) return;
-        limits[i]=a;
+        if (bad || a.empty() || !a.agrees(b)) return;
+        outer[i]=a;
+        limits[i]=b;
     }
     for (unsigned i=0; i+1<n; ++i) {
         Range a=limits[i], b=limits[i+1];
+        Real width = add_up(sub_up(outer[i].hi,a.hi),sub_up(a.lo,outer[i].lo));
+        Real next = add_up(sub_up(outer[i+1].hi,b.hi),sub_up(b.lo,outer[i+1].lo));
+        if (add_up(width,next)>mul_down(root_down(resolution),lower(nodes[i].span))) return;
         if (!isfinite(a.hi) || !isfinite(b.hi) ||
             !physical_rows(rows,nodes[i],a.lo,b.lo,(b.lo-a.lo)/nodes[i].span) ||
             !physical_rows(rows,nodes[i],a.hi,b.hi,(b.hi-a.hi)/nodes[i].span)) return;
     }
-    Range quick=endpoint_time(nodes,limits,n,true,out[1]);
-    Range slow=endpoint_time(nodes,limits,n,false,out[2]);
+    Range quick=endpoint_time(nodes,limits,outer,n,true,out[1]);
+    Range slow=endpoint_time(nodes,limits,outer,n,false,out[2]);
+    for (unsigned i=0; i<n; ++i) outer[i]={0,0};
     if (!isfinite(quick.hi) || quick.lo<min_normal ||
         (!isfinite(slow.hi) && slow.lo!=inf())) return;
     if (requested<quick.lo) {out[0]=2; return;}
@@ -149,9 +162,21 @@ extern "C" __global__ void duration(const double *input, Real *output, Params p)
                 dx[i]=da*(limits[i].hi-limits[i].lo);
                 if (!isfinite(dx[i])) return;
                 if (i) {
-                    Real span=Real(nodes[i-1].span);
-                    u[i-1]=(x[i]-x[i-1])/span;
-                    du[i-1]=(dx[i]-dx[i-1])/span;
+                    double span=nodes[i-1].span;
+                    double df=double(limits[i].hi)-limits[i-1].hi;
+                    double ds=double(limits[i].lo)-limits[i-1].lo;
+                    double delta=df-ds;
+                    double ef=jump_error(limits[i-1].hi,limits[i].hi,df);
+                    double es=jump_error(limits[i-1].lo,limits[i].lo,ds);
+                    double correction=jump_error(ds,df,delta)+(ef-es);
+                    double mixed=(df<0 && ds>0) || (df>0 && ds<0)
+                        ? __fma_rn(a,delta,ds)+__fma_rn(a,correction,es)
+                        : __fma_rn(a,df,(1.0-a)*ds);
+                    double tangent=double(da)*(delta+correction);
+                    if ((mixed!=0 && fabs(mixed)<0x1p-1022) ||
+                        (delta+correction!=0 && fabs(tangent)<0x1p-1022)) return;
+                    u[i-1]=Real(mixed/span);
+                    du[i-1]=Real(tangent/span);
                     if (!isfinite(du[i-1]) ||
                         !physical_rows(rows,nodes[i-1],x[i-1],x[i],u[i-1])) return;
                 }

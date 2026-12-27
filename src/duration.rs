@@ -3,7 +3,7 @@ use crate::{
     reachability::{Interval, Status},
 };
 use num_rational::BigRational as Q;
-use num_traits::Zero;
+use num_traits::{ToPrimitive, Zero};
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -82,6 +82,30 @@ fn diff(h: &[f64], x: &[f64]) -> Vec<f64> {
         .collect()
 }
 
+fn jump(x: &[f64], i: usize) -> f64 {
+    x[i + 1] - x[i]
+}
+
+fn exact_jump(x: &[f64], i: usize) -> Q {
+    q(x[i + 1]) - q(x[i])
+}
+
+fn mixed_acceleration(fast: &[f64], slow: &[f64], i: usize, a: f64, h: f64) -> f64 {
+    let df = jump(fast, i);
+    let ds = jump(slow, i);
+    let numerator = a.mul_add(df, (1. - a) * ds);
+    if (df < 0. && ds > 0.)
+        || (df > 0. && ds < 0.)
+        || (!numerator.is_normal() && (df != 0. || ds != 0.))
+    {
+        let slow_step = exact_jump(slow, i);
+        return ((&slow_step + q(a) * (exact_jump(fast, i) - &slow_step)) / q(h))
+            .to_f64()
+            .unwrap_or(f64::NAN);
+    }
+    numerator / h
+}
+
 impl DurationResult {
     pub fn saturate(mut self, grid: &ReachGrid) -> Self {
         let (x, alpha, time) = match self.status {
@@ -92,9 +116,27 @@ impl DurationResult {
         if x.len() != grid.nodes() {
             return self;
         }
-        let u = diff(&grid.spans, x);
-        if feasible(grid, x, &u) && time.is_some_and(f64::is_normal) {
-            self.x = x.clone();
+        let mut profile = x.clone();
+        let mut u = diff(&grid.spans, &profile);
+        let mut time = time;
+        if !feasible(grid, &profile, &u) {
+            for ((v, &lo), &hi) in profile.iter_mut().zip(&self.slow).zip(&self.fast) {
+                if lo < hi {
+                    *v = if alpha == 1. {
+                        hi.next_down()
+                    } else {
+                        lo.next_up()
+                    };
+                }
+            }
+            u = diff(&grid.spans, &profile);
+            if !feasible(grid, &profile, &u) {
+                return self;
+            }
+            time = Some(evaluate(&grid.spans, &profile, &vec![0.; profile.len()]).0);
+        }
+        if time.is_some_and(f64::is_normal) {
+            self.x = profile;
             self.u = u;
             self.seconds = time;
             self.alpha = Some(alpha);
@@ -120,6 +162,14 @@ impl DurationResult {
             slow.len(),
         ] != [n; 5]
             || self.status != DurationStatus::Ok
+            || !target.is_finite()
+            || !a.is_finite()
+            || !fast
+                .iter()
+                .chain(slow)
+                .chain(&self.fast)
+                .chain(&self.slow)
+                .all(|v| v.is_finite())
         {
             return None;
         }
@@ -135,12 +185,34 @@ impl DurationResult {
         for (i, v) in x.iter_mut().enumerate() {
             *v += da * (self.fast[i] - self.slow[i]);
         }
-        let u = diff(&grid.spans, &x);
-        (da.is_finite() && x.iter().chain(&u).all(|v| v.is_finite())).then_some(DurationTangent {
-            alpha: da,
-            x,
-            u,
-        })
+        if !da.is_finite() {
+            return None;
+        }
+        let mut u = Vec::with_capacity(n - 1);
+        for (i, &h) in grid.spans.iter().enumerate() {
+            let df = jump(&self.fast, i);
+            let ds = jump(&self.slow, i);
+            let direct_f = a * jump(fast, i);
+            let direct_s = (1. - a) * jump(slow, i);
+            let numerator = da * (df - ds) + direct_f + direct_s;
+            let scale = (da.abs() * df.abs().max(ds.abs()))
+                .max(direct_f.abs())
+                .max(direct_s.abs());
+            if numerator.is_normal() && numerator.abs() >= 0.5 * scale {
+                u.push(numerator / h);
+            } else if df == 0. && ds == 0. && jump(fast, i) == 0. && jump(slow, i) == 0. {
+                u.push(0.);
+            } else {
+                let delta = exact_jump(&self.fast, i) - exact_jump(&self.slow, i);
+                let direct = exact_jump(slow, i);
+                let total = q(da) * delta + &direct + q(a) * (exact_jump(fast, i) - &direct);
+                u.push((total / q(h)).to_f64()?);
+            }
+        }
+        x.iter()
+            .chain(&u)
+            .all(|v| v.is_finite())
+            .then_some(DurationTangent { alpha: da, x, u })
     }
 }
 
@@ -383,7 +455,11 @@ pub fn solve_duration(
             {
                 return r;
             }
-            let u = diff(h, &x);
+            let u: Vec<_> = h
+                .iter()
+                .enumerate()
+                .map(|(i, &span)| mixed_acceleration(&r.fast, &r.slow, i, a, span))
+                .collect();
             if !feasible(g, &x, &u) {
                 return r;
             }
@@ -428,6 +504,20 @@ pub fn solve_duration(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_stage_tangent() {
+        let e = f64::EPSILON;
+        let mut g = ReachGrid::new(&[0., e / 2., 1.]).unwrap();
+        g.add(0, 1., 0., -2., 2.).unwrap();
+        g.add(1, 0., 1., 0., 1. + e).unwrap();
+        let range = Interval::new(0., 1.).unwrap();
+        let r = solve_duration(&g, range, range, 1.5);
+        assert!((r.u[0] - 4. / 9.).abs() < 1e-14);
+        assert!((r.du_dt[0] + 16. / 27.).abs() < 1e-14);
+        let d = r.jvp(&g, &[1., 1. + e, 1.], &[1.; 3], 0.).unwrap();
+        assert!((d.u[0] - (d.alpha + r.alpha.unwrap())).abs() < 1e-14);
+    }
 
     #[test]
     fn varying_floor_and_cap() {

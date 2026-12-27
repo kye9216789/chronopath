@@ -1749,3 +1749,34 @@ fn duration_batch() {
         assert!((r[1].d_alpha_dt.unwrap() + 8. / 27.).abs() < tol);
     }
 }
+
+#[test]
+fn duration_direct_projection() {
+    use chronopath::{duration::DurationStatus, grid::ReachGrid, reachability::Interval};
+    let rest = Interval::new(0., 0.).unwrap();
+    for precision in [ReachPrecision::F64, ReachPrecision::F32] {
+        let gpu = DurationCuda::new(precision).unwrap();
+        for (n, speed, acc, coupling, irregular) in [
+            (100, 2., 1., 0., false),
+            (128, 1.7, 1.3, 0., false),
+            (64, 2., 1., 0.25, false),
+            (128, 2., 1., 0., true),
+        ] {
+            let nodes: Vec<_> = (0..=n)
+                .map(|i| {
+                    let t = i as f64 / n as f64;
+                    if irregular { t * (0.65 + 0.35 * t) } else { t }
+                })
+                .collect();
+            let mut g = ReachGrid::new(&nodes).unwrap();
+            for i in 0..n {
+                g.add(i, 1., coupling, -acc, acc).unwrap();
+                g.add(i, 0., 1., 0., speed * speed).unwrap();
+            }
+            let batch = gpu.solve(&[(g, rest, rest)], &[3.]).unwrap();
+            let r = &batch.results[0];
+            assert_eq!(r.status, DurationStatus::Ok);
+            assert!(!r.escalated);
+        }
+    }
+}
