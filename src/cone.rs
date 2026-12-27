@@ -6,6 +6,7 @@ use crate::{
     interior::PhaseFailure,
     physical::{Bounds, Row},
 };
+use num_traits::ToPrimitive;
 
 #[derive(Clone, Debug)]
 pub struct ConeRow {
@@ -188,6 +189,25 @@ struct Face {
 fn norm(v: impl Iterator<Item = f64>) -> f64 {
     v.fold(0., f64::hypot)
 }
+fn binade(v: f64) -> f64 {
+    f64::from_bits((v.to_bits() & (0x7ff << 52)).max(1 << 52))
+}
+
+fn minor(v: &[f64; 3], p: &[f64; 3], j: usize) -> f64 {
+    if p[j] == 0. || v[1] == 0. {
+        return v[j];
+    }
+    if v == p || (v[j] == -v[1] && p[j] == -p[1]) {
+        return 0.;
+    }
+    let product = v[1] * p[j];
+    if product.is_normal() && (v[j] * p[1]).is_finite() {
+        (v[j].mul_add(p[1], -product) - v[1].mul_add(p[j], -product)) / p[1]
+    } else {
+        (q(v[j]) - q(v[1]) * q(p[j]) / q(p[1])).to_f64().unwrap()
+    }
+}
+
 impl Face {
     fn new(mut r: ConeRow, at: Endpoint, span: Option<f64>, rev: bool) -> Self {
         r.normalize();
@@ -214,46 +234,99 @@ impl Face {
             .max_by(|a, b| a[1].abs().total_cmp(&b[1].abs()))
             .unwrap()
     }
-    fn perpendicular(&self, value: impl Fn(&[f64; 3]) -> f64, d: f64) -> impl Iterator<Item = f64> {
-        let pivot = self.pivot();
-        let residual = move |v: &[f64; 3]| {
-            let product = v[1] * value(pivot);
-            if product.is_normal() && (value(v) * pivot[1]).is_finite() {
-                (value(v).mul_add(pivot[1], -product) - v[1].mul_add(value(pivot), -product))
-                    / pivot[1]
-            } else {
-                value(v) - (v[1] / pivot[1]) * value(pivot)
-            }
-        };
+    fn perpendicular(
+        &self,
+        residual: impl Fn(&[f64; 3]) -> f64,
+        d: f64,
+    ) -> impl Iterator<Item = f64> {
         let along = self.z.iter().map(|v| residual(v) * (v[1] / d)).sum::<f64>();
         self.z
             .iter()
             .map(move |v| (-along).mul_add(v[1] / d, residual(v)))
     }
+    fn dot(&self, j: usize, d: f64) -> f64 {
+        let scale = binade(d);
+        let mut sum: f64 = 0.;
+        let mut error = 0.;
+        for v in &self.z {
+            let b = v[1] / scale;
+            let product = v[j] * b;
+            let next = sum + product;
+            let delta = next - sum;
+            error += (sum - (next - delta)) + (product - delta) + v[j].mul_add(b, -product);
+            sum = next;
+        }
+        (sum + error) / (d / scale)
+    }
     fn domain(&self) -> Option<Self> {
         let [a, h, c] = self.t;
         let d = norm(self.z.iter().map(|v| v[1]));
-        if h.abs() > d {
-            return None;
-        }
-        if d == 0. {
+        if !d.is_finite()
+            || !self
+                .t
+                .iter()
+                .chain(self.z.iter().flatten())
+                .all(|v| v.is_finite())
+        {
             return Some(self.clone());
         }
+        if d == 0. {
+            return (h == 0.).then(|| self.clone());
+        }
+        let near_parabolic = (h.abs() - d).abs() <= (self.z.len() as f64 + 2.) * f64::EPSILON * d;
+        if !near_parabolic && h.abs() > d {
+            return None;
+        }
+        let pivot = self.pivot();
         let k = h / d;
-        let dot = |j: usize| self.z.iter().map(|v| v[j] * (v[1] / d)).sum::<f64>();
-        let (b, p) = (dot(0), dot(2));
-        let t = [a - k * b, 0., c - k * p];
-        let s = if k.abs() == 1. && t[0] == 0. && t[2] == 0. {
-            1.
-        } else {
-            ((1. - k) * (1. + k)).sqrt()
+        let mut z: Vec<_> = self
+            .perpendicular(|v| minor(v, pivot, 0), d)
+            .zip(self.perpendicular(|v| minor(v, pivot, 2), d))
+            .map(|(a, b)| [a, 0., b])
+            .collect();
+        let axial = |j: usize| {
+            if z.iter().all(|v| v[j] == 0.) {
+                minor(&self.t, pivot, j)
+            } else {
+                (-k).mul_add(self.dot(j, d), self.t[j])
+            }
         };
-        let slope = self.perpendicular(|v| v[0], d);
-        let offset = self.perpendicular(|v| v[2], d);
-        Some(Self {
-            t,
-            z: slope.zip(offset).map(|(a, b)| [s * a, 0., s * b]).collect(),
-        })
+        let mut t = [axial(0), 0., axial(2)];
+        let mut s = (1. - k) * (1. + k);
+        if near_parabolic {
+            let dot = |j: usize| {
+                self.z
+                    .iter()
+                    .map(|v| q(v[j]) * q(v[1]))
+                    .sum::<num_rational::BigRational>()
+            };
+            let square = dot(1);
+            let gap = &square - q(h) * q(h);
+            if gap < q(0.) {
+                return None;
+            }
+            let mut equality = gap == q(0.);
+            for (j, value) in [(0, a), (2, c)] {
+                let projected = q(value) - q(h) * dot(j) / &square;
+                equality &= projected == q(0.);
+                t[j] = projected.to_f64().unwrap();
+            }
+            if equality {
+                for (row, v) in z.iter_mut().zip(&self.z) {
+                    for j in [0, 2] {
+                        row[j] = (q(v[j]) - q(v[1]) * q(self.t[j]) / q(h)).to_f64().unwrap();
+                    }
+                }
+                return Some(Self { t, z });
+            }
+            s = (gap / square).to_f64().unwrap();
+        }
+        let scale = s.sqrt();
+        for v in &mut z {
+            v[0] *= scale;
+            v[2] *= scale;
+        }
+        Some(Self { t, z })
     }
     fn restrict(&self, x: f64, r: &mut Interval) {
         let [a, h, c] = self.t;
@@ -275,12 +348,11 @@ impl Face {
             }
             return;
         }
-        let scale = |v: f64| f64::from_bits((v.to_bits() & (0x7ff << 52)).max(1 << 52));
-        let s1 = scale(d.max(h.abs()));
+        let s1 = binade(d.max(h.abs()));
         let s0 = if n == 0. && t == 0. {
             s1
         } else {
-            scale(n.max(t.abs()))
+            binade(n.max(t.abs()))
         };
         let restore = |w: f64| {
             let ratio = s0 / s1;
@@ -295,7 +367,7 @@ impl Face {
         let (t, h, n) = (t / s0, h / s1, n / s0);
         let half_line = |r: &mut Interval, w: f64| {
             let y = restore(w);
-            if !y.is_finite() {
+            if y.is_nan() {
                 *r = empty;
             } else if h > 0. {
                 r.lo = r.lo.max(y)
@@ -308,17 +380,49 @@ impl Face {
             return;
         }
         let parallel = self.z.iter().map(|v| (z(v) / s0) * (v[1] / d)).sum::<f64>();
-        let perp = norm(self.perpendicular(|v| z(v) / s0, d));
-        if h == 0. && perp == 0. && t >= 0. {
-            let pivot = self.pivot();
-            let center = -z(pivot) / pivot[1];
-            let radius = restore(t / (d / s1));
-            if !(center - radius).is_finite() || !(center + radius).is_finite() {
+        let pivot = self.pivot();
+        let residual = |v: &[f64; 3]| {
+            let slope = minor(v, pivot, 0);
+            let offset = minor(v, pivot, 2);
+            let w = slope.mul_add(x, offset);
+            if offset != 0. && w.abs() <= 8. * f64::EPSILON * offset.abs() {
+                let affine = |p: &[f64; 3]| q(p[0]) * q(x) + q(p[2]);
+                return ((affine(v) - q(v[1]) * affine(pivot) / q(pivot[1])) / q(s0))
+                    .to_f64()
+                    .unwrap();
+            }
+            w / s0
+        };
+        let perp = norm(self.perpendicular(residual, d));
+        if perp == 0. {
+            let center = if pivot[0] == -pivot[1] && pivot[2] == 0. {
+                x
+            } else {
+                -z(pivot) / pivot[1]
+            };
+            let slack = residual(&self.t);
+            if slack < 0. && h.abs() <= d / s1 {
                 *r = empty;
                 return;
             }
-            r.lo = r.lo.max(center - radius);
-            r.hi = r.hi.min(center + radius);
+            for slope in [d / s1 - h, -d / s1 - h] {
+                if slope == 0. {
+                    if slack.is_nan() || slack < 0. {
+                        *r = empty;
+                    }
+                    continue;
+                }
+                let bound = center + restore(slack / slope);
+                if bound.is_nan() {
+                    *r = empty;
+                    return;
+                }
+                if slope > 0. {
+                    r.hi = r.hi.min(bound);
+                } else {
+                    r.lo = r.lo.max(bound);
+                }
+            }
             return;
         }
         let d = d / s1;
@@ -361,7 +465,7 @@ impl Face {
             (v / aa, cc / v)
         };
         let (p, q) = (restore(p), restore(q));
-        if !p.is_finite() || !q.is_finite() {
+        if p.is_nan() || q.is_nan() {
             *r = empty;
             return;
         }
@@ -629,5 +733,31 @@ impl ConeGrid {
             return Err(PhaseFailure::BoundaryOnly);
         }
         Ok(xs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_half_lines() {
+        for h in [-1., 1.] {
+            let mut face = Face {
+                t: [0., h, -h],
+                z: vec![[0., 1., -1.]],
+            };
+            let mut r = ALL;
+            face.restrict(0., &mut r);
+            let expected = if h > 0. {
+                (1., f64::INFINITY)
+            } else {
+                (f64::NEG_INFINITY, 1.)
+            };
+            assert_eq!((r.lo, r.hi), expected);
+            face.t[2] = face.t[2].next_down();
+            face.restrict(0., &mut r);
+            assert!(r.lo > r.hi);
+        }
     }
 }

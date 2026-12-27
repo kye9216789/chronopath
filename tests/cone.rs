@@ -315,3 +315,37 @@ fn rank_one_phase() {
         }
     }
 }
+
+#[test]
+fn parallel_phase_at_fixed_neighbors() {
+    for (a, direction, x) in [
+        (0., vec![3., 4.], 0.7),
+        (-0.5, vec![1., 1.], 1.),
+        (0.5, vec![1., 1.], 0.5),
+        (-0.5, vec![1., 2.], 0.5),
+        (-0.5, vec![1., 2., 3.], 0.5),
+    ] {
+        for rhs in [0., 1e-16] {
+            let mut grid = ConeGrid::new(&[0., 0.5, 1.]).unwrap();
+            for i in 0..2 {
+                grid.add(
+                    i,
+                    Left,
+                    ConeRow {
+                        a,
+                        b: 0.,
+                        rhs,
+                        p: direction.iter().map(|&v| [v, 0., 0.]).collect(),
+                    },
+                )
+                .unwrap();
+            }
+            let seed = grid.phase_one(x, x);
+            if rhs == 0. {
+                assert_eq!(seed, Err(PhaseFailure::BoundaryOnly));
+            } else {
+                assert_eq!(seed.unwrap(), [x; 3]);
+            }
+        }
+    }
+}

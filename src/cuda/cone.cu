@@ -1,9 +1,13 @@
 #ifdef CONE_FLOAT
 using R=float;
+#define fused __fmaf_rn
+#define unit_eps 0x1p-23f
 #define root sqrtf
 #define ln1 log1pf
 #else
 using R=double;
+#define fused __fma_rn
+#define unit_eps 0x1p-52
 #define root sqrt
 __device__ __forceinline__ double ln1(double delta) {
     if (!(delta > -1 && isfinite(delta))) return nan("");
@@ -26,18 +30,37 @@ __device__ __forceinline__ double ln1(double delta) {
 #endif
 #define D __device__ __forceinline__
 struct Layout { unsigned batch,n,stride,width; };
+D R binade(R x){
+#ifdef CONE_FLOAT
+    return __int_as_float(__float_as_int(fmaxf(x,0x1p-126f))&0x7f800000);
+#else
+    return __longlong_as_double(__double_as_longlong(fmax(x,0x1p-1022))&0x7ff0000000000000LL);
+#endif
+}
+D R minor(R a,R b,R c,R d){
+    R p=c*d;
+    return fused(a,b,-p)-fused(c,d,-p);
+}
 struct V {
     R a,b,c;
     D V operator+(V y)const{return {a+y.a,b+y.b,c+y.c};}
     D V operator*(R y)const{return {a*y,b*y,c*y};}
     D V operator/(R y)const{return {a/y,b/y,c/y};}
-    D V cross(V y)const{return {b*y.c-c*y.b,c*y.a-a*y.c,a*y.b-b*y.a};}
     D R peak()const{return fmax(fabs(a),fmax(fabs(b),fabs(c)));}
+    D R pivot(V axis)const{return fabs(axis.a)==axis.peak()?a:fabs(axis.b)==axis.peak()?b:c;}
     D V perpendicular(V v)const{
-        R m=peak();
-        if(m==0)return {};
-        V axis=v/v.peak();
-        return ((*this/m).cross(axis)/axis.norm())*m;
+        R m=binade(peak());
+        V u=*this/m,w=v/binade(v.peak());
+        return (V{minor(u.b,w.c,u.c,w.b),minor(u.c,w.a,u.a,w.c),minor(u.a,w.b,u.b,w.a)}/w.norm())*m;
+    }
+    D R projection(V axis,R d)const{
+        R m=binade(d);
+        V w=axis/m;
+        R x=a*w.a,y=b*w.b,z=c*w.c;
+        R s=x+y,t=s+z,u=s-x,v=t-s;
+        R error=((x-(s-u))+(y-u))+((s-(t-v))+(z-v));
+        error+=fused(a,w.a,-x)+fused(b,w.b,-y)+fused(c,w.c,-z);
+        return (t+error)/(d/m);
     }
     D R dot(V y)const{return a*y.a+b*y.b+c*y.c;}
     D R norm()const{
@@ -61,13 +84,6 @@ struct Row {
         a=m*(-1)+v*R(!right); b=m+v*R(right);
     }
 };
-D R binade(R x){
-#ifdef CONE_FLOAT
-    return __int_as_float(__float_as_int(fmaxf(x,0x1p-126f))&0x7f800000);
-#else
-    return __longlong_as_double(__double_as_longlong(fmax(x,0x1p-1022))&0x7ff0000000000000LL);
-#endif
-}
 D R restore(R w,R s0,R s1){
     R ratio=s0/s1;
     if(isfinite(ratio)&&ratio>=binade(0))return w*ratio;
@@ -77,7 +93,9 @@ struct Range{
     R lo,hi;
     D bool valid()const{return lo<=hi&&isfinite(lo);}
     D R gap()const{return hi-lo;}
-    D void clip(R t,R h,V z,V v){
+    D void clip(bool &ambiguous,R offset,R h,V c0,V v,R fixed=0,R l=0,V slope={}){
+        R t=offset+l*fixed;
+        V z=c0+slope*fixed;
         R d=v.norm(),n=z.norm();
         if(!(isfinite(t)&&isfinite(h)&&isfinite(d)&&isfinite(n))){lo=1;hi=-1;return;}
         if(d==0&&h==0){
@@ -86,18 +104,37 @@ struct Range{
         }
         R s1=fmax(d,fabs(h)),s0=fmax(n,fabs(t));
         s1=binade(s1);s0=s0==0?s1:binade(s0);
-        R perp=d==0?0:z.perpendicular(v).norm()/s0;
-        if(h==0&&d>0&&perp==0&&t>=0){
-            R center=fabs(v.a)==v.peak()?-z.a/v.a:fabs(v.b)==v.peak()?-z.b/v.b:-z.c/v.c;
-            R radius=t/d;
-            if(!isfinite(center-radius)||!isfinite(center+radius)){lo=1;hi=-1;return;}
-            lo=fmax(lo,center-radius);hi=fmin(hi,center+radius);
+        R perp=0;
+        if(d>0){
+            V constant=c0.perpendicular(v),linear=slope.perpendicular(v);
+            V residual=constant+linear*fixed;
+            if(constant.peak()>0&&residual.peak()<=8*unit_eps*constant.peak())ambiguous=true;
+            perp=residual.norm()/s0;
+        }
+        if(d>0&&perp==0){
+            R p=v.pivot(v),alpha=slope.pivot(v)/p,beta=c0.pivot(v)/p;
+            R center=-fused(alpha,fixed,beta);
+            R intercept=fused(-h,beta,offset);
+            R margin=fused(fused(-h,alpha,l),fixed,intercept);
+            if(intercept!=0&&fabs(margin)<=8*unit_eps*fabs(intercept))ambiguous=true;
+            R slack=margin/s0;
+            if(slack<0&&fabs(h)<=d){lo=1;hi=-1;return;}
+            for(int i=0;i<2;++i){
+                R a=(i?-d:d)/s1-h/s1;
+                if(a==0){
+                    if(!(slack>=0)){lo=1;hi=-1;return;}
+                    continue;
+                }
+                R bound=center+restore(slack/a,s0,s1);
+                if(isnan(bound)){lo=1;hi=-1;return;}
+                if(a>0)hi=fmin(hi,bound);else lo=fmax(lo,bound);
+            }
             return;
         }
         t/=s0;h/=s1;n/=s0;d/=s1;z=z/s0;v=v/s1;
         if(d==0){
             R y=restore((n-t)/h,s0,s1);
-            if(!isfinite(y)){lo=1;hi=-1;return;}
+            if(isnan(y)){lo=1;hi=-1;return;}
             if(h>0)lo=fmax(lo,y);else hi=fmin(hi,y);
             return;
         }
@@ -108,7 +145,7 @@ struct Range{
         if(a==0){
             if(b*h>=0&&(b!=0||perp>0)){lo=1;hi=-1;return;}
             R y=restore(b==0?-t/h:-c/(2*b),s0,s1);
-            if(!isfinite(y)){lo=1;hi=-1;return;}
+            if(isnan(y)){lo=1;hi=-1;return;}
             if(h>0)lo=fmax(lo,y);else hi=fmin(hi,y);
             return;
         }
@@ -116,7 +153,7 @@ struct Range{
         R q=-b-copysign(root(fmax(R(0),disc)),b);
         R x=q/a,y=disc==0?x:q==0?0:c/q;
         x=restore(x,s0,s1);y=restore(y,s0,s1);
-        if(!isfinite(x)||!isfinite(y)){lo=1;hi=-1;return;}
+        if(isnan(x)||isnan(y)){lo=1;hi=-1;return;}
         if(a>0||h>0)lo=fmax(lo,a>0?fmin(x,y):fmax(x,y));
         if(a>0||h<0)hi=fmin(hi,a>0?fmax(x,y):fmin(x,y));
     }
@@ -124,6 +161,7 @@ struct Range{
 struct Stage{
     const double *p,*rows;
     bool reverse;
+    bool &ambiguous;
     D Range slice(R x,Range y,bool domain)const{
         for(int j=int(p[1]);j<int(p[2]);++j){
             Row f(rows+13*j,R(p[0]));
@@ -131,20 +169,21 @@ struct Stage{
             V a=reverse?f.b:f.a,b=reverse?f.a:f.b;
             if(domain){
                 R d=b.norm();
+                if(d>0&&fabs(fabs(r)-d)<=8*unit_eps*d)return {1,-1};
                 if(fabs(r)>d)continue;
-                if(d==0){y.clip(f.t,l,f.c,a);continue;}
-                R k=r/d,s=root((1-k)*(1+k));
-                V m=b/d;
-                R t=f.t-k*f.c.dot(m),h=l-k*a.dot(m);
-                if(s==0&&t==0&&h==0)s=1;
-                y.clip(t,h,f.c.perpendicular(b)*s,a.perpendicular(b)*s);
-            }else y.clip(f.t+l*x,r,f.c+a*x,b);
+                if(d==0){y.clip(ambiguous,f.t,l,f.c,a);continue;}
+                R k=r/d,s=root((1-k)*(1+k)),p=b.pivot(b);
+                V slope=a.perpendicular(b),offset=f.c.perpendicular(b);
+                R t=offset.peak()==0?fused(-r,f.c.pivot(b)/p,f.t):fused(-k,f.c.projection(b,d),f.t);
+                R h=slope.peak()==0?fused(-r,a.pivot(b)/p,l):fused(-k,a.projection(b,d),l);
+                y.clip(ambiguous,t,h,offset*s,slope*s);
+            }else y.clip(ambiguous,f.t,r,f.c,b,x,l,a);
         }
         return y;
     }
     D Range project(Range bounds,Range other)const{
         if(other.lo==other.hi){
-            Stage swapped={p,rows,!reverse};
+            Stage swapped={p,rows,!reverse,ambiguous};
             return swapped.slice(other.lo,bounds,false);
         }
         Range range=slice(0,bounds,true);
@@ -156,7 +195,7 @@ struct Stage{
             Range ray={isfinite(other.lo)?R(0):other.lo,isfinite(other.hi)?R(0):other.hi};
             for(int j=int(p[1]);j<int(p[2]);++j){
                 Row f(rows+13*j,R(p[0]));
-                ray.clip(reverse?f.r:f.l,reverse?f.l:f.r,reverse?f.b:f.a,reverse?f.a:f.b);
+                ray.clip(ambiguous,reverse?f.r:f.l,reverse?f.l:f.r,reverse?f.b:f.a,reverse?f.a:f.b);
             }
             R previous=slice(l,other,false).gap();
             while(isfinite(h)){
@@ -250,19 +289,21 @@ extern "C" __global__ void cone_reach(const double *in,R *out,Layout dim){
                 (pass==1?k:l)[i]=a;
                 continue;
             }
-            Stage stage={p+4*(i-(pass==2)),rows,pass==2};
+            bool ambiguous=false;
+            Stage stage={p+4*(i-(pass==2)),rows,pass==2,ambiguous};
             Range r=stage.project(pass==2?f[i]:Range{0,inf},pass==0?Range{-inf,inf}:pass==1?k[i+1]:l[i-1]);
-            if(!r.valid())return;
+            if(ambiguous||!r.valid())return;
             (pass==0?f:pass==1?k:l)[i]=r;
         }
     }
     x[0]=fmin(k[0].hi,R(in[1]));
     if(x[0]<k[0].lo||x[0]<R(in[0])||!isfinite(x[0]))return;
     for(int i=0;i<n-1;++i){
-        Stage stage={p+4*i,rows,false};
+        bool ambiguous=false;
+        Stage stage={p+4*i,rows,false,ambiguous};
         Range r=k[i+1];
         if(r.lo!=r.hi)r=stage.slice(x[i],r,false);
-        if(!r.valid()||!isfinite(r.hi))return;
+        if(ambiguous||!r.valid()||!isfinite(r.hi))return;
         x[i+1]=r.hi;
         for(int j=0;j<16;++j){
             if(certified(p+4*i,rows,x[i],x[i+1],false)&&
