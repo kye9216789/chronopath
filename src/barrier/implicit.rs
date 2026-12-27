@@ -6,6 +6,18 @@ use wide::{Wide, export};
 
 use crate::{grid::Endpoint, interior::CANCELLATION_BITS};
 
+impl Equilibrated {
+    pub(super) fn cone_sensitivity(&self, rhs: &[f64]) -> Result<Vec<f64>, Failure> {
+        if rhs.iter().any(|v| !v.is_finite()) {
+            return Err(Failure::Numerical);
+        }
+        let b: Vec<_> = rhs.iter().copied().map(Wide::of).collect();
+        self.sensitivity(&b)
+            .and_then(|v| export(&v))
+            .map_err(|_| Failure::Numerical)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Error {
     Forward(Failure),

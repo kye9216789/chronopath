@@ -1,3 +1,4 @@
+mod cone;
 mod ffi;
 
 use chronopath::{
@@ -790,6 +791,8 @@ fn launch_device(
 
 #[pymodule]
 mod _native {
+    #[pymodule_export]
+    use super::cone::{PreparedCone, cone_barrier, cone_reachability};
     use super::*;
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[pyfunction]

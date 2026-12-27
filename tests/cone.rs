@@ -1,0 +1,249 @@
+use chronopath::{
+    barrier::Options,
+    cone::*,
+    grid::Endpoint::*,
+    interior::PhaseFailure,
+    physical::{Bounds, Row},
+};
+fn fixture() -> ConeGrid {
+    let mut g = ConeGrid::new(&[0., 0.5, 1., 1.5]).unwrap();
+    for i in 0..3 {
+        g.add_linear(
+            i,
+            Right,
+            Row::new(1., 0.1, Bounds::new(-2., 2.).unwrap()).unwrap(),
+        )
+        .unwrap();
+        g.add(
+            i,
+            Left,
+            ConeRow {
+                a: 0.05,
+                b: 0.15,
+                rhs: 1.3,
+                p: vec![[1., 0.1, 0.], [0., 0.4, 0.2], [0., 0., 0.1], [0.1, 0., 0.]],
+            },
+        )
+        .unwrap();
+    }
+    g
+}
+#[test]
+fn curved() {
+    let g = fixture();
+    let r = g
+        .reachability(
+            Interval::new(0.3, 0.3).unwrap(),
+            Interval::new(0.4, 0.4).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(r.status, ConeStatus::Ok, "{r:?}");
+    let p = g.prepare(0.3, 0.4, Options::default()).unwrap();
+    assert!(p.min_cone_margin > 0.);
+    let d: Vec<_> = (0..p.parameters()).map(|j| (j as f64).cos()).collect();
+    let w: Vec<_> = (0..8).map(|j| (j as f64).sin()).collect();
+    let dot = |a: Vec<f64>, b: Vec<f64>| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    assert!((dot(p.jvp(&d).unwrap(), w.clone()) - dot(p.vjp(&w).unwrap(), d)).abs() < 1e-12)
+}
+#[test]
+fn domain() {
+    let mut g = ConeGrid::new(&[0., 0.5, 1.]).unwrap();
+    let mut r = ConeRow {
+        a: 0.,
+        b: 0.,
+        rhs: 0.,
+        p: vec![[1., 0., 0.]],
+    };
+    assert!(g.add(2, Left, r.clone()).is_err());
+    g.add(0, Left, r.clone()).unwrap();
+    assert_eq!(g.phase_one(1., 1.), Err(PhaseFailure::BoundaryOnly));
+    r.rhs = -1.;
+    g.add(1, Right, r).unwrap();
+    assert_eq!(g.phase_one(1., 1.), Err(PhaseFailure::Infeasible));
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+fn nonblocking_batch() {
+    use chronopath::cuda::{ConeCuda, ReachPrecision};
+    use std::ffi::{c_char, c_void};
+    use std::ptr::null_mut;
+    type Handle = *mut c_void;
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlopen(name: *const c_char, flags: i32) -> Handle;
+        fn dlsym(lib: Handle, name: *const c_char) -> Handle;
+        fn dlclose(lib: Handle) -> i32;
+    }
+    let good = fixture();
+    let mut bad = fixture();
+    bad.add(
+        1,
+        Left,
+        ConeRow {
+            a: 0.,
+            b: 0.,
+            rhs: -1.,
+            p: vec![[0.; 3]],
+        },
+    )
+    .unwrap();
+    let op = Options {
+        mu: 0.01,
+        tolerance: 0.0002,
+        ..Options::default()
+    };
+    let jobs = [(&good, 0.5, 0.5), (&bad, 0.5, 0.5), (&good, 0.5, 0.5)];
+    let fixed = Interval::new(0.5, 0.5).unwrap();
+    let rows = jobs
+        .iter()
+        .map(|(g, _, _)| ((*g).clone(), fixed, fixed))
+        .collect::<Vec<_>>();
+    for precision in [ReachPrecision::F32, ReachPrecision::F64] {
+        let gpu = ConeCuda::new(precision).unwrap();
+        let batch = gpu.prepare_batch(&jobs, op).unwrap();
+        assert!(batch[1].is_err());
+        assert_eq!(batch[0].as_ref().unwrap().x, batch[2].as_ref().unwrap().x);
+        unsafe {
+            let lib = dlopen(c"libcuda.so.1".as_ptr(), 2);
+            assert!(!lib.is_null());
+            macro_rules! call {
+ ($name:ident, ($($ty:ty),+), $($arg:expr),+) => {{
+ let name = concat!(stringify!($name), "\0");
+ let symbol = dlsym(lib, name.as_ptr().cast());
+ assert!(!symbol.is_null());
+ let function = std::mem::transmute::<Handle, unsafe extern "C" fn($($ty),+) -> i32>(symbol);
+ assert_eq!(function($($arg),+), 0, stringify!($name));
+ }};
+ }
+            let mut ctx = null_mut();
+            let mut stream = null_mut();
+            call!(cuDevicePrimaryCtxRetain, (*mut Handle, i32), &mut ctx, 0);
+            call!(cuCtxPushCurrent_v2, (Handle), ctx);
+            call!(cuStreamCreate, (*mut Handle, u32), &mut stream, 1);
+            let gpu = ConeCuda::for_stream(precision, stream, 0).unwrap();
+            for barrier in [true, false] {
+                let (layout, mut data) = if barrier {
+                    let (a, b, _) = ConeCuda::pack_barrier(&jobs, op).unwrap();
+                    (a, b)
+                } else {
+                    ConeCuda::pack_reachability(&rows).unwrap()
+                };
+                let [_, _, stride, width] = layout.dimensions();
+                data[stride as usize + 7] = f64::NAN;
+                let offset = data.len() * 8;
+                let width = width as usize;
+                data.resize(data.len() + 3 * width, f64::NAN);
+                let bytes = data.len() * 8;
+                let mut base = 0usize;
+                call!(cuMemAlloc_v2, (*mut usize, usize), &mut base, bytes);
+                call!(
+                    cuMemcpyHtoD_v2,
+                    (usize, *const c_void, usize),
+                    base,
+                    data.as_ptr().cast(),
+                    bytes
+                );
+                call!(cuStreamSynchronize, (Handle), null_mut());
+                gpu.launch(stream, base, base + offset, layout, barrier)
+                    .unwrap();
+                call!(cuStreamSynchronize, (Handle), stream);
+                call!(
+                    cuMemcpyDtoH_v2,
+                    (*mut c_void, usize, usize),
+                    data.as_mut_ptr().cast(),
+                    base,
+                    bytes
+                );
+                call!(cuMemFree_v2, (usize), base);
+                let out = match precision {
+                    ReachPrecision::F64 => data[offset / 8..].to_vec(),
+                    ReachPrecision::F32 => std::slice::from_raw_parts(
+                        data.as_ptr().add(offset / 8).cast::<f32>(),
+                        3 * width,
+                    )
+                    .iter()
+                    .map(|a| *a as f64)
+                    .collect(),
+                };
+                assert_eq!(out[0], 0., "barrier={barrier} {out:?}");
+                assert_eq!(out[width], 4.);
+                assert!(out[width + 1..2 * width].iter().all(|a| *a == 0.));
+                assert_eq!(out[..width], out[2 * width..]);
+                assert!(out.iter().all(|a| !a.is_nan()));
+            }
+            call!(cuStreamDestroy_v2, (Handle), stream);
+            call!(cuCtxPopCurrent_v2, (*mut Handle), &mut ctx);
+            call!(cuDevicePrimaryCtxRelease_v2, (i32), 0);
+            dlclose(lib);
+        }
+    }
+}
+
+#[test]
+fn scaling_and_stops() {
+    for e in [-700, 0, 700] {
+        let m = 2f64.powi(e);
+        let mut g = ConeGrid::new(&[0., 0.5, 1.]).unwrap();
+        for i in 0..2 {
+            g.add(
+                i,
+                Right,
+                ConeRow {
+                    a: 0.,
+                    b: 0.,
+                    rhs: m,
+                    p: vec![[m, 0., 0.]],
+                },
+            )
+            .unwrap();
+        }
+        let stop = Interval::new(0., 0.).unwrap();
+        let r = g.reachability(stop, stop).unwrap();
+        assert_eq!(r.status, ConeStatus::Ok);
+        assert_eq!(r.x, [0., 1., 0.]);
+        let p = g.prepare(0., 0., Options::default()).unwrap();
+        assert!(p.x[1] > 0.99 && p.x[1] < 1.);
+        let mut w = vec![0.; 6];
+        w[5] = 1.;
+        let v = p.vjp(&w).unwrap();
+        assert_eq!(v[..2], [0., 0.]);
+        assert!(v[4] * m < 0.);
+    }
+}
+
+#[test]
+fn affine_offset_and_terminal() {
+    let mut g = ConeGrid::new(&[0., 0.5]).unwrap();
+    g.add(
+        0,
+        Left,
+        ConeRow {
+            a: 1.,
+            b: 0.,
+            rhs: 2.,
+            p: vec![[0., 0., 0.5]],
+        },
+    )
+    .unwrap();
+    g.add(
+        1,
+        Left,
+        ConeRow {
+            a: 0.,
+            b: 0.,
+            rhs: 3.,
+            p: vec![[0., 1., 0.]],
+        },
+    )
+    .unwrap();
+    let r = g
+        .reachability(
+            Interval::new(0., 0.).unwrap(),
+            Interval::new(0., 4.).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(r.status, ConeStatus::Ok);
+    assert_eq!(r.x, [0., 1.5]);
+    assert_eq!(r.reachable[1].unwrap().hi, 1.5);
+}

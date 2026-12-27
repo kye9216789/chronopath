@@ -1,0 +1,558 @@
+pub use crate::barrier::socp::PreparedCone;
+pub use crate::reachability::{Interval, Status as ConeStatus};
+use crate::{
+    Error,
+    grid::{Endpoint, ReachGrid, q},
+    interior::PhaseFailure,
+    physical::{Bounds, Row},
+};
+
+#[derive(Clone, Debug)]
+pub struct ConeRow {
+    pub a: f64,
+    pub b: f64,
+    pub rhs: f64,
+    pub p: Vec<[f64; 3]>,
+}
+
+impl ConeRow {
+    pub(crate) fn normalize(&mut self) -> f64 {
+        let peak = [self.a, self.b, self.rhs]
+            .iter()
+            .chain(self.p.iter().flatten())
+            .fold(0f64, |a, b| a.max(b.abs()));
+        if peak == 0. {
+            return 1.;
+        }
+        let exponent = ((peak.to_bits() >> 52) as i32 - 1023).clamp(-1022, 1022);
+        let scale = f64::from_bits(((1023 - exponent) as u64) << 52);
+        if [self.a, self.b, self.rhs]
+            .iter()
+            .chain(self.p.iter().flatten())
+            .any(|&a| a != 0. && !(a * scale).is_normal())
+        {
+            return 1.;
+        }
+        self.a *= scale;
+        self.b *= scale;
+        self.rhs *= scale;
+        for a in self.p.iter_mut().flatten() {
+            *a *= scale
+        }
+        scale
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConeGrid {
+    pub(crate) spans: Vec<f64>,
+    pub(crate) stages: Vec<Vec<(Endpoint, ConeRow)>>,
+    pub(crate) linear: Vec<Vec<(Endpoint, Row)>>,
+}
+
+#[derive(Debug)]
+pub struct ConeReachability {
+    pub feasible: Vec<Option<Interval>>,
+    pub controllable: Vec<Option<Interval>>,
+    pub reachable: Vec<Option<Interval>>,
+    pub x: Vec<f64>,
+    pub u: Vec<f64>,
+    pub seconds: Option<f64>,
+    pub status: ConeStatus,
+    pub escalated: bool,
+}
+
+const POS: Interval = Interval {
+    lo: 0.,
+    hi: f64::INFINITY,
+};
+const ALL: Interval = Interval {
+    lo: f64::NEG_INFINITY,
+    hi: f64::INFINITY,
+};
+fn intersect(a: Interval, b: Interval) -> Option<Interval> {
+    let lo = a.lo.max(b.lo);
+    let hi = a.hi.min(b.hi);
+    (lo <= hi).then_some(Interval { lo, hi })
+}
+fn middle(r: Interval) -> f64 {
+    if r.hi.is_infinite() {
+        r.lo + r.lo.abs().max(1.)
+    } else {
+        r.lo.midpoint(r.hi)
+    }
+}
+
+impl ConeGrid {
+    pub fn new(nodes: &[f64]) -> Result<Self, Error> {
+        let g = ReachGrid::new(nodes)?;
+        Ok(Self {
+            spans: g.spans,
+            stages: vec![vec![]; nodes.len()],
+            linear: vec![vec![]; nodes.len()],
+        })
+    }
+    pub fn nodes(&self) -> usize {
+        self.stages.len()
+    }
+    pub fn add(&mut self, i: usize, at: Endpoint, r: ConeRow) -> Result<(), Error> {
+        if i >= self.nodes()
+            || r.p.is_empty()
+            || ![r.a, r.b, r.rhs]
+                .iter()
+                .chain(r.p.iter().flatten())
+                .all(|v| v.is_finite())
+            || (i == self.spans.len() && (r.a != 0. || r.p.iter().any(|v| v[0] != 0.)))
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.stages[i].push((at, r));
+        Ok(())
+    }
+    pub fn add_linear(&mut self, i: usize, at: Endpoint, r: Row) -> Result<(), Error> {
+        Bounds::new(r.bounds.lower, r.bounds.upper)?;
+        if i >= self.nodes()
+            || !r.a.is_finite()
+            || !r.b.is_finite()
+            || (i == self.spans.len() && r.a != 0.)
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.linear[i].push((at, r));
+        Ok(())
+    }
+    pub(crate) fn faces(&self, i: usize) -> impl Iterator<Item = (Endpoint, ConeRow)> + '_ {
+        self.linear[i]
+            .iter()
+            .flat_map(|&(at, r)| {
+                [
+                    (
+                        at,
+                        ConeRow {
+                            a: -r.a,
+                            b: -r.b,
+                            rhs: -r.bounds.lower,
+                            p: vec![],
+                        },
+                    ),
+                    (
+                        at,
+                        ConeRow {
+                            a: r.a,
+                            b: r.b,
+                            rhs: r.bounds.upper,
+                            p: vec![],
+                        },
+                    ),
+                ]
+            })
+            .chain(self.stages[i].iter().cloned())
+    }
+    pub(crate) fn certify(&self, i: usize, x: f64, y: f64, strict: bool) -> bool {
+        let span = self.spans.get(i).copied().unwrap_or(1.);
+        let u = (y - x) / span;
+        if !x.is_finite() || !y.is_finite() || !u.is_finite() || x < 0. || y < 0. {
+            return false;
+        }
+        self.faces(i).all(|(at, r)| {
+            let v = q(if i == self.spans.len() || matches!(at, Endpoint::Left) {
+                x
+            } else {
+                y
+            });
+            [q(u), (q(y) - q(x)) / q(span)].into_iter().all(|u| {
+                let t = q(r.rhs) - q(r.a) * &u - q(r.b) * &v;
+                let w = &t * &t
+                    - r.p
+                        .iter()
+                        .map(|p| {
+                            let z = q(p[0]) * &u + q(p[1]) * &v + q(p[2]);
+                            &z * &z
+                        })
+                        .sum::<num_rational::BigRational>();
+                if strict {
+                    t > q(0.) && w > q(0.)
+                } else {
+                    t >= q(0.) && w >= q(0.)
+                }
+            })
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Face {
+    t: [f64; 3],
+    z: Vec<[f64; 3]>,
+}
+fn norm(v: impl Iterator<Item = f64>) -> f64 {
+    v.fold(0., f64::hypot)
+}
+impl Face {
+    fn new(mut r: ConeRow, at: Endpoint, span: Option<f64>, rev: bool) -> Self {
+        r.normalize();
+        let transform = |[a, b, p]: [f64; 3]| {
+            let d = a / span.unwrap_or(1.);
+            let mut c = if span.is_none() || matches!(at, Endpoint::Left) {
+                [b - d, d, p]
+            } else {
+                [-d, b + d, p]
+            };
+            if rev {
+                c.swap(0, 1)
+            }
+            c
+        };
+        Self {
+            t: transform([-r.a, -r.b, r.rhs]),
+            z: r.p.into_iter().map(transform).collect(),
+        }
+    }
+    fn domain(&self) -> Option<Self> {
+        let [a, h, c] = self.t;
+        let d = norm(self.z.iter().map(|v| v[1]));
+        if h.abs() > d {
+            return None;
+        }
+        if d == 0. {
+            return Some(self.clone());
+        }
+        let k = h / d;
+        let dot = |j: usize| self.z.iter().map(|v| v[j] * (v[1] / d)).sum::<f64>();
+        let (b, p) = (dot(0), dot(2));
+        let s = ((1. - k) * (1. + k)).sqrt();
+        Some(Self {
+            t: [a - k * b, 0., c - k * p],
+            z: self
+                .z
+                .iter()
+                .map(|v| [s * (v[0] - b * (v[1] / d)), 0., s * (v[2] - p * (v[1] / d))])
+                .collect(),
+        })
+    }
+    fn restrict(&self, x: f64, r: &mut Interval) {
+        let [a, h, c] = self.t;
+        let t = a.mul_add(x, c);
+        let z = |v: &[f64; 3]| v[0].mul_add(x, v[2]);
+        let d = norm(self.z.iter().map(|v| v[1]));
+        let n = norm(self.z.iter().map(z));
+        if h == 0. && d == 0. {
+            if t < n {
+                r.hi = f64::NEG_INFINITY;
+                r.lo = f64::INFINITY
+            }
+            return;
+        }
+        if d == 0. {
+            if h > 0. {
+                r.lo = r.lo.max((n - t) / h)
+            } else {
+                r.hi = r.hi.min((n - t) / h)
+            }
+            return;
+        }
+        let aa = (d - h.abs()) * (d + h.abs());
+        let bb = self.z.iter().map(|v| z(v) * v[1]).sum::<f64>() - t * h;
+        let cc = (n - t.abs()) * (n + t.abs());
+        let parallel = self.z.iter().map(|v| z(v) * (v[1] / d)).sum::<f64>();
+        let perp = norm(self.z.iter().map(|v| (-parallel).mul_add(v[1] / d, z(v))));
+        let axial = d.mul_add(t, -h * parallel);
+        let radial = aa.abs().sqrt() * perp;
+        let det_root = if aa > 0. {
+            if axial < radial {
+                r.lo = f64::INFINITY;
+                r.hi = f64::NEG_INFINITY;
+                return;
+            }
+            ((axial - radial) * (axial + radial)).sqrt()
+        } else {
+            axial.hypot(radial)
+        };
+        if aa == 0. {
+            if bb * h >= 0. && (bb != 0. || cc > 0.) {
+                r.lo = f64::INFINITY;
+                r.hi = f64::NEG_INFINITY;
+                return;
+            }
+            let bound = if bb == 0. { -t / h } else { -0.5 * cc / bb };
+            if h > 0. {
+                r.lo = r.lo.max(bound)
+            } else {
+                r.hi = r.hi.min(bound)
+            }
+            return;
+        }
+        let v = -bb - det_root.copysign(bb);
+        let (l, u) = if det_root == 0. {
+            (-bb / aa, -bb / aa)
+        } else if v == 0. {
+            (0., 0.)
+        } else {
+            let (p, q) = (v / aa, cc / v);
+            (p.min(q), p.max(q))
+        };
+        if aa > 0. || h > 0. {
+            r.lo = r.lo.max(if aa > 0. { l } else { u })
+        }
+        if aa > 0. || h < 0. {
+            r.hi = r.hi.min(if aa > 0. { u } else { l })
+        }
+    }
+}
+
+struct Stage(Vec<Face>);
+impl Stage {
+    fn slice(&self, x: f64, mut r: Interval) -> Interval {
+        for f in &self.0 {
+            f.restrict(x, &mut r)
+        }
+        r
+    }
+    fn project(&self, mut domain: Interval, other: Interval) -> Option<Interval> {
+        if other.lo == other.hi {
+            for mut f in self.0.iter().cloned() {
+                f.t.swap(0, 1);
+                for v in &mut f.z {
+                    v.swap(0, 1)
+                }
+                f.restrict(other.lo, &mut domain);
+            }
+            return intersect(domain, POS);
+        }
+        for mut f in self.0.iter().filter_map(Face::domain) {
+            f.t.swap(0, 1);
+            for v in &mut f.z {
+                v.swap(0, 1)
+            }
+            f.restrict(0., &mut domain)
+        }
+        if domain.lo > domain.hi || !domain.lo.is_finite() {
+            return None;
+        }
+        let gap = |x| {
+            let s = self.slice(x, other);
+            s.hi - s.lo
+        };
+        let mut l = domain.lo;
+        let mut h = domain.hi;
+        if h.is_infinite() {
+            h = l + l.abs().max(1.);
+            let mut prev = l;
+            while h.is_finite() && gap(h) > gap(prev) && gap(h) < 0. {
+                prev = h;
+                h *= 2.
+            }
+            if !h.is_finite() {
+                return None;
+            }
+        }
+        let mut w = l;
+        if gap(w) < 0. {
+            if gap(h) >= 0. {
+                w = h
+            } else {
+                for _ in 0..2048 {
+                    let m = l.midpoint(h);
+                    let a = l.midpoint(m);
+                    let b = m.midpoint(h);
+                    if gap(m) >= 0. {
+                        w = m;
+                        break;
+                    }
+                    if a == l && b == h {
+                        break;
+                    }
+                    if gap(a) > gap(b) {
+                        h = b
+                    } else if gap(a) < gap(b) {
+                        l = a
+                    } else {
+                        l = a;
+                        h = b
+                    }
+                }
+            }
+        }
+        if gap(w).is_nan() || gap(w) < 0. {
+            return None;
+        }
+        let edge = |mut a: f64, mut b: f64| {
+            if gap(b) >= 0. {
+                return b;
+            }
+            loop {
+                let m = a.midpoint(b);
+                if m == a || m == b {
+                    return a;
+                }
+                if gap(m) >= 0. { a = m } else { b = m }
+            }
+        };
+        let mut upper = domain.hi;
+        if upper.is_infinite() {
+            let recession = Stage(
+                self.0
+                    .iter()
+                    .cloned()
+                    .map(|mut f| {
+                        f.t[2] = 0.;
+                        for v in &mut f.z {
+                            v[2] = 0.
+                        }
+                        f
+                    })
+                    .collect(),
+            );
+            let dr = recession.slice(
+                1.,
+                Interval {
+                    lo: if other.lo.is_finite() { 0. } else { other.lo },
+                    hi: if other.hi.is_finite() { 0. } else { other.hi },
+                },
+            );
+            if dr.lo > dr.hi {
+                upper = w + w.abs().max(1.);
+                while upper.is_finite() && gap(upper) >= 0. {
+                    upper *= 2.
+                }
+            }
+        }
+        Some(Interval {
+            lo: edge(w, domain.lo),
+            hi: if upper.is_infinite() {
+                upper
+            } else {
+                edge(w, upper)
+            },
+        })
+    }
+}
+
+impl ConeGrid {
+    fn stage(&self, i: usize, rev: bool) -> Stage {
+        Stage(
+            self.faces(i)
+                .map(|(at, r)| Face::new(r, at, self.spans.get(i).copied(), rev))
+                .collect(),
+        )
+    }
+    pub fn reachability(&self, start: Interval, end: Interval) -> Result<ConeReachability, Error> {
+        Interval::new(start.lo, start.hi)?;
+        Interval::new(end.lo, end.hi)?;
+        let n = self.spans.len();
+        let feasible: Vec<_> = (0..=n)
+            .map(|i| self.stage(i, false).project(POS, ALL))
+            .collect();
+        let mut k = vec![None; n + 1];
+        let mut l = k.clone();
+        k[n] = feasible[n].and_then(|r| intersect(r, end));
+        l[0] = feasible[0].and_then(|r| intersect(r, start));
+        for i in (0..n).rev() {
+            k[i] = k[i + 1].and_then(|r| self.stage(i, false).project(POS, r))
+        }
+        for i in 0..n {
+            l[i + 1] = l[i].and_then(|r| self.stage(i, true).project(feasible[i + 1]?, r))
+        }
+        let mut out = ConeReachability {
+            feasible,
+            controllable: k,
+            reachable: l,
+            x: vec![],
+            u: vec![],
+            seconds: None,
+            status: ConeStatus::Infeasible,
+            escalated: false,
+        };
+        let Some(initial) = out.controllable[0].and_then(|r| intersect(r, start)) else {
+            return Ok(out);
+        };
+        let mut x = initial.hi;
+        if start.lo != start.hi && x.is_finite() && n == 1 && end.lo == end.hi {
+            for _ in 0..64 {
+                if self.certify(0, x, end.lo, false) || x <= initial.lo {
+                    break;
+                }
+                x = x.next_down().max(initial.lo)
+            }
+        }
+        let mut xs = vec![x];
+        let mut us = vec![];
+        let mut time = 0.;
+        out.status = ConeStatus::UnresolvedPredicate;
+        for (i, &span) in self.spans.iter().enumerate() {
+            if !x.is_finite() {
+                out.status = ConeStatus::Unbounded;
+                return Ok(out);
+            }
+            let next = out.controllable[i + 1].ok_or(Error::Numerical)?;
+            let r = self.stage(i, false).slice(x, next);
+            let mut y = r.hi.min(next.hi);
+            if y == f64::INFINITY {
+                out.status = ConeStatus::Unbounded;
+                return Ok(out);
+            }
+            let valid = |y| {
+                self.certify(i, x, y, false)
+                    && if i + 1 == n {
+                        self.certify(n, y, y, false)
+                    } else {
+                        let future = out.controllable[i + 2].unwrap();
+                        future.lo != future.hi || self.certify(i + 1, y, future.lo, false)
+                    }
+            };
+            for _ in 0..64 {
+                if y < next.lo || valid(y) {
+                    break;
+                }
+                y = y.next_down()
+            }
+            if y < next.lo || !valid(y) {
+                return Ok(out);
+            }
+            if x + y == 0. {
+                out.status = ConeStatus::GreedyStop;
+                return Ok(out);
+            }
+            time += span / (x.sqrt() + y.sqrt());
+            xs.push(y);
+            us.push((y - x) / span);
+            x = y;
+        }
+        out.status = ConeStatus::Ok;
+        out.x = xs;
+        out.u = us;
+        out.seconds = Some(crate::finite(time)?);
+        Ok(out)
+    }
+    pub fn phase_one(&self, start: f64, end: f64) -> Result<Vec<f64>, PhaseFailure> {
+        let fixed = |x| Interval { lo: x, hi: x };
+        let r = self
+            .reachability(fixed(start), fixed(end))
+            .map_err(|_| PhaseFailure::Unresolved)?;
+        if r.status == ConeStatus::Infeasible {
+            return Err(PhaseFailure::Infeasible);
+        }
+        let n = self.spans.len();
+        let mut xs = vec![start];
+        for i in 0..n {
+            let next = r.controllable[i + 1].ok_or(PhaseFailure::Unresolved)?;
+            let range = self.stage(i, false).slice(xs[i], next);
+            if range.lo > range.hi {
+                return Err(PhaseFailure::Unresolved);
+            }
+            let y = middle(range);
+            if !self.certify(i, xs[i], y, true) || i + 1 < n && y <= 0. {
+                return Err(if self.certify(i, xs[i], y, false) {
+                    PhaseFailure::BoundaryOnly
+                } else {
+                    PhaseFailure::Unresolved
+                });
+            }
+            xs.push(y)
+        }
+        if !self.certify(n, end, end, true) {
+            return Err(PhaseFailure::BoundaryOnly);
+        }
+        Ok(xs)
+    }
+}

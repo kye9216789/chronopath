@@ -835,3 +835,4 @@ mod cost_tests {
         assert_eq!(solved.solution().objective, 0.);
     }
 }
+pub(crate) mod socp;
