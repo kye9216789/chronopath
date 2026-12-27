@@ -1,3 +1,5 @@
+from fractions import Fraction
+
 import chronopath as cp
 import chronopath.toppra as ta
 import numpy as np
@@ -505,3 +507,124 @@ def test_terminal_quadratic_witnesses():
     assert _certify_terminal_u(0, [], [lower, upper]) is None
     for rhs, expected in [(np.nextafter(2.0, 0), False), (np.nextafter(2.0, 3), True)]:
         assert _certify_terminal_u(0, [], [lower, (0, 0, rhs, upper[3])]) is expected
+
+
+class TerminalRows(c.ConicConstraint):
+    def __init__(self, rows, lower=0.0):
+        self.rows = rows
+        self.lower = lower
+
+    def compute_constraint_params(self, path, grid):
+        a = np.zeros((len(grid), len(self.rows)))
+        b = np.zeros_like(a)
+        k = np.full_like(a, -10.0)
+        matrix = np.zeros((*a.shape, 3, 3))
+        for j, (u, x, rhs, norm) in enumerate(self.rows):
+            a[-1, j], b[-1, j], k[-1, j], matrix[-1, j] = u, x, -rhs, norm
+        bounds = np.tile([0.0, np.inf], (len(grid), 1))
+        bounds[-1, 0] = self.lower
+        return a, b, k, matrix, None, bounds
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(
+    "shift,scale,lower,end",
+    [
+        (0.75, 2**52, 0, 19 / 16),
+        (0.75, 2**52, 1.25, 19 / 16),
+        (-0.5, 2**53, 0, 17 / 16),
+        (-0.5, 2**53, 1.125, 17 / 16),
+    ],
+)
+def test_shifted_terminal_projection(backend, shift, scale, lower, end):
+    norm = [[scale, 0, 0], [0, 1, 0], [-scale, 0, 0]]
+    terminal = TerminalRows([(shift * scale, 0, 1 + shift * scale, norm)], lower)
+    constraints = [VEL, c.JointAccelerationConstraint([4.0]), terminal]
+    grid = GRID[::2]
+    solver = TOPPRA(constraints, PATH, grid, backend=backend)
+    lo, hi = solver.compute_feasible_sets()[-1]
+    assert lo == lower
+    dtype = np.float32 if backend == "cuda32" else np.float64
+    above = np.nextafter(dtype(hi), dtype(np.inf))
+    factor = 1 - Fraction(shift) ** 2
+    assert Fraction(hi) ** 2 * factor <= 1 < Fraction(float(above)) ** 2 * factor
+    np.testing.assert_array_equal(
+        solver.compute_controllable_sets(end, end)[-1], [end**2] * 2
+    )
+    np.testing.assert_array_equal(solver.compute_reachable_sets(0, 0)[-1], [lo, hi])
+    for mu in (0, 1e-3):
+        result = cp.retime(
+            PATH, constraints, gridpoints=grid, backend=backend, mu=mu, v_end=end
+        )
+        assert result.status == "Ok"
+        if not mu:
+            np.testing.assert_array_equal(result.diagnostics.X[-1], [lo, hi])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_terminal_recession_and_finite_dtype_cap(backend):
+    norm = [[1, 1, 0], [0, 0, 0], [0, 0, 0]]
+    terminal = TerminalRows([(1.2, 0, 1e-20, norm), (1, 1e-18, 0, 0)])
+    solver = TOPPRA([terminal], PATH, GRID, backend=backend)
+    interval = solver.compute_feasible_sets()[-1]
+    assert interval[0] == 0
+    assert interval[1] == pytest.approx(1e-2 / (np.sqrt(2) - 1.2), rel=1e-7)
+    assert np.isnan(solver.compute_controllable_sets(1, 2)[-1]).all()
+    np.testing.assert_array_equal(solver.compute_reachable_sets(0, 0)[-1], interval)
+    cap = TerminalRows([(0, 1, 1e40, 0)])
+    with np.errstate(over="raise"):
+        upper = TOPPRA([cap], PATH, GRID, backend=backend).compute_feasible_sets()[
+            -1, 1
+        ]
+    assert upper == (np.finfo(np.float32).max if backend == "cuda32" else 1e40)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_unbounded_terminal_lower_rounding(backend):
+    acc = c.JointAccelerationConstraint([4.0])
+    limits = np.full(len(GRID), 10.0)
+    for rhs in (0.0, -1.3):
+        limits[-1] = rhs
+        base = c.LinearConstraint([0.0], [-1.0], [0.0], [[1.0]], limits)
+        constraints = (
+            [acc, c.RobustLinearConstraint(base, [0, 0.5, 1], 0)]
+            if rhs == 0
+            else [base, c.RobustLinearConstraint(acc, [0, 0, 0], 0)]
+        )
+        solver = TOPPRA(constraints, PATH, GRID, backend=backend)
+        lo, hi = solver.compute_feasible_sets()[-1]
+        dtype = np.float32 if backend == "cuda32" else np.float64
+        below = np.nextafter(dtype(lo), dtype(0))
+        threshold = Fraction(4, 3) if rhs == 0 else Fraction(rhs) ** 2
+        assert Fraction(float(below)) ** 2 < threshold <= Fraction(lo) ** 2
+        assert hi == np.inf
+        assert solver.compute_trajectory(2, 2) is not None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_terminal_retime_precision_and_scaled_linear_rows(backend):
+    mixed = TerminalRows(
+        [
+            (0, 0, 1, np.diag([1, 0, 1])),
+            (1e18, 1, 1.8, 0),
+            (1e18, -1, -1.5, 0),
+        ]
+    )
+    cap = TerminalRows([(0, 0, 3, np.diag([0, 1, 2]))])
+    for terminal, end in [(mixed, np.sqrt(1.6)), (cap, 0)]:
+        constraints = [VEL, c.JointAccelerationConstraint([4.0]), terminal]
+        interval = TOPPRA(
+            constraints, PATH, GRID, backend=backend
+        ).compute_feasible_sets()[-1]
+        if terminal is mixed:
+            np.testing.assert_allclose(interval, [1.5, 1.8])
+        else:
+            assert Fraction(interval[1]) ** 2 <= 5
+            assert interval[1] == pytest.approx(np.sqrt(5))
+        for mu in (0, 1e-3):
+            result = cp.retime(
+                PATH, constraints, gridpoints=GRID, backend=backend, mu=mu, v_end=end
+            )
+            assert result.status == "Ok"
+            if not mu:
+                np.testing.assert_array_equal(result.diagnostics.X[-1], interval)

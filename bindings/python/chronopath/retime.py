@@ -410,7 +410,10 @@ def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, retur
         )
 
     try:
-        rows = cone_rows(path, constraints, grid, fixed=fixed, endpoint=end**2)
+        rows = cone_rows(
+            path, constraints, grid, fixed=fixed, endpoint=end**2,
+            dtype=np.float32 if backend == "cuda32" else float,
+        )
     except ArithmeticError as error:
         return failure(RetimeStatus.UnresolvedPredicate, str(error))
     if rows is None:

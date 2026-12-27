@@ -107,33 +107,99 @@ def _linear_projection(rows):
     return bounds
 
 
-def _certified_projection(projection, linear, cones, dtype):
-    lo, hi = map(dtype, projection)
-    if lo > hi:
-        return None
+def _recession(linear, cones):
+    homogeneous = [
+        (a, b, -inf if lo == -inf else 0, inf if hi == inf else 0)
+        for a, b, lo, hi in linear
+    ]
+    directions = [
+        (a, b, 0, [(u, v, 0) for u, v, _ in matrix])
+        for a, b, _, matrix in cones
+    ]
+    return _certify_terminal_u(1, homogeneous, directions)
+
+
+def _anchor_probes(lo, hi, unbounded, dtype):
+    if unbounded:
+        while lo < hi:
+            lo = float(dtype(min(hi, lo + max(lo, 1.0))))
+            yield lo
+    else:
+        subdivisions = 16
+        for i in range(1, subdivisions):
+            yield float(dtype(lo + (hi - lo) * (i / subdivisions)))
+
+
+def _certified_projection(projection, linear, cones, dtype, hints):
+    outer_lo, outer_hi = projection
+    maximum = float(np.finfo(dtype).max)
+    if outer_lo > maximum:
+        raise ArithmeticError("terminal speed exceeds representable range")
+    lo = float(dtype(outer_lo))
+    hi = float(dtype(min(outer_hi, maximum)))
+    scalar = np.dtype(dtype).type
 
     def certified(value):
-        return _certify_terminal_u(float(value), linear, cones)
+        result = _certify_terminal_u(value, linear, cones)
+        if result is None:
+            raise ArithmeticError("unresolved terminal acceleration")
+        return result
 
-    mid = dtype(lo / 2 + hi / 2) if isfinite(hi) else max(lo, dtype(1))
-    anchor = next((v for v in (mid, lo, hi) if isfinite(v) and certified(v)), None)
-    if anchor is None:
-        raise ArithmeticError("unresolved terminal projection")
+    def adjacent(x, toward):
+        return float(np.nextafter(scalar(x), scalar(toward)))
 
-    def inward(edge):
-        if not isfinite(edge) or certified(edge):
+    def seeds():
+        yield from hints
+        yield lo
+        yield adjacent(lo, hi)
+        if outer_hi != inf:
+            yield hi
+            yield adjacent(hi, lo)
+            yield lo / 2 + hi / 2
+
+    points = {float(dtype(max(0.0, x))) for x in seeds() if isfinite(x) and lo <= x <= hi}
+    inside = [x for x in points if certified(x)]
+    if not inside:
+        independent = [row for row in linear if not row[1]]
+        constant = [row for row in cones if not row[1] and not row[3][:, 1].any()]
+        if _certify_terminal_u(0, independent, constant) is False:
+            return None
+        for x in _anchor_probes(lo, hi, outer_hi == inf, dtype):
+            if certified(x):
+                inside.append(x)
+                break
+        else:
+            raise ArithmeticError("unresolved terminal projection")
+
+    def boundary(x, edge):
+        unsigned = np.uint32 if dtype == np.float32 else np.uint64
+        if x == edge or certified(edge):
             return edge
-        adjacent = np.nextafter(edge, anchor)
-        if certified(adjacent):
-            return adjacent
-        inside = anchor
-        while True:
-            candidate = dtype(edge / 2 + inside / 2)
-            if candidate == edge or candidate == inside:
-                return inside
-            if certified(candidate):
-                inside = candidate
+        neighbor = adjacent(edge, x)
+        if certified(neighbor):
+            return neighbor
+        outside = adjacent(x, edge)
+        while certified(outside):
+            x = outside
+            if edge > x:
+                outside = float(dtype(min(edge, x + max(x, 1.0))))
             else:
-                edge = candidate
+                outside = float(dtype(max(edge, x / 2)))
+        good = int(scalar(x).view(unsigned))
+        bad = int(scalar(outside).view(unsigned))
+        while abs(good - bad) > 1:
+            mid = (good + bad) // 2
+            if certified(float(unsigned(mid).view(scalar))):
+                good = mid
+            else:
+                bad = mid
+        return float(unsigned(good).view(scalar))
 
-    return float(inward(lo)), float(inward(hi))
+    lower = boundary(min(inside), lo)
+    if outer_hi == inf:
+        unbounded = _recession(linear, cones)
+        if unbounded is None:
+            raise ArithmeticError("unresolved terminal recession")
+        if unbounded:
+            return lower, inf
+    return lower, boundary(max(inside), hi)

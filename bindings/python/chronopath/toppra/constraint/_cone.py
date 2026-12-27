@@ -64,24 +64,23 @@ def _project_terminal(rows, cones, dtype, endpoint):
         return None
     if lo == hi and _certify_terminal_u(lo, rows, cones) is False:
         return None
+    hints = [] if endpoint is None else [endpoint]
     if general and lo < hi:
         magnitude = max(max(abs(a), max(abs(p[:, 0]))) for a, _, _, p in general)
+        magnitude = max(magnitude, max((abs(row[0]) for row in reduced), default=0))
         span = ldexp(1.0, max(0, frexp(magnitude)[1] - 1))
         auxiliary = [(0, "left", *row) for row in general]
         linear = []
         for a, b, left, right in reduced:
             _append_linear(linear, auxiliary, 0, a, b, float(left), float(right))
-        candidate = solve_cone_reachability(
-            [0.0, span], linear, auxiliary, 0.0, 0.0
-        ).feasible[0]
-        if candidate is None:
-            if endpoint is None:
-                return None
-            candidate = (endpoint, endpoint)
-        lo, hi = max(lo, candidate[0]), min(hi, candidate[1])
-        if endpoint is not None:
-            lo, hi = min(lo, endpoint), max(hi, endpoint)
-    return _certified_projection((lo, hi), rows, cones, dtype)
+        for step in dict.fromkeys((1.0, span)):
+            candidate = solve_cone_reachability(
+                [0.0, step], linear, auxiliary, 0.0, 0.0
+            ).feasible[0]
+            if candidate is not None:
+                left, right = candidate
+                hints.extend((left, right, left / 2 + right / 2))
+    return _certified_projection((lo, hi), rows, cones, dtype, hints)
 
 
 def cone_rows(path, constraints, grid, *, fixed=None, endpoint=None, dtype=float):
