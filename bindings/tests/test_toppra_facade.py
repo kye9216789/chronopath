@@ -422,6 +422,105 @@ def test_empty_and_underflow_intervals():
         solver.compute_controllable_sets(0, 1e-300)
 
 
+@pytest.mark.parametrize("mode", ["const_accel", "spline"])
+@pytest.mark.parametrize("dtype", [np.float32, np.int64])
+@pytest.mark.parametrize("components", [None, 1, 2])
+def test_host_order_path_precision(mode, dtype, components):
+    class Line:
+        path_interval = (0, 1)
+
+        def __init__(self, output):
+            self.output = output
+
+        def __call__(self, s, order):
+            s = np.asarray(s, dtype=dtype)
+            value = s if order == 0 else np.full_like(s, 2 - order)
+            if components:
+                value = np.repeat(value[..., None], components, axis=-1)
+            return value.astype(self.output)
+
+    dof = components or 1
+    limits = [
+        pc.JointVelocityConstraint([2] * dof),
+        pc.JointAccelerationConstraint([1] * dof),
+    ]
+    grid = np.linspace(0, 1, 11)
+    expected = cp.retime(
+        Line(float), limits, gridpoints=grid, parametrizer=mode
+    ).trajectory
+    path = Line(dtype)
+    for curve in (
+        cp.retime(path, limits, gridpoints=grid, parametrizer=mode).trajectory,
+        ta.algorithm.TOPPRA(limits, path, grid, parametrizer=mode).compute_trajectory(),
+    ):
+        assert curve.dof == dof
+        for t in (0.25, np.array([0.0, 0.25, 1.0])):
+            for order in range(3):
+                np.testing.assert_allclose(curve(t, order), expected(t, order))
+            if mode == "spline":
+                np.testing.assert_allclose(
+                    curve.check(t)["path_deviation"],
+                    expected.check(t)["path_deviation"],
+                )
+        assert curve.waypoints[1].dtype == np.float64
+        np.testing.assert_array_equal(curve.waypoints[1], expected.waypoints[1])
+
+
+def test_scalar_path_coefficient():
+    class Line:
+        path_interval = (0, 1)
+        c = 1.0
+
+        def __call__(self, s, order=0):
+            s = np.asarray(s)
+            return self.c * (s if order == 0 else np.full_like(s, 2 - order))[..., None]
+
+    path = Line()
+    np.testing.assert_array_equal(
+        ta.propose_gridpoints(path), ta.propose_gridpoints(LINE)
+    )
+    for grid in (None, np.linspace(0, 1, 5)):
+        result = cp.retime(path, LIMITS, gridpoints=grid)
+        assert result.status == "Ok"
+        curve = ta.algorithm.TOPPRA(LIMITS, path, grid).compute_trajectory()
+        np.testing.assert_allclose([result.profile.T, curve.duration], 2.0)
+
+
+@pytest.mark.parametrize("end", [0.4, 0.0])
+def test_forward_enclosure_from_fixed_start(end):
+    reversal = ta.PiecewisePolynomialPath([0, 1], [[[-1.0]], [[1.0]], [[0.0]]])
+    linear = pc.LinearConstraint([1], [0], [0], [[1]], [1])
+    acceleration = pc.SecondOrderConstraint(
+        lambda q, v, a: a, lambda q: np.array([[1.0]]), lambda q: [1.0], 1
+    )
+    for path, row, n in (
+        (LINE, linear, 5),
+        (LINE, acceleration, 5),
+        (reversal, acceleration, 9),
+    ):
+        grid = np.linspace(0, 1, n)
+        result = cp.retime(
+            path, [row], gridpoints=grid, v_start=0.2, v_end=end, mu=0.01
+        )
+        assert result.status == "Ok", result.diagnostics
+        np.testing.assert_allclose(result.profile.sd[[0, -1]], [0.2, end])
+        u, x = result.profile.u, result.profile.x
+        qdd = path(grid[:-1], 1)[:, 0] * u + path(grid[:-1], 2)[:, 0] * x[:-1]
+        assert np.max(qdd) <= 1.0
+
+
+def test_bidirectional_enclosure_uses_tighter_node_caps():
+    from chronopath.retime import _enclose_sides
+
+    grid = np.linspace(0, 1, 5)
+    body = np.tile([[1.0, 0, -np.inf, 1], [-1.0, 0, -np.inf, 1]], (4, 1))
+    topology = [(i, False) for i in range(4) for _ in range(2)]
+    _enclose_sides(grid, topology, body, ["fixed"] + ["free"] * 3 + ["fixed"], 0.2, 0.4)
+    np.testing.assert_allclose(
+        body[:, 2], [-1.08, -2.16, -2.16, -4.16, -4.16, -2.64, -2.64, -1.32]
+    )
+
+
 @pytest.mark.parametrize("framework", FRAMEWORKS)
 def test_tensor_terminal_and_traced_grid(framework):
     backend = "cuda" if cp.has_cuda() else "cpu"

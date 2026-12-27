@@ -243,9 +243,10 @@ def verify_torques(
     return TorqueReplay(tau, ratios.max(0), feasible)
 
 
-def _finite_sides(spans, topology, params, stops):
+def _finite_sides(spans, topology, params, stops, caps=None):
     """Enclose missing sides using nonnegative x and endpoint reachability."""
-    caps = [0 if stop else None for stop in stops]
+    initial = {} if caps is None else caps
+    caps = [0 if stop else initial.get(i) for i, stop in enumerate(stops)]
     linear = []
     for (i, right), (a, b, lo, hi) in zip(topology, params):
         slope = Fraction(a) / Fraction(spans[i])

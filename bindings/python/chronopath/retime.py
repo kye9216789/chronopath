@@ -80,11 +80,20 @@ def _geometry(path):
     return path
 
 
+def _path_reference(path, fallback):
+    for name in ("ctrlpts", "c"):
+        value = getattr(path, name, None)
+        xp = _namespace(value)
+        if isinstance(value, xp.Tensor if xp.__name__ == "torch" else xp.ndarray):
+            return value
+    return fallback
+
+
 def _propose(path, **options):
     from .toppra.constraint import _like
 
     interval = np.array([float(v) for v in path.path_interval])
-    ref = getattr(path, "ctrlpts", getattr(path, "c", interval))
+    ref = _path_reference(path, interval)
 
     class HostPath:
         path_interval = interval
@@ -114,7 +123,7 @@ def _sample(path, grid):
     from .toppra.constraint import _like
     from .toppra.parametrizer import _check
 
-    ref = getattr(path, "ctrlpts", getattr(path, "c", grid))
+    ref = _path_reference(path, grid)
     s = _like(grid, ref) if _namespace(ref) is not np else grid
     _check(s[1:] > s[:-1], "grid collapsed in path precision")
     jets = trajectory._path_jets(path, s)
@@ -257,19 +266,8 @@ def _enclose_sides(grid, topology, body, kinds, start, end):
     from .dynamics import _finite_sides
 
     stops = [kind == "stop" for kind in kinds]
-    spans = 2 * np.diff(grid)
-    if stops[0] and stops[-1]:
-        _finite_sides(spans, topology, body, stops)
-        return
-    caps = [[0.0, 1.0, 0.0, float(v) ** 2] for v in (start, end)]
-    rows = np.vstack((caps[0], body, caps[1]))
-    _finite_sides(
-        spans,
-        ((0, False), *topology, (len(grid) - 2, True)),
-        rows,
-        stops,
-    )
-    body[:] = rows[1:-1]
+    caps = {0: Fraction(float(start) ** 2), len(grid) - 1: Fraction(float(end) ** 2)}
+    _finite_sides(2 * np.diff(grid), topology, body, stops, caps=caps)
 
 
 def _smooth(path, constraints, grid, start, end, mu, backend):

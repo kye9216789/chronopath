@@ -49,7 +49,7 @@ class ParametrizeConstAccel(AbstractGeometricPath):
 
     @property
     def waypoints(self):
-        return self.times, self.path(self.s, 0)
+        return self.times, trajectory._order_value(self.path, self.s, 0)
 
     def ts_sample(self, dt_or_n):
         if isinstance(dt_or_n, Integral):
@@ -106,7 +106,7 @@ class ParametrizeSpline(ParametrizeConstAccel):
     def __init__(self, path, gridpoints, velocities, *, packed=None):
         super().__init__(path, gridpoints, velocities, packed=packed)
         _, values = self.waypoints
-        tangent = path(self.s, 1)
+        tangent = trajectory._order_value(path, self.s, 1)
         first, last = tangent[0], tangent[-1]
         self.spline = _clamped(
             self.times, values, first * velocities[0], last * velocities[-1]

@@ -1,5 +1,7 @@
 from typing import Any, NamedTuple
 
+import numpy as np
+
 from . import clock
 from .nurbs import DynamicNurbsPath
 from .paths import PiecewisePolynomial
@@ -40,6 +42,13 @@ def solve_with_status(spec, params):
     return y, xp.isfinite(y).all(-1)
 
 
+def _order_value(path, query, order):
+    value = path(query, order)
+    if isinstance(query, np.ndarray) and isinstance(value, (np.ndarray, np.generic)):
+        return np.asarray(value, dtype=query.dtype)
+    return value
+
+
 def _path_jets(path, query):
     if hasattr(path, "jets"):
         return path.jets(query, 2)
@@ -51,7 +60,7 @@ def _path_jets(path, query):
         signature(path).bind(query, 0)
     except (TypeError, ValueError):
         return path(query)
-    return tuple(path(query, order) for order in range(3))
+    return tuple(_order_value(path, query, order) for order in range(3))
 
 
 def evaluate(path, s, profile, t):
