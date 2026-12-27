@@ -332,7 +332,7 @@ def test_exported_interpolation_rows(backend, mu):
             return a, b, k * 0.5, P, ub, xb
 
     grid = GRID[::2]
-    path = ta.SplineInterpolator(grid, (grid**2)[:, None])
+    path = ta.PiecewisePolynomialPath([0, 1], [[[1.0]], [[0.0]], [[0.0]]])
     for cls in (c.RobustLinear, Override):
         obj = cls(ACC, [0.01, 0.65, 0.01], 1)
         result = cp.retime(
