@@ -335,9 +335,18 @@ impl FramePrefix {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        let products;
+        let mut products;
         let lanes = if let Some(seed) = seed {
-            products = state.products(mode as u8, &unpack(seed, count, metal))?;
+            let seeds = unpack(seed, count, metal);
+            products = state.products(mode as u8, &seeds)?;
+            if mode == 2 {
+                for ((lane, primal), cotangent) in products.iter_mut().zip(forward).zip(&seeds) {
+                    if primal.0 != "Converged" && cotangent.iter().all(|&x| x == 0.) {
+                        lane.0 = "Ok".into();
+                        lane.1 = vec![0.; width];
+                    }
+                }
+            }
             &products
         } else {
             forward

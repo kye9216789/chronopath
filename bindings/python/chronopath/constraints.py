@@ -1,0 +1,215 @@
+from numbers import Real
+
+from . import Problem
+
+
+def _stop_gradient(value, xp):
+    if xp.__name__ == "torch":
+        return value.detach()
+    if xp.__name__ == "jax.numpy":
+        from jax import lax
+
+        return lax.stop_gradient(value)
+    return value
+
+
+def _constant_rows(feasible, zero, xp):
+    one = xp.ones_like(zero)
+    return xp.stack((zero, zero, xp.where(feasible, -one, one), one + one), -1)
+
+
+def _broadcast(value, reference, xp):
+    if isinstance(value, Real):
+        return xp.full_like(reference, value)
+    return xp.broadcast_to(value, reference.shape)
+
+
+def _bits(value, xp):
+    integer = xp.int32 if value.dtype == xp.float32 else xp.int64
+    if xp.__name__ == "jax.numpy":
+        from jax import lax
+
+        return lax.bitcast_convert_type(value, integer)
+    return value.view(integer)
+
+
+def _decompose(values, precision, bias, xp):
+    bits = _bits(values, xp)
+    hidden = 1 << precision
+    fraction = bits & (hidden - 1)
+    exponent = (bits >> precision) & (2 * bias + 1)
+    normalized = _bits(
+        fraction.to(values.dtype)
+        if xp.__name__ == "torch"
+        else fraction.astype(values.dtype),
+        xp,
+    )
+    mantissa = hidden | xp.where(exponent == 0, normalized & (hidden - 1), fraction)
+    power = (
+        xp.where(
+            exponent == 0, (normalized >> precision) + 1 - precision - bias, exponent
+        )
+        - bias
+    )
+    unit = xp.ones_like(bits)
+    sign = xp.where(bits < 0, -unit, unit)
+    sign = xp.where((exponent == 0) & (fraction == 0), xp.zeros_like(bits), sign)
+    return sign, power, mantissa, exponent <= 2 * bias
+
+
+def _product_mantissa(a, b, precision, xp):
+    half = precision // 2
+    mask = (1 << half) - 1
+    a_hi, a_lo = a >> half, a & mask
+    b_hi, b_lo = b >> half, b & mask
+    low = a_lo * b_lo
+    middle = a_hi * b_lo + a_lo * b_hi + (low >> half)
+    high = a_hi * b_hi + (middle >> half)
+    aligned = high >> (precision % 2)
+    carry = aligned >= (2 << precision)
+    mantissa = xp.where(carry, aligned >> 1, aligned)
+    discarded = ((low | middle) & mask) != 0
+    if precision % 2:
+        discarded = discarded | ((high & 1) != 0)
+    discarded = discarded | (carry & ((aligned & 1) != 0))
+    return xp.where(discarded, 2 * mantissa + 1, 2 * mantissa), carry
+
+
+def _endpoint_feasible(tangent, speed, lower, upper, xp):
+    speed = xp.broadcast_to(speed[..., None], tangent.shape)
+    values = xp.stack((tangent, speed, lower, upper), -1)
+    precision, bias = (23, 127) if values.dtype == xp.float32 else (52, 1023)
+    sign, exponent, mantissa, finite = _decompose(values, precision, bias, xp)
+    product, carry = _product_mantissa(
+        mantissa[..., 0], mantissa[..., 1], precision, xp
+    )
+    product_sign = sign[..., 0] * sign[..., 1]
+    power = exponent[..., 0] + exponent[..., 1]
+    offset = 4 * bias
+    key = product_sign * (xp.where(carry, power + 1, power) + offset)
+    tail = product_sign * product
+    bound_keys = sign[..., 2:] * (exponent[..., 2:] + offset)
+    bound_tails = sign[..., 2:] * (2 * mantissa[..., 2:])
+    lo, hi = bound_keys[..., 0], bound_keys[..., 1]
+    above = (key > lo) | ((key == lo) & (tail >= bound_tails[..., 0]))
+    below = (key < hi) | ((key == hi) & (tail <= bound_tails[..., 1]))
+    return xp.all(finite, -1) & above & below
+
+
+def velocity_rows(q_s, lo, hi, *, xp):
+    zero = xp.zeros_like(q_s)
+    lo, hi = (_broadcast(x, q_s, xp) for x in (lo, hi))
+    one = xp.ones_like(q_s)
+    forward = q_s > 0
+    lower = xp.maximum(zero, xp.where(forward, lo, -hi))
+    upper = xp.where(forward, hi, -lo)
+    finite = xp.isfinite(q_s) & xp.isfinite(lo) & xp.isfinite(hi)
+    active = finite & (q_s != 0) & (lower <= upper) & (lo <= hi)
+    scale = xp.maximum(xp.abs(q_s), upper)
+    power = 63 if q_s.dtype == xp.float32 else 511
+    tiny = 2.0**-power
+    scale = _stop_gradient(xp.where(active, scale, one), xp)
+    tangent, low, high = (
+        xp.where(active, x, zero) / scale for x in (q_s, lower, upper)
+    )
+    boost = (
+        (xp.abs(tangent) < tiny)
+        | ((low > 0) & (low < tiny))
+        | ((high > 0) & (high < tiny))
+    )
+    factor = xp.where(boost, one * 2.0 ** (power - 3), one)
+    tangent, low, high = (x * factor for x in (tangent, low, high))
+    coefficient = tangent * tangent
+    lower_sq = low * low
+    active = active & (coefficient > 0) & ((lower <= 0) | (lower_sq > 0))
+    rows = xp.stack((zero, coefficient, lower_sq, high * high), -1)
+    constant = _constant_rows(finite & (q_s == 0) & (lo <= 0) & (hi >= 0), zero, xp)
+    return xp.where(active[..., None], rows, constant)
+
+
+def linear_rows(a, b, c, lo, hi, *, xp):
+    return xp.stack((a, *(_broadcast(x, a, xp) for x in (b, lo - c, hi - c))), -1)
+
+
+def _endpoint(speed, zero, xp):
+    if isinstance(speed, str):
+        if speed not in ("stop", "free"):
+            raise ValueError("expected 'stop', 'free' or a positive speed")
+        return speed, zero
+    if isinstance(speed, Real) and speed == 0:
+        return "stop", zero
+    return "fixed", _broadcast(speed, zero, xp)
+
+
+def _velocity_nodes(velocity, endpoints, xp):
+    q_s, lo, hi = velocity
+    zero = xp.zeros_like(q_s)
+    lo, hi = (_broadcast(x, q_s, xp) for x in (lo, hi))
+    limits = velocity_rows(q_s, lo, hi, xp=xp)
+
+    def boundary(i, kind, speed):
+        if kind == "free":
+            return limits[..., i, :, :]
+        valid = _endpoint_feasible(
+            q_s[..., i, :], speed, lo[..., i, :], hi[..., i, :], xp
+        )
+        return _constant_rows(valid, zero[..., i, :], xp)
+
+    first = boundary(0, *endpoints[0])
+    last = boundary(-1, *endpoints[1])
+    return first, xp.concatenate((limits[..., 1:-1, :, :], last[..., None, :, :]), -3)
+
+
+def compile_constraints(
+    nodes,
+    *,
+    velocity=None,
+    linear=None,
+    start="stop",
+    end="stop",
+    discretization="interpolation",
+    xp,
+    **options,
+):
+    nodes = tuple(nodes)
+    if len(nodes) < 2 or (velocity is None and linear is None):
+        raise ValueError("expected at least two nodes and one constraint family")
+    if discretization not in ("collocation", "interpolation"):
+        raise ValueError("expected collocation or interpolation")
+    reference = (velocity if velocity is not None else linear)[0]
+    if reference.dtype not in (xp.float32, xp.float64):
+        raise TypeError("expected float32 or float64 coefficients")
+    batch = reference.shape[:-2]
+    for family in (velocity, linear):
+        if family is not None:
+            a = family[0]
+            if a.ndim < 2 or a.shape[:-1] != (*batch, len(nodes)) or not a.shape[-1]:
+                raise ValueError("expected (..., nodes, rows) coefficients")
+    zero = xp.zeros_like(reference[..., 0, 0])
+    endpoints = [_endpoint(speed, zero, xp) for speed in (start, end)]
+    kinds = (endpoints[0][0],) + ("free",) * (len(nodes) - 2) + (endpoints[1][0],)
+    prefix = []
+    for kind, speed in endpoints:
+        if kind == "fixed":
+            safe = xp.where(xp.isfinite(speed) & (speed > 0), speed, zero)
+            prefix.append((safe * safe)[..., None])
+    stages = []
+    sides = []
+    rows = ()
+    if linear is not None:
+        affine = linear_rows(*linear, xp=xp)
+        stages.append(affine[..., :-1, :, :])
+        sides.extend([False] * affine.shape[-2])
+        if discretization == "interpolation":
+            stages.append(affine[..., 1:, :, :])
+            sides.extend([True] * affine.shape[-2])
+    if velocity is not None:
+        first, rest = _velocity_nodes(velocity, endpoints, xp)
+        prefix.append(first.reshape((*batch, -1)))
+        rows = ((0, False),) * first.shape[-2]
+        stages.append(rest)
+        sides.extend([True] * first.shape[-2])
+    rows += tuple((i, right) for i in range(len(nodes) - 1) for right in sides)
+    spec = Problem(nodes, kinds, rows, **options)
+    body = xp.concatenate(stages, -2).reshape((*batch, -1))
+    return spec, xp.concatenate((*prefix, body), -1)

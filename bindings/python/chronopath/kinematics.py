@@ -59,3 +59,17 @@ def joint_parameters(q_s, q_ss, v_max, a_max, *, xp):
     )
     stop_velocity_width = 4 * q_s.shape[-1]
     return stages.reshape((*q_s.shape[:-2], -1))[..., :-stop_velocity_width]
+
+
+def joint_constraints(nodes, q_s, q_ss, v_lo, v_hi, a_lo, a_hi, *, xp, **options):
+    from .constraints import compile_constraints
+
+    if q_s.shape != q_ss.shape:
+        raise ValueError("expected matching path derivatives")
+    return compile_constraints(
+        nodes,
+        velocity=(q_s, v_lo, v_hi),
+        linear=(q_s, q_ss, 0, a_lo, a_hi),
+        xp=xp,
+        **options,
+    )
