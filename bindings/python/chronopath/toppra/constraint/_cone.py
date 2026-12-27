@@ -4,7 +4,7 @@ import numpy as np
 
 from ...cone import solve_cone_reachability
 from ...paths import _namespace
-from ...retime import _node_rows, _sample
+from ...retime import _node_rows, _sample, _terminal, _terminal_feasible
 from .constraint import DiscretizationType, _is_conic
 from .linear_constraint import LinearConstraint
 
@@ -31,7 +31,7 @@ def _append_linear(linear, cones, i, a, b, lo, hi):
 
 def cone_rows(path, constraints, grid, *, fixed=None):
     ordinary, linear, cones = [], [], []
-    terminal_linear, terminal_cones = [], []
+    terminal_rows, terminal_cones = [], []
     last = len(grid) - 1
     if _namespace(_sample(path, grid)[1][0]) is not np:
         raise NotImplementedError("conic constraints require host geometry")
@@ -76,7 +76,10 @@ def cone_rows(path, constraints, grid, *, fixed=None):
             if interpolate_nodes and i:
                 cones.append((i - 1, "right", *row))
             if i == last:
-                terminal_cones.append((0, "left", *row))
+                if matrix.any():
+                    terminal_cones.append((0, "left", *row))
+                else:
+                    terminal_rows.append((a[i, j], b[i, j], -np.inf, -c[i, j]))
             else:
                 cones.append((i, "left", *row))
 
@@ -87,11 +90,22 @@ def cone_rows(path, constraints, grid, *, fixed=None):
                     if not lo <= Fraction(b) * Fraction(fixed[i]) <= hi:
                         return None
                 elif i == last:
-                    _append_linear(terminal_linear, terminal_cones, 0, a, b, lo, hi)
+                    terminal_rows.append((a, b, lo, hi))
                 else:
                     _append_linear(linear, cones, i, a, b, lo, hi)
 
-    if terminal_linear or terminal_cones:
+    if fixed is not None and not _terminal_feasible(
+        np.asarray(terminal_rows), fixed[last], np
+    ):
+        return None
+    if not terminal_cones:
+        if fixed is None:
+            for row in _terminal(terminal_rows):
+                _append_linear(linear, cones, last, *row)
+    else:
+        terminal_linear = []
+        for row in terminal_rows:
+            _append_linear(terminal_linear, terminal_cones, 0, *row)
         projection = solve_cone_reachability(
             [0.0, 1.0], terminal_linear, terminal_cones, 0.0, 0.0
         ).feasible[0]

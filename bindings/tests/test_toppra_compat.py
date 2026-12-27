@@ -258,12 +258,15 @@ def test_common_terminal_acceleration(backend, mu):
             rhs[-1] = self.limit
             bounds = np.tile([-2.0, 2.0], (len(gridpoints), 1))
             bounds[-1] = [1.0, 2.0]
-            return a, a * 0, -rhs, np.zeros((*a.shape, 3, 3)), bounds, None
+            b = np.zeros_like(a)
+            b[-1] = 1.0
+            return a, b, -rhs, np.zeros((*a.shape, 3, 3)), bounds, None
 
-    def solve(limit, *extra):
+    def solve(limit, *extra, end=0.0):
         return cp.retime(
             PATH,
             [VEL, ACC, Terminal(limit), *extra],
+            v_end=end,
             gridpoints=GRID,
             backend=backend,
             mu=mu,
@@ -271,6 +274,7 @@ def test_common_terminal_acceleration(backend, mu):
 
     assert solve(0.0).status == "Infeasible"
     assert solve(1.0).status == "Ok"
+    assert solve(1.0, end=2.0**-28).status == "Infeasible"
     assert solve(1.0, c.LinearConstraint(ubound=[-2.0, 0.5])).status == "Infeasible"
 
 
@@ -393,3 +397,29 @@ def test_certified_greedy_duration():
     assert solver.problem_data.diagnostics.t_min is None
     solver.set_desired_duration(np.nextafter(target, 0.0))
     assert solver.compute_trajectory() is None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("mu", [0.0, 1e-3])
+def test_joint_norm_and_linear_terminal_bound(backend, mu):
+    class TerminalNorm(c.ConicConstraint):
+        def compute_constraint_params(self, path, gridpoints):
+            a = np.ones((len(gridpoints), 1))
+            b = np.zeros_like(a)
+            b[-1] = 1.0
+            matrix = np.zeros((*a.shape, 3, 3))
+            matrix[-1, 0, 0, 0] = 1.0
+            return a, b, -3 * a, matrix, None, None
+
+    bounds = np.tile([-2.0, 2.0], (len(GRID), 1))
+    bounds[-1] = [1.0, 2.0]
+    constraints = [VEL, ACC, TerminalNorm(), c.LinearConstraint(ubound=bounds)]
+    solver = TOPPRA(constraints, PATH, GRID, backend=backend)
+    np.testing.assert_allclose(
+        solver.compute_feasible_sets()[-1], [0.0, 1.0], atol=2e-6
+    )
+    for end, expected in ((1.0, "Ok"), (1.125, "Infeasible")):
+        result = cp.retime(
+            PATH, constraints, gridpoints=GRID, backend=backend, mu=mu, v_end=end
+        )
+        assert result.status == expected
