@@ -73,3 +73,13 @@ def test_terminal_and_invalid():
     assert solve_cone_reachability(NODES, [], [row], .5, .5).status == "Infeasible"
     with pytest.raises(ValueError, match="BoundaryOnly"):
         solve_cone_barrier(NODES, [], [row], .5, .4)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_large_bounded_projection(backend):
+    scale = 2.0**80
+    rows = [(i, "left", 1., 0., -scale, scale) for i in range(2)]
+    r = solve_cone_reachability([0., .5, 1.], rows, [], 0., 0., backend=backend)
+    assert r.status == "Ok"
+    assert r.controllable == [[0., 2*scale], [0., scale], [0., 0.]]
+    assert r.reachable == r.controllable[::-1]

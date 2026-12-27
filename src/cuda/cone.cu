@@ -108,19 +108,27 @@ struct Stage{
         R witness=l;
         if(!isfinite(h)){
             h=l+fmax(R(1),l);
-            for(int j=0;j<64;++j){
+            Range ray={isfinite(other.lo)?R(0):other.lo,isfinite(other.hi)?R(0):other.hi};
+            for(int j=int(p[1]);j<int(p[2]);++j){
+                Row f(rows+13*j,R(p[0]));
+                ray.clip(reverse?f.r:f.l,reverse?f.l:f.r,reverse?f.b:f.a,reverse?f.a:f.b);
+            }
+            R previous=slice(l,other,false).gap();
+            while(isfinite(h)){
                 R g=slice(h,other,false).gap();
-                if(g<0&&g<=slice(l,other,false).gap())break;
+                if(ray.lo<=ray.hi&&g>=0)break;
+                if(g<0&&g<=previous){range.hi=h;break;}
+                previous=g;
                 h*=2;
             }
-            if(slice(h,other,false).gap()>=0)range.hi=R(1)/R(0);
-            else range.hi=h;
+            if(!isfinite(h))return {1,-1};
         }
         if(slice(l,other,false).gap()<0){
             witness=h;
             if(slice(h,other,false).gap()<0){
-                for(int j=0;j<160;++j){
+                for(int j=0;j<2200;++j){
                     R m=l+(h-l)/2;
+                    if(m==l||m==h)break;
                     witness=m;
                     if(slice(m,other,false).gap()>=0)break;
                     R a=l+(m-l)/2,b=m+(h-m)/2;
@@ -132,7 +140,7 @@ struct Stage{
         for(int k=0;k<2;++k){
             R a=witness,b=k?range.hi:range.lo;
             if(!isfinite(b)||slice(b,other,false).gap()>=0)continue;
-            for(int j=0;j<160;++j){
+            for(int j=0;j<2200;++j){
                 R m=a+(b-a)/2;
                 if(m==a||m==b)break;
                 if(slice(m,other,false).gap()>=0)a=m;else b=m;
