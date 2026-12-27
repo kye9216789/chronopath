@@ -57,7 +57,7 @@ static const char *names[] = {"forward", "products", "pack_and_phase_one", "pack
                               "pack_jvp", "unpack_jvp"};
 enum { KERNELS = sizeof(names) / sizeof(*names) };
 
-enum Program { FP32, FP64, REACH32, REACH64, DURATION32, DURATION64 };
+enum Program { FP32, FP64, REACH32, REACH64, DURATION32, DURATION64, CONE_REACH32, CONE_REACH64, CONE_BARRIER32, CONE_BARRIER64 };
 
 typedef struct Engine {
     enum Program program;
@@ -169,7 +169,7 @@ static int compile(Engine *e, const char *src, int cc, int binary) {
     const char *opts[] = {arch, "--std=c++17", "--fmad=false", "--ftz=false",
                           "--prec-div=true", "--prec-sqrt=true"};
     Handle program;
-    const char *file = e->program >= DURATION32 ? "duration.cu" : e->program >= REACH32 ? "reachability.cu" : e->program == FP64 ? "solver_f64.cu" : "solver.cu";
+    const char *file = e->program >= CONE_REACH32 ? "cone.cu" : e->program >= DURATION32 ? "duration.cu" : e->program >= REACH32 ? "reachability.cu" : e->program == FP64 ? "solver_f64.cu" : "solver.cu";
     if (nvrtcCreateProgram(&program, src, file, 0, NULL, NULL)) return 0;
     int ok = 0;
     size_t n;
@@ -182,7 +182,7 @@ static int compile(Engine *e, const char *src, int cc, int binary) {
                && !cuModuleLoadData(&e->module, data)) {
         ok = 1;
         for (int i = 0; i < e->kernel_count; i++) {
-            const char *symbol = e->program >= DURATION32 ? "duration" : e->program >= REACH32 ? "reachability" : e->program == FP64 && i == 8 ? "phase_one_f64" : names[i];
+            const char *symbol = e->program >= CONE_BARRIER32 ? (i ? "cone_products" : "cone_barrier") : e->program >= CONE_REACH32 ? "cone_reach" : e->program >= DURATION32 ? "duration" : e->program >= REACH32 ? "reachability" : e->program == FP64 && i == 8 ? "phase_one_f64" : names[i];
             if (cuModuleGetFunction(&e->functions[i], e->module, symbol)) {
                 cuModuleUnload(e->module);
                 ok = 0;
@@ -366,4 +366,13 @@ Engine *cpc_open_duration(const char *src, int fp32, Handle stream, int ordinal)
     int created;
     return open_program(fp32 ? DURATION32 : DURATION64, src, name, sizeof name, &limit,
                         &created, stream, ordinal, 1);
+}
+
+Engine *cpc_open_cone(const char *src, int fp32, int barrier, Handle stream, int ordinal) {
+    char name[256];
+    uint64_t limit;
+    int created;
+    enum Program program = barrier ? (fp32 ? CONE_BARRIER32 : CONE_BARRIER64)
+                                   : (fp32 ? CONE_REACH32 : CONE_REACH64);
+    return open_program(program, src, name, sizeof name, &limit, &created, stream, ordinal, 1 + barrier);
 }

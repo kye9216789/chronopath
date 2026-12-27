@@ -155,3 +155,46 @@ with torch.no_grad():
 > [!IMPORTANT]
 > Failed resident solves or gradients can return NaNs. Check each lane’s time
 > and gradient before reducing a new batch. Validate between nodes before execution.
+
+Stagewise robust constraints
+----------------------------
+
+`chronopath.cone` accepts mixed affine and Lorentz rows. The following example
+bounds acceleration under uncertainty in both acceleration and squared speed.
+
+```python
+from chronopath.cone import solve_cone_barrier, solve_cone_reachability
+
+nodes = [0., .5, 1., 1.5]
+linear = [(i, "right", 1., .1, -2., 2.) for i in range(3)]
+P = [[1., .1, 0.], [0., .4, .2], [0., 0., .1], [.1, 0., 0.]]
+cones = [(i, "left", .05, .15, 1.3, P) for i in range(3)]
+r = solve_cone_reachability(nodes, linear, cones, .3, .4)
+s = solve_cone_barrier(nodes, linear, cones, .3, .4, mu=.01)
+d_seconds = s.vjp([0.] * (2 * len(nodes) - 1) + [1.])
+```
+
+Each tuple starts with a stage index and placement. With
+`span = 2 * (nodes[i+1] - nodes[i])`, use `u = (x[i+1] - x[i]) / span`
+and select the left or right squared speed as `v`. Linear rows supply
+`a, b, lower, upper` for bounds on `a*u + b*v`. Cone rows supply
+`a, b, rhs, P` for `a*u + b*v + norm(P @ [u, v, 1]) <= rhs`.
+Terminal rows use the last speed and require zero acceleration coefficients.
+CUDA reduces matrices taller than three rows by Givens QR.
+
+The backend is `cpu`, `cuda64` or `cuda32`. Reachability accepts scalar or
+interval endpoints. `solve_cone_reachability_batch(nodes, lanes)` takes
+`(linear, cones, start, end)` tuples. Inspect `status` before using the
+greedy profile. Projection endpoints are floating-point estimates. The owned
+solver checks exported profiles against the original rows. CUDA lanes that
+need CPU replay set `escalated`. Greedy selection gives minimum time under
+monotone successor bounds. General cones can violate monotonicity.
+
+The barrier requires fixed scalar endpoints and strict slack. It raises
+`ValueError` if it cannot certify the requested scaled residual. Products
+differentiate the stationary point at fixed μ. The input order is start,
+end, then each stage's linear rows followed by its cone rows in insertion
+order, with P flattened row-major. Zero stops have masked derivatives.
+The output order is all x, all u, then seconds. Use `s.jvp(direction)`
+and `s.vjp(cotangent)`. The CUDA path uses host Phase I, mixed partials and
+FP64 auditing, with Newton iterations and retained triangular solves on device.
