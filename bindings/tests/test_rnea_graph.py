@@ -180,6 +180,7 @@ def test_torch_graph(dtype):
         if device != "mps":
             check_frame_limits(torch, cast, device, dtype)
             check_torque_overflow(torch, cast, dtype)
+            check_frame_overflow(torch, cast, device, dtype)
         check_physics(torch, cast, dtype)
         check_gradient(torch, cast, "metal" if device == "mps" else device, dtype)
 
@@ -198,6 +199,9 @@ def test_jax_graph(dtype):
             jnp, cast, "cuda" if jax.devices()[0].platform == "gpu" else "cpu", dtype
         )
         check_torque_overflow(jnp, cast, dtype)
+        check_frame_overflow(
+            jnp, cast, "cuda" if jax.devices()[0].platform == "gpu" else "cpu", dtype
+        )
         check_physics(jnp, cast, dtype)
         check_gradient(
             jnp, cast, "cuda" if jax.devices()[0].platform == "gpu" else "cpu", dtype
@@ -342,6 +346,60 @@ def check_frame_cancellation(xp, cast, backend, dtype):
         speed, _ = solve(slides, nodes * v, v, e / 8, S=np.diag([1, tail, tail]))
         assert speed * np.sqrt(e**2 + 1.25 * tail) <= e / 8
 
+    def check_cap(robot, q, v, limit, ratio, **kwargs):
+        rows = rnea.frame_velocity_rows(
+            robot,
+            cast(q),
+            cast(v),
+            robot.links[-1].name,
+            cast(limit[:, None]),
+            **kwargs,
+        )
+        row = host(rows)[:, 0].astype(float)
+        assert (row[:, 1] > 0).all() and (row[:, 3] > 0).all()
+        assert (np.sqrt(row[:, 3] / row[:, 1]) * ratio <= 1).all()
+
+    step = 2.0 ** (-25 if single else -54)
+    k = np.arange(-5, 31) + (2048 if single else 1000000)
+    v = np.tile([1, step, 1, -1, 0.0], (len(k), 1))
+    v[:, 4] = k * step
+    direction = [1, 0, 1]
+    for divisor in (8, 32) if single else (8192,):
+        check_cap(
+            slides,
+            0.5 * v,
+            v,
+            k * step / divisor,
+            divisor * (k + 1) / k,
+            S=np.outer(direction, direction),
+        )
+    if single:
+        delta = np.arange(24576, 25600) * float(np.finfo(dtype).eps)
+        v = np.column_stack((np.ones_like(delta), -2 + delta))
+        q = np.tile([0.5, 0], (len(delta), 1))
+        check_cap(robot, q, v, delta / 1024, 0.8 * 1024, p_local=(0.8, 0, 0))
+        a = 2.0**-90
+        c = 2.0**-126 * (1 + 2.0**-25)
+        for velocity, direction in (
+            ([0, 0, 2.0**-59, 0, 1.25 * 2.0**-59], [1, a, -a]),
+            ([-(2.0**-26), 0, 2.0**100, 0, 0], [1, c, 0]),
+        ):
+            row = rnea.frame_velocity_rows(
+                slides,
+                cast(np.zeros(5)),
+                cast(velocity),
+                "l4",
+                0,
+                S=np.outer(direction, direction),
+            )
+            np.testing.assert_array_equal(host(row)[0], [0, 0, 1, 2])
+
+    v = np.tile([1, 0], (3, 1))
+    for limit in (0, 1e-6):
+        speed, row = solve(robot, nodes * v, v, limit, S=np.diag([0, 1, 0]))
+        np.testing.assert_array_equal(row, [0, 0, -1, 2])
+        np.testing.assert_allclose(speed**2, 40.14089, rtol=1e-5)
+
     metric = np.array([[1.0, 0, -1], [0, 1, 0], [-1, 0, 1]])
     for tail in (0.0, 2.0**-52):
         S = metric + np.diag([0, 0, tail])
@@ -421,6 +479,69 @@ def check_frame_cancellation(xp, cast, backend, dtype):
             S=[[1, t, 0], [t, t * t, 0], [0, 0, 1]],
         )
         np.testing.assert_array_equal(host(row)[0, 0], [0, 0, 1, 2])
+
+
+def check_frame_overflow(xp, cast, backend, dtype):
+    from chronopath.robot import Joint, Link
+
+    robot = model("planar2")
+    q = cast([[0.1, 0.2], [0.4, -0.3], [0.7, 0.1]])
+    big = 2e38 if dtype == "float32" else 1e308
+    v = cast([[[0.3, -0.2], [0.4, 0.1], [-0.2, 0.3]], [[big, big]] * 3])
+
+    def frame_loss(q, v):
+        return rnea.frame_velocity_rows(
+            robot,
+            xp.broadcast_to(q, v.shape),
+            v,
+            "l1",
+            1.0,
+            p_local=(0.8, 0, 0),
+            S=np.eye(3),
+        ).sum()
+
+    shared, separate = pullback(xp, frame_loss, q, v)
+    valid, _ = pullback(xp, frame_loss, q, v[:1])
+    assert np.isfinite(host(valid)).all() and host(valid).any()
+    np.testing.assert_array_equal(host(shared), host(valid))
+    np.testing.assert_array_equal(host(separate)[1], 0)
+
+    nodes = tuple(np.linspace(0, 1, 9))
+    grid, knots = cast(nodes), cast(np.repeat([0.0, 1.0], 4))
+    large = 1e20 if dtype == "float32" else 1e160
+    robot = model("spatial3")
+    for kind, axis, metric in (
+        ("prismatic", [0, 0, 1], np.eye(3)),
+        ("revolute", [0, 1, 0], None),
+    ):
+        link = Link(kind, 1.5, np.zeros(3), np.eye(3) * 0.05)
+        joint = Joint(kind, robot.links[-1].name, kind, kind, axis=np.array(axis))
+        robot = RobotModel(robot.links + (link,), robot.joints + (joint,))
+        controls, weights, _, _ = inputs(robot)
+
+        def loss(c, w):
+            jets = DynamicNurbsPath(knots, 3, c, w).jets(grid, 2)
+            torque = rnea.torque_rows(robot, *jets, -50, 50)
+            frame = rnea.frame_velocity_rows(
+                robot, *jets[:2], kind, 2.0, p_local=(0.3, 0, 0), S=metric
+            )
+            spec, p = dynamics.tensor_problem(
+                nodes, torque, frame, backend=backend, mu=0.003
+            )
+            if backend == "cpu" and dtype == "float32":
+                p = p.double() if xp.__name__ == "torch" else p.astype(xp.float64)
+            y, ok = trajectory.solve_with_status(spec, p)
+            return xp.where(ok, y[..., -1], 0.0).sum()
+
+        grads = pullback(
+            xp,
+            loss,
+            cast(np.stack([controls, controls * large])),
+            cast(np.tile(weights, (2, 1))),
+        )
+        for grad in grads:
+            assert np.isfinite(host(grad)[0]).all() and host(grad)[0].any()
+            np.testing.assert_array_equal(host(grad)[1], 0)
 
 
 def check_torque_overflow(xp, cast, dtype):

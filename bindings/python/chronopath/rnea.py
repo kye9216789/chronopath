@@ -365,15 +365,18 @@ def _error_map(xp, matrix, error):
     return _error_product(xp, xp.abs(matrix), error[..., None, :]).sum(-1)
 
 
-def _body_twist(chain, q, v, point, world, xp, eps):
+def _body_twist(chain, q, v, point, world, xp, eps=None):
     def const(x):
         return _constant(x, q, xp)
 
     dtype = np.float32 if q.dtype == xp.float32 else np.float64
 
-    def add(left, right):
-        a, ea = left
-        b, eb = right
+    def add(left, right, *, product=False):
+        a, ea, la = left
+        b, eb, lb = right
+        total = a + b
+        if eps is None:
+            return total, None, None
         rounding = xp.where(
             (a != 0) & (b != 0) & (a != -b),
             xp.minimum(
@@ -382,20 +385,30 @@ def _body_twist(chain, q, v, point, world, xp, eps):
             ),
             0.0,
         )
-        return a + b, ea + eb + rounding
+        absorbed = (total == a) | (total == b)
+        loss = la + lb + xp.where(absorbed, rounding, 0.0)
+        if product:
+            largest = xp.maximum(xp.abs(a), xp.abs(b))
+            cancelled = xp.abs(total) < 0.5 * largest
+            loss = loss + xp.where(cancelled & (eb > 0), 0.5 * eps * largest, 0.0)
+        return total, ea + eb + rounding, loss
 
     def transform(matrix, pair, exact_coefficients=True):
-        x, error = pair
+        x, error, loss = pair
         if np.array_equal(matrix, np.eye(3)) and exact_coefficients:
             return pair
         m = const(matrix)
         terms = m * x[..., None, :]
+        if eps is None:
+            return terms.sum(-1), None, None
         magnitude = xp.abs(terms).sum(-1)
         single = (terms != 0).sum(-1) <= 1
         rounded = matrix.astype(dtype).astype(float)
         powers = np.frexp(np.abs(rounded))[0] == 0.5
         exact = single & (
-            (terms == 0) | (const(powers) != 0) | (xp.abs(x[..., None, :]) == 1)
+            (terms == 0)
+            | ((const(powers) != 0) & (xp.abs(terms) >= float(np.finfo(dtype).tiny)))
+            | (xp.abs(x[..., None, :]) == 1)
         ).all(-1)
         rounding = _error_product(xp, 6 * eps, magnitude)
         if exact_coefficients:
@@ -408,48 +421,75 @@ def _body_twist(chain, q, v, point, world, xp, eps):
             -1
         )
         bound = _error_map(xp, m, error) + rounding
-        return terms.sum(-1), xp.where(lost, float("inf"), bound)
+        value = terms.sum(-1)
+        loss = _error_map(xp, m, loss)
+        return value, xp.where(lost, float("inf"), bound), loss
 
     def translate(linear, angular, offset, exact=True):
         if exact and not np.any(offset):
             return linear
-        return add(linear, transform(-_skew(offset), angular, exact))
+        return add(linear, transform(-_skew(offset), angular, exact), product=True)
 
     def rotate(delta, magnitude, pair, *, increment=False):
-        x, error = pair
+        x, error, loss = pair
         dx = _rotate(delta, x)
+        if eps is None:
+            return (dx if increment else x + dx), None, None
         size = _error_map(xp, magnitude, xp.abs(x))
         rounding = _error_product(xp, 12 * eps, size)
         if increment:
-            return dx, _error_map(xp, magnitude, error) + rounding
-        propagated = _error_map(xp, const(np.eye(3)) + delta, error)
-        return add((x, propagated), (dx, rounding))
+            return (
+                dx,
+                _error_map(xp, magnitude, error) + rounding,
+                _error_map(xp, magnitude, loss),
+            )
+        rotation = const(np.eye(3)) + delta
+        propagated = _error_map(xp, rotation, error)
+        return add(
+            (x, propagated, _error_map(xp, rotation, loss)),
+            (dx, rounding, xp.zeros_like(dx)),
+        )
 
     zero = v[..., :1] * const(np.zeros(3))
-    w = u = (zero, zero)
+    w = u = (zero, zero, zero) if eps is not None else (zero, None, None)
     R = const(np.eye(3))
-    rotation_error = zero[..., :1]
+    rotation_error = xp.zeros_like(R)
+    rotation_norm_error = zero[..., :1, None]
     for joint, i in chain:
         fixed = np.asarray(joint.rotation)
         u = transform(fixed.T, translate(u, w, joint.translation))
         w = transform(fixed.T, w)
         if world and not np.array_equal(fixed, np.eye(3)):
+            if eps is not None:
+                rotation_norm_error = rotation_norm_error + 6 * eps
+                rotation_error = _compose(
+                    rotation_error + 6 * eps * xp.abs(R), const(np.abs(fixed))
+                )
             R = _compose(R, const(fixed))
-            rotation_error = rotation_error + 6 * eps
         if joint.kind == "fixed":
             continue
         speed = v[..., i, None]
         axis = np.asarray(joint.axis)
-        rate = transform(axis[:, None], (speed, xp.zeros_like(speed)))
+        rate = transform(
+            axis[:, None], (speed, xp.zeros_like(speed), xp.zeros_like(speed))
+        )
         if joint.kind == "prismatic":
             shift = q[..., i, None]
-            x, error = transform(-_skew(axis), w)
+            x, error, loss = transform(-_skew(axis), w)
             displacement = x * shift
+            if eps is None:
+                u = add(add(u, (displacement, None, None)), rate)
+                continue
             lost = (x != 0) & (shift != 0) & (displacement == 0)
             bound = _error_product(xp, xp.abs(shift), error) + _error_product(
                 xp, eps, xp.abs(displacement)
             )
-            u = add(add(u, (displacement, xp.where(lost, float("inf"), bound))), rate)
+            shifted = (
+                displacement,
+                xp.where(lost, float("inf"), bound),
+                _error_product(xp, xp.abs(shift), loss),
+            )
+            u = add(add(u, shifted, product=True), rate)
             continue
         K = _skew(axis)
         theta = q[..., i, None, None]
@@ -458,11 +498,18 @@ def _body_twist(chain, q, v, point, world, xp, eps):
         delta = skew + symmetric
         magnitude = xp.abs(skew) + xp.abs(symmetric)
         if world:
+            if eps is not None:
+                size = _compose(xp.abs(R), magnitude)
+                extent = xp.amax(magnitude.sum(-1), -1, keepdims=True)[..., None]
+                rotation_norm_error = rotation_norm_error + xp.where(
+                    extent > 0, (1 + 16 * extent) * eps, 0.0
+                )
+                rotation_error = (
+                    _compose(rotation_error, xp.abs(const(np.eye(3)) + delta))
+                    + xp.where(size > 0, eps * xp.abs(R), 0.0)
+                    + 16 * eps * size
+                )
             R = R + _compose(R, delta)
-            size = xp.amax(magnitude.sum(-1), -1, keepdims=True)
-            rotation_error = rotation_error + xp.where(
-                size > 0, (1 + 16 * size) * eps, 0.0
-            )
         u = translate(u, w, joint.pivot)
         inverse = delta.swapaxes(-1, -2), magnitude.swapaxes(-1, -2)
         w = add(rotate(*inverse, w), rate)
@@ -472,27 +519,36 @@ def _body_twist(chain, q, v, point, world, xp, eps):
         du = rotate(*inverse, u, increment=True)
         base = translate(u, w, point - joint.pivot, not np.any(joint.pivot))
         ratio = _parallel_balance(chain, point)
-        if ratio is not None:
+        if eps is not None and ratio is not None:
             previous = v[..., chain[0][1], None]
             balanced = (
                 (previous * ratio == -speed)
                 & ((previous == 0) | (speed != 0))
                 & (base[0] == 0).all(-1, keepdims=True)
             )
-            base = base[0], xp.where(balanced, 0.0, base[1])
+            base = (
+                base[0],
+                xp.where(balanced, 0.0, base[1]),
+                xp.where(balanced, 0.0, base[2]),
+            )
         u = add(base, du)
     if not chain or chain[-1][0].kind != "revolute":
         u = translate(u, w, point)
     if world:
 
         def to_world(pair):
-            x, error = pair
+            x, error, loss = pair
             value = _rotate(R, x)
+            if eps is None:
+                return value, None, None
             propagated = _error_map(xp, R, error)
-            size = (xp.abs(x) + error).sum(-1, keepdims=True)
-            rounding = _error_product(xp, rotation_error + 3 * eps, size)
-            bound = xp.where(rotation_error == 0, error, propagated + rounding)
-            return value, bound
+            rounding = _error_map(
+                xp, xp.minimum(rotation_error, rotation_norm_error), xp.abs(x) + error
+            )
+            active = (rotation_error != 0).any(-1)
+            product_error = _error_product(xp, 3 * eps, _error_map(xp, R, xp.abs(x)))
+            bound = propagated + rounding + xp.where(active, product_error, 0.0)
+            return value, bound, _error_map(xp, R, loss)
 
         u, w = to_world(u), to_world(w)
     return u, w
@@ -555,11 +611,19 @@ def frame_velocity_rows(
     boost = xp.where(peak_input < 2.0**-power, one * 2.0**power, one)
     dtype = np.float32 if q.dtype == xp.float32 else np.float64
     eps = np.finfo(dtype).eps.item()
-    u, w = _body_twist(chain, q, v * boost, point, S is not None, xp, eps)
-    if kind == "spatial":
-        velocity, error = (xp.concatenate(pair, -1) for pair in zip(u, w))
-    else:
-        velocity, error = w if kind == "angular" else u
+
+    def twist(angles, rates, precision=None):
+        u, w = _body_twist(
+            chain, angles, rates * boost, point, S is not None, xp, precision
+        )
+        if kind == "spatial":
+            return tuple(
+                xp.concatenate(pair, -1) if pair[0] is not None else None
+                for pair in zip(u, w)
+            )
+        return w if kind == "angular" else u
+
+    velocity, error, loss = twist(_stop_gradient(q, xp), _stop_gradient(v, xp), eps)
     limit = limit * boost
     good = valid[..., None] & xp.isfinite(limit) & (limit >= 0)
     if S is not None:
@@ -571,17 +635,25 @@ def frame_velocity_rows(
         good = good & ~lost.any((-2, -1))[..., None]
         projection = terms.sum(-1)
         powers = _constant(np.frexp(np.abs(rows.astype(dtype)))[0] == 0.5, q, xp)
-        exact = ((terms == 0) | (powers != 0)).all(-1) & (
-            ((terms != 0).sum(-1) <= 1)
-            | (((terms != 0).sum(-1) == 2) & (projection == 0))
+        normal_power = (powers != 0) & (xp.abs(terms) >= float(np.finfo(dtype).tiny))
+        representable = (rounding == 0) | (rounding >= np.finfo(dtype).tiny)
+        exact = (
+            (_constant(representable.all(-1), q, xp) != 0)
+            & ((terms == 0) | normal_power).all(-1)
+            & (
+                ((terms != 0).sum(-1) <= 1)
+                | (((terms != 0).sum(-1) == 2) & (projection == 0))
+            )
         )
         quantization = _error_map(
             xp, _constant(rounding, q, xp), xp.abs(velocity) + error
         )
         propagated = _error_map(xp, factor, error) + quantization
-        projected = propagated + xp.where(
+        projection_error = xp.where(
             exact, 0.0, _error_product(xp, 8 * eps, xp.abs(terms).sum(-1))
         )
+        projected = propagated + projection_error
+        loss = weights * _error_map(xp, factor, loss)
         velocity = weights * projection
         error = weights * projected
         lost = ((projection != 0) & (velocity == 0)) | ((projected != 0) & (error == 0))
@@ -605,10 +677,20 @@ def frame_velocity_rows(
         squared = (unit * unit).sum(-1, keepdims=True)
         return xp.where(active, scale * xp.sqrt(xp.where(active, squared, 1.0)), 0.0)
 
+    q = xp.where(good, q, 0.0)
+    v = xp.where(good, v, 0.0)
+    velocity = twist(q, v)[0]
+    if S is not None:
+        velocity = weights * _rotate(factor, velocity)
     norm = magnitude_2(velocity)
     bound = _stop_gradient((magnitude_2(error) + 8 * eps * norm) * (1 + 16 * eps), xp)
     tolerance = 2.0**-11 if dtype == np.float32 else 1e-6
-    speed = xp.where(bound <= tolerance * norm, norm, norm + bound)
+    adjusted = magnitude_2(xp.abs(_stop_gradient(velocity, xp)) + loss)
+    loss_bound = _stop_gradient(xp.maximum(adjusted, norm) - norm, xp)
+    loss_bound = loss_bound + xp.where(
+        loss_bound > eps * norm, _stop_gradient(eps * norm, xp), 0.0
+    )
+    speed = norm + xp.where(bound <= tolerance * norm, loss_bound, bound)
     good = good & xp.isfinite(speed) & ((limit > 0) | (speed == 0))
     rows = velocity_rows(
         xp.where(good, speed, 0.0), 0.0, xp.where(good, limit, 0.0), xp=xp
