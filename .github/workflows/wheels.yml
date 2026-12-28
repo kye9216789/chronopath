@@ -70,7 +70,9 @@ jobs:
       - name: Verify dependencies, namespace, native identity and installed splines
         run: |
           python -m pip install uv
-          validation/check_wheels.sh --qualify "$(command -v python)" dist compat-dist 2>&1 | tee qualification.log
+          set --
+          if [[ ${{ matrix.python }} == 3.12 ]]; then set -- --with-regressions; fi
+          validation/check_wheels.sh --qualify "$(command -v python)" dist compat-dist "$@" 2>&1 | tee qualification.log
         shell: bash
       - uses: actions/upload-artifact@v4
         with:
