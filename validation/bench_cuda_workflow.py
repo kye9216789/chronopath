@@ -66,7 +66,12 @@ class Driver:
         @C.CFUNCTYPE(None, C.c_void_p, C.c_int, C.c_uint, C.POINTER(Info))
         def record(_, domain, index, info):
             if info.contents.site == 0:
-                self.events[info.contents.name.decode()] += 1
+                name = info.contents.name.decode()
+                self.events[name] += 1
+                if "HostFunc" in name or "Callback" in name:
+                    self.trailing_callbacks += 1
+                elif "Launch" in name:
+                    self.trailing_callbacks = 0
 
         self.record = record
         self.check(self.lib.cuptiSubscribe(C.byref(self.handle), record, None))
@@ -79,6 +84,7 @@ class Driver:
     @contextmanager
     def trace(self):
         self.events.clear()
+        self.trailing_callbacks = 0
         self.check(self.lib.cuptiEnableDomain(1, self.handle, 1))
         try:
             yield self.events
@@ -839,10 +845,153 @@ def serial7_case(b, n, reps, driver):
     )
 
 
+def training(framework, b, n, dtype):
+    """Measure one case per process so the JAX peak belongs to this case."""
+    from chronopath import resident, rnea
+    from chronopath.nurbs import DynamicNurbsPath
+    from chronopath.robot import RobotModel, example_urdf
+
+    is_torch = framework == "torch"
+    if is_torch:
+        import torch as xp
+
+        xp.cuda.set_stream(xp.cuda.Stream())
+        gpu = xp.cuda.get_device_name()
+        library = "cu13/lib/libcupti.so.13"
+    else:
+        import jax
+        import jax.numpy as xp
+
+        jax.config.update("jax_enable_x64", True)
+        jax.config.update("jax_default_matmul_precision", "highest")
+        device = jax.devices("gpu")[0]
+        gpu = device.device_kind
+        library = "cuda_cupti/lib/libcupti.so.12"
+
+    def array(x):
+        if is_torch:
+            return xp.as_tensor(x, device="cuda", dtype=getattr(xp, dtype))
+        return jax.device_put(np.array(x, dtype), device)
+
+    robot = RobotModel.from_urdf_string(example_urdf("serial7"))
+    nodes = tuple(i / n for i in range(n + 1))
+    grid = array(nodes)
+    knots = array(np.repeat([0.0, 1.0], 4))
+    base = np.outer([0.0, 0.17, 0.43, 0.6], np.linspace(0.7, 1.2, 7))
+    initial = array(np.linspace(0.9, 1.1, b)[:, None, None] * base)
+    fractions = array([0.193, 0.413, 0.729])
+
+    def objective(controls):
+        path = DynamicNurbsPath(knots, 3, controls)
+        q, v, a = path.jets(grid, 2)
+        torque = rnea.torque_coefficients(robot, q, v, a)
+        result = resident.retime(
+            nodes,
+            velocity=(v, -2.0, 2.0),
+            linear=(*torque, -40.0, 40.0),
+            backend="cuda",
+            mu=0.004,
+        )
+        sample = result.evaluate(path, grid, result.duration[..., None] * fractions)
+        valid = result.feasible & sample.valid.all(-1)
+        tracking = (sample.q**2 + 0.01 * sample.q_dot**2).mean((-2, -1))
+        return xp.where(valid, result.duration + tracking, 0.0).sum(), valid
+
+    def step(x):
+        if is_torch:
+            x = x.detach().requires_grad_()
+            loss, valid = objective(x)
+            (grad,) = xp.autograd.grad(loss, x)
+            loss, x = loss.detach(), x.detach()
+        else:
+            (loss, valid), grad = jax.value_and_grad(objective, has_aux=True)(x)
+        bad = (~xp.isfinite(grad) | ((~valid[:, None, None]) & (grad != 0))).any()
+        return x - 0.0001 * grad, (loss, (~valid).sum(), bad)
+
+    if is_torch:
+        update = step
+
+        def wait(out):
+            xp.cuda.synchronize()
+    else:
+        lowered = jax.jit(step).lower(initial)
+        ir = lowered.as_text().lower()
+        assert ir.count("@chronopath_cuda_v1") == 2 and "callback" not in ir
+        update = lowered.compile()
+        wait = jax.block_until_ready
+
+    def train(x):
+        history = []
+        for _ in range(20):
+            x, stats = update(x)
+            history.append(stats)
+        return x, tuple(xp.stack(values) for values in zip(*history))
+
+    if not is_torch:
+        loop = jax.jit(lambda x: jax.lax.scan(lambda y, _: step(y), x, None, length=20))
+        lowered = loop.lower(initial)
+        ir = lowered.as_text().lower()
+        assert ir.count("@chronopath_cuda_v1") == 2 and "callback" not in ir
+        train = lowered.compile()
+
+    driver = Driver(library)
+    try:
+        wait(train(initial))
+        timing, _ = measure(lambda: update(initial), wait, 20)
+        if is_torch:
+            xp.cuda.reset_peak_memory_stats()
+        with driver.trace() as events:
+            final, history = train(initial)
+        wait((final, history))
+        trace = counters(events)
+    finally:
+        driver.close()
+    peak = (
+        xp.cuda.max_memory_allocated()
+        if is_torch
+        else device.memory_stats()["peak_bytes_in_use"]
+    )
+    trace["callbacks"] = sum(
+        v for k, v in events.items() if "HostFunc" in k or "Callback" in k
+    )
+    trace["trailing_callbacks"] = driver.trailing_callbacks
+    if not is_torch:
+        trace["ir_callbacks"] = ir.count("callback")
+    losses, failures, bad = history
+    _, (last, final_failures, final_bad) = update(final)
+    assert not int(final_failures) and not bool(final_bad)
+    assert not bool(bad.any()) and not int(failures.sum())
+    assert bool((initial != final).any()) and float(last) < float(losses[0])
+    assert ("jax" if is_torch else "torch") not in sys.modules
+    emit(
+        "training",
+        framework=framework,
+        dtype=dtype,
+        gpu=gpu,
+        b=b,
+        n=n,
+        steps=len(losses),
+        mu=0.004,
+        peak_bytes=peak,
+        failures=int(failures.sum()),
+        bad_grad_steps=int(bad.sum()),
+        initial=float(losses[0]),
+        final=float(last),
+        p50_ms=float(np.percentile(timing["samples"], 50)),
+        p95_ms=float(np.percentile(timing["samples"], 95)),
+        **trace,
+    )
+    if trace["callbacks"]:
+        raise RuntimeError(f"CUDA host functions in training trace: {events}")
+
+
 def main():
     global DTYPE
     parser = argparse.ArgumentParser()
     parser.add_argument("--barrier-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--training", choices=["torch", "jax"])
+    parser.add_argument("--batch", type=int, choices=[1, 64], default=1)
+    parser.add_argument("--intervals", type=int, choices=[16, 64], default=16)
     parser.add_argument("--serial7", action="store_true")
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--no-cupti", action="store_true")
@@ -867,6 +1016,16 @@ def main():
     dtypes = args.dtypes.split(",")
     if not set(dtypes) <= {"float32", "float64"}:
         parser.error("expected float32,float64")
+    if args.training:
+        if len(dtypes) > 1:
+            for dtype in dtypes:
+                subprocess.run(
+                    [sys.executable, SCRIPT, *sys.argv[1:], "--dtypes", dtype],
+                    check=True,
+                )
+        else:
+            training(args.training, args.batch, args.intervals, dtypes[0])
+        return
     if args.worker:
         DTYPE = np.dtype(dtypes[0])
         if args.worker == "toppra":

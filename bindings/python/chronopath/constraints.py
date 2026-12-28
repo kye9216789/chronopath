@@ -169,8 +169,15 @@ def compile_constraints(
     end="stop",
     discretization="interpolation",
     xp,
+    check_terminal=False,
     **options,
 ):
+    """Pack rows, optionally returning a third, terminal feasibility mask.
+
+    Collocation alone samples left endpoints. With check_terminal=True the
+    final linear rows must also admit one common independent acceleration
+    at the prescribed end speed. Interpolation already includes those rows.
+    """
     nodes = tuple(nodes)
     if len(nodes) < 2 or (velocity is None and linear is None):
         raise ValueError("expected at least two nodes and one constraint family")
@@ -212,4 +219,35 @@ def compile_constraints(
     rows += tuple((i, right) for i in range(len(nodes) - 1) for right in sides)
     spec = Problem(nodes, kinds, rows, **options)
     body = xp.concatenate(stages, -2).reshape((*batch, -1))
-    return spec, xp.concatenate((*prefix, body), -1)
+    packed = xp.concatenate((*prefix, body), -1)
+    if not check_terminal:
+        return spec, packed
+    feasible = xp.ones_like(zero, dtype=xp.bool)
+    if discretization == "collocation" and linear is not None:
+        kind, speed = endpoints[1]
+        if kind == "free":
+            raise ValueError("terminal collocation requires a prescribed end speed")
+        feasible = terminal_feasible(affine[..., -1, :, :], speed * speed, xp=xp)
+    return spec, packed, feasible
+
+
+def terminal_feasible(rows, x, *, xp):
+    """Intersect final acceleration intervals at squared end speed x per lane."""
+    if rows.ndim < 2 or rows.shape[-1] != 4 or not rows.shape[-2]:
+        raise ValueError("expected (..., rows, 4) terminal coefficients")
+    a, b, lo, hi = (rows[..., i] for i in range(4))
+    static = a == 0
+    offset = b * _broadcast(x, a[..., 0], xp)[..., None]
+    divisor = xp.where(static, 1.0, a)
+    left = (xp.where(a < 0, hi, lo) - offset) / divisor
+    right = (xp.where(a < 0, lo, hi) - offset) / divisor
+    lower = xp.amax(xp.where(static, -xp.inf, left), -1)
+    upper = xp.amin(xp.where(static, xp.inf, right), -1)
+    return (
+        xp.isfinite(rows).all(-1).all(-1)
+        & (lo <= hi).all(-1)
+        & (~static | ((lo <= offset) & (offset <= hi))).all(-1)
+        & (lower <= upper)
+        & (lower < xp.inf)
+        & (upper > -xp.inf)
+    )

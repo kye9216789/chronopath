@@ -4,6 +4,7 @@ from numbers import Real
 import numpy as np
 from . import _native
 from . import clock as clock
+from . import resident as resident
 
 from .retime import RetimeResult as RetimeResult, RetimeStatus as RetimeStatus, retime as retime
 
