@@ -113,7 +113,9 @@ struct Range{
                 return;
             }
             if(n==0&&exact_shift)t=fused(l,fixed,offset);
-            else if(scale>0&&fabs(n-t)<=16*root(unit_eps)*scale)ambiguous=true;
+            else if(cancelled(n-t,scale)||
+                (scale>0&&fabs(n-t)<=16*root(unit_eps)*scale&&
+                 fabs(h)*fabs(fixed)<=scale/4))ambiguous=true;
         }
         R s1=fmax(d,fabs(h)),s0=fmax(n,fabs(t));
         s1=binade(s1);s0=s0==0?s1:binade(s0);
