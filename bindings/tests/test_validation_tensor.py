@@ -400,3 +400,16 @@ def test_final_acceleration_from_rest(clock_array):
         traj = ta.ParametrizeConstAccel(path, s, array([0, speed]), packed=packed)
         report = cp.verify_between_nodes(path, traj, [A([2 * float(rate)])])
         assert report.verdict == ("sampled" if dtype == np.float32 else "proven")
+
+
+def test_subnormal_clock_knots(clock_array):
+    array, dtype = clock_array
+    tiny = float(np.finfo(dtype).tiny)
+    for h, expected in ((tiny / 2, "sampled"), (0.0, "proven"), (tiny, "proven")):
+        for grid in ([h, 1], [-1, -h], [-1, h, 1.5]):
+            s = array(grid)
+            path = ta.PiecewisePolynomialPath(
+                array([grid[0], grid[-1]]), array([[[1]], [[0]]])
+            )
+            traj = ta.ParametrizeConstAccel(path, s, array([1] * len(grid)))
+            assert cp.verify_between_nodes(path, traj, [V([2])]).verdict == expected

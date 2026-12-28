@@ -271,6 +271,8 @@ def _execution_bounds(grid, start, stop, rate, times, dtype, final):
         _, midpoint = _rounding_interval(right, dtype)
         if reached >= midpoint:
             right = np.nextafter(right, dtype(inf))
+    if -np.finfo(dtype).tiny < right < 0:
+        right = 0
     origins = start**2, stop**2 - 2 * rate * (knot - left)
     return max(float(right), grid[1]), min(origins) - error, max(origins) + error
 
@@ -329,6 +331,10 @@ def _clock_stage(model, poly, limits, left, rate, execution, need_lower, depth):
 
 def _clock_proof(poly, limits, clock, s, x, u, model, depth):
     v, times, single = clock
+    dtype = np.float32 if single else np.float64
+    tiny = float(np.finfo(dtype).tiny)
+    if any(0 < abs(knot) < tiny for knots in (s, model[0]) for knot in knots):
+        return np.zeros(len(u), dtype=bool)
     curved = poly is not None and np.any(poly[1][:, :, 1:])
     constant = poly is not None and not curved and not np.any(np.diff(poly[1], axis=0))
     bounds = limits.get("vlim")
@@ -353,7 +359,6 @@ def _clock_proof(poly, limits, clock, s, x, u, model, depth):
             if not safe[i]:
                 continue
         try:
-            dtype = np.float32 if single else np.float64
             grid = s[i : i + 2]
             execution = _execution_bounds(
                 grid, start, stop, rate, times[i : i + 2], dtype, i == len(u) - 1
@@ -371,7 +376,21 @@ def _clock_proof(poly, limits, clock, s, x, u, model, depth):
     return safe & _constant_speed_proof(poly, limits, v, times, u, single)
 
 
+def _fused_bound(speed, rate, start, stop, dtype):
+    """Round the fused speed outward in the direction of the speed change."""
+    elapsed = Fraction(float(dtype(stop) - dtype(start)))
+    exact = Fraction(speed) + Fraction(rate) * elapsed
+    direction = inf if rate >= 0 else -inf
+    if dtype == np.float64:
+        return _outward(exact, direction)
+    rounded = dtype(float(exact))
+    if (rate >= 0 and float(rounded) < exact) or (rate < 0 and float(rounded) > exact):
+        rounded = np.nextafter(rounded, dtype(direction))
+    return float(rounded)
+
+
 def _constant_speed_proof(poly, limits, v, times, u, single):
+    dtype = np.float32 if single else np.float64
     last = times[1:] if single else np.nextafter(times[1:], times[:-1])
     dt = last - times[:-1]
     end = v[:-1] + u * dt
@@ -404,11 +423,13 @@ def _constant_speed_proof(poly, limits, v, times, u, single):
             width = Fraction(last[i]) - Fraction(times[i])
             exact = Fraction(v[i]) + Fraction(u[i]) * width
             speeds = [Fraction(low[i]), Fraction(high[i]), Fraction(v[i + 1])]
-            if i == len(u) - 1 and u[i] < 0 and (exact <= 0 or end[i] <= 0):
+            fused = _fused_bound(v[i], u[i], times[i], last[i], dtype)
+            if i == len(u) - 1 and u[i] < 0 and min(exact, end[i], fused) <= 0:
+                speeds.append(_fused_bound(v[-1], -u[i], times[i], times[-1], dtype))
                 full = Fraction(times[-1]) - Fraction(times[-2])
                 speeds.extend((0, Fraction(v[-1]) - Fraction(u[i]) * full))
             else:
-                speeds.append(exact)
+                speeds.extend((exact, fused))
             safe[i] = minimum <= min(speeds) and max(speeds) <= maximum
     return safe
 

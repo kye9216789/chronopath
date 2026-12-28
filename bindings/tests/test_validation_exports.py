@@ -294,3 +294,39 @@ def test_curved_position_quantization(dtype):
         traj.times[-1] *= 2
         with pytest.raises(ValueError, match="timing"):
             cp.verify_between_nodes(path, traj, [V([4])])
+
+
+@pytest.mark.parametrize(
+    "length, speeds, rate, total, limit",
+    [
+        (
+            2.642696724966617,
+            [0.19480010486875682, 2.700442933427136],
+            1.3725458709098215,
+            1.8255439629842465,
+            [-100, 13.50221466713568],
+        ),
+        (
+            1.5569343186756854,
+            [3.445193041429402, 0.7352123968009967],
+            -3.638181035774168,
+            0.7448724013404543,
+            [3.6760619840049826, 100],
+        ),
+    ],
+)
+def test_fused_speed_limit(length, speeds, rate, total, limit):
+    s, v = np.array([0.0, length]), np.array(speeds)
+    path = ta.PiecewisePolynomialPath([-1, length + 2], np.array([[[5.0]], [[0.0]]]))
+    t = np.nextafter(total, 0.0)
+    fused = float(Fraction(v[0]) + Fraction(rate) * Fraction(t))
+    assert limit[0] <= 5 * (v[0] + rate * t) <= limit[1]
+    assert not limit[0] <= 5 * fused <= limit[1]
+    u = np.array([rate])
+    for value in (
+        Profile(s, v * v, u, total, v, u),
+        ta.ParametrizeConstAccel(path, s, v, packed=np.r_[v * v, u, total]),
+        ta.ParametrizeConstAccel(path, s, v),
+    ):
+        assert cp.verify_between_nodes(path, value, [V([limit])]).verdict == "sampled"
+        assert cp.verify_between_nodes(path, value, [V([20])]).verdict == "proven"
