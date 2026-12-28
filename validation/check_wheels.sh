@@ -53,14 +53,23 @@ import re
 import sys
 from pathlib import Path
 
+def wheel_tags(wheel):
+    parts = wheel.stem.lower().split("-")
+    if (not wheel.name.endswith(".whl") or len(parts) not in (5, 6)
+            or not parts[0] or not parts[1]
+            or (len(parts) == 6 and not re.match(r"[0-9]", parts[2]))
+            or any(not all(field.split(".")) for field in parts[-3:])):
+        raise SystemExit(f"Invalid wheel filename: {wheel.name}")
+    dist = re.sub(r"[-_.]+", "-", parts[0])
+    py, abi, plat = parts[-3:]
+    return set(itertools.product([dist], py.split("."), abi.split("."), plat.split(".")))
+
+tag_sets = [wheel_tags(wheel) for folder in map(Path, sys.argv[1:]) for wheel in folder.glob("*.whl")]
 seen = set()
-for folder in map(Path, sys.argv[1:]):
-    for wheel in folder.glob("*.whl"):
-        dist, version, *build, py, abi, plat = wheel.stem.lower().split("-")
-        tags = set(itertools.product([re.sub(r"[-_.]+", "-", dist)], py.split("."), abi.split("."), plat.split(".")))
-        if duplicate := seen & tags:
-            raise SystemExit(f"Duplicate wheel tag {min(duplicate)}")
-        seen.update(tags)
+for tags in tag_sets:
+    if duplicate := seen & tags:
+        raise SystemExit(f"Duplicate wheel tag {min(duplicate)}")
+    seen.update(tags)
 PY
     core=$(single_wheel "$target")
     compat=$(single_wheel "$3")

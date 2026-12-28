@@ -94,14 +94,28 @@ jobs:
           python - <<'PY'
           import itertools, re, shutil
           from pathlib import Path
-          seen = set()
+
+          def wheel_tags(wheel):
+              parts = wheel.stem.lower().split("-")
+              if (not wheel.name.endswith(".whl") or len(parts) not in (5, 6)
+                      or not parts[0] or not parts[1]
+                      or (len(parts) == 6 and not re.match(r"[0-9]", parts[2]))
+                      or any(not all(field.split(".")) for field in parts[-3:])):
+                  raise SystemExit(f"Invalid wheel filename: {wheel.name}")
+              dist = re.sub(r"[-_.]+", "-", parts[0])
+              py, abi, plat = parts[-3:]
+              return set(itertools.product([dist], py.split("."), abi.split("."), plat.split(".")))
+
+          wheels = {}
           for folder in Path("qualified").iterdir():
               wheel, = folder.rglob("*.whl")
-              dist, version, *build, py, abi, plat = wheel.stem.lower().split("-")
-              tags = set(itertools.product([re.sub(r"[-_.]+", "-", dist)], py.split("."), abi.split("."), plat.split(".")))
+              wheels[wheel] = wheel_tags(wheel)
+          seen = set()
+          for tags in wheels.values():
               if duplicate := seen & tags:
                   raise SystemExit(f"Duplicate wheel tag {min(duplicate)}")
               seen.update(tags)
+          for wheel in wheels:
               shutil.copyfile(wheel, Path("dist", wheel.name))
           PY
           cd dist
