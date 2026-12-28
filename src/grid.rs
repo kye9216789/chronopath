@@ -1,11 +1,9 @@
-//! Nonuniform path grid with optional prescribed squared speeds.
 use crate::{
     Error, finite,
     physical::{Bounds, Row},
 };
 
 pub(crate) fn q(v: f64) -> num_rational::BigRational {
-    // Constructor boundaries reject nonfinite data before conversion.
     num_rational::BigRational::from_float(v).expect("finite stage input")
 }
 
@@ -15,8 +13,6 @@ pub enum Endpoint {
     Right,
 }
 
-/// An affine constraint on adjacent squared speeds. Keep the difference
-/// form for evaluation so a short step does not erase the state term.
 #[derive(Debug, Clone, Copy)]
 pub struct Adjacent {
     pub(crate) row: Row,
@@ -44,7 +40,6 @@ impl Adjacent {
     pub fn bounds(&self) -> Bounds {
         self.row.bounds
     }
-    /// Coefficients for a two-variable LP. Reject lost state contributions.
     pub fn coefficients(&self) -> Result<(f64, f64), Error> {
         let slope = finite(self.row.a / self.span)?;
         if self.row.a != 0. && slope == 0. {
@@ -127,7 +122,6 @@ impl Grid {
     pub fn stage(&self, i: usize) -> Option<&[Adjacent]> {
         self.stages.get(i).map(Vec::as_slice)
     }
-    /// Reconstruct the full profile from free values in node order.
     pub fn expand(&self, free: &[f64]) -> Result<Vec<f64>, Error> {
         if free.iter().any(|&v| !v.is_finite() || v < 0.)
             || free.len() != self.fixed.iter().filter(|x| x.is_none()).count()
@@ -157,6 +151,27 @@ impl ReachGrid {
         })
     }
 
+    pub fn from_rows(nodes: &[f64], stages: Vec<Vec<[f64; 4]>>) -> Result<Self, Error> {
+        if nodes.len() != stages.len() {
+            return Err(Error::InvalidInput);
+        }
+        let mut grid = Self::new(nodes)?;
+        for (stage, rows) in stages.into_iter().enumerate() {
+            for row in rows {
+                let row = grid.stage_row(stage, row)?;
+                grid.stages[stage].push(row);
+            }
+        }
+        Ok(grid)
+    }
+
+    fn stage_row(&self, stage: usize, [a, b, lower, upper]: [f64; 4]) -> Result<Row, Error> {
+        if stage >= self.nodes() || (stage == self.spans.len() && a != 0.) {
+            return Err(Error::InvalidInput);
+        }
+        Row::extended(a, b, Bounds::extended(lower, upper)?)
+    }
+
     pub fn add(
         &mut self,
         stage: usize,
@@ -165,23 +180,10 @@ impl ReachGrid {
         lower: f64,
         upper: f64,
     ) -> Result<(), Error> {
-        if !(a.is_finite()
-            && b.is_finite()
-            && lower <= upper
-            && lower < f64::INFINITY
-            && upper > f64::NEG_INFINITY)
-            || (stage == self.spans.len() && a != 0.)
-        {
-            return Err(Error::InvalidInput);
-        }
-        self.stages
-            .get_mut(stage)
-            .ok_or(Error::InvalidInput)?
-            .push(Row {
-                a,
-                b,
-                bounds: Bounds { lower, upper },
-            });
+        let row = self
+            .stage_row(stage, [a, b, lower, upper])?
+            .check_constant()?;
+        self.stages[stage].push(row);
         Ok(())
     }
 

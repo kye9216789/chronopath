@@ -1,4 +1,3 @@
-//! Path coordinate in m, revolute positions in rad, prismatic in m.
 use crate::{Error, finite};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -13,6 +12,13 @@ impl Bounds {
         }
         Ok(Self { lower, upper })
     }
+    pub(crate) fn extended(lower: f64, upper: f64) -> Result<Self, Error> {
+        if lower <= upper && lower < f64::INFINITY && upper > f64::NEG_INFINITY {
+            Ok(Self { lower, upper })
+        } else {
+            Err(Error::InvalidInput)
+        }
+    }
     fn validate(self) -> Result<(), Error> {
         Self::new(self.lower, self.upper).map(|_| ())
     }
@@ -21,7 +27,6 @@ impl Bounds {
     }
 }
 
-/// One joint's derivatives with respect to path position.
 #[derive(Debug, Clone, Copy)]
 pub struct Joint {
     pub tangent: f64,
@@ -30,8 +35,6 @@ pub struct Joint {
     pub acceleration: Bounds,
 }
 
-/// Path-projected inverse dynamics in N m (revolute) or N (prismatic).
-/// tau = inertia*u + quadratic*x + bias. Coefficients may couple joints.
 #[derive(Debug, Clone, Copy)]
 pub struct Torque {
     pub inertia: f64,
@@ -40,7 +43,6 @@ pub struct Torque {
     pub limits: Bounds,
 }
 
-/// A two-sided stage constraint: bounds.lower <= a*u + b*x <= bounds.upper.
 #[derive(Debug, Clone, Copy)]
 pub struct Row {
     pub a: f64,
@@ -50,23 +52,26 @@ pub struct Row {
 impl Row {
     pub fn new(a: f64, b: f64, bounds: Bounds) -> Result<Self, Error> {
         bounds.validate()?;
+        Self::extended(a, b, bounds)?.check_constant()
+    }
+    pub(crate) fn extended(a: f64, b: f64, bounds: Bounds) -> Result<Self, Error> {
         if !a.is_finite() || !b.is_finite() {
             return Err(Error::InvalidInput);
         }
-        if a == 0. && b == 0. && !bounds.contains(0.) {
+        Ok(Self { a, b, bounds })
+    }
+    pub(crate) fn check_constant(self) -> Result<Self, Error> {
+        if self.a == 0. && self.b == 0. && !self.bounds.contains(0.) {
             return Err(Error::Infeasible);
         }
-        Ok(Self { a, b, bounds })
+        Ok(self)
     }
 }
 
-/// Constraints for one sampled pose. Torque rows are optional.
 pub fn rows(joints: &[Joint], torques: &[Torque]) -> Result<Vec<Row>, Error> {
     node_rows(joints, torques, false)
 }
 
-/// A locked stop has identically zero velocity. Retain its acceleration
-/// and effort rows, including any touching constants.
 pub(crate) fn node_rows(
     joints: &[Joint],
     torques: &[Torque],

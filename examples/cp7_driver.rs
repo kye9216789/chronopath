@@ -1,14 +1,10 @@
 use chronopath::{
-    grid::{Endpoint, Grid},
+    grid::{Endpoint, Grid, ReachGrid},
     physical::{Bounds, Row},
+    reachability::Interval,
 };
 use std::io::{self, Read};
 
-// Input format:
-// Line 1: nodes (space-separated f64)
-// Line 2: fixed (space-separated: "None" or f64)
-// Line 3: start (f64)
-// Remaining lines: stage_idx side(L|R) a b lower upper
 fn main() {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input).unwrap();
@@ -39,6 +35,12 @@ fn main() {
             return;
         }
     };
+    let mut reach = ReachGrid::new(&nodes).unwrap();
+    for (i, x) in fixed.iter().enumerate() {
+        if let Some(x) = x {
+            reach.add(i, 0., 1., *x, *x).unwrap();
+        }
+    }
     for line in lines {
         let parts: Vec<&str> = line.split_whitespace().collect();
         let i: usize = parts[0].parse().unwrap();
@@ -62,6 +64,19 @@ fn main() {
             println!("ADD_ERR {e:?}");
             return;
         }
+        let span = 2. * (nodes[i + 1] - nodes[i]);
+        let (a, b, lo, hi) = match side {
+            Endpoint::Left => (a, b, lo, hi),
+            Endpoint::Right if a == 0. && b != 0. => {
+                let (l, h) = if b > 0. { (lo, hi) } else { (hi, lo) };
+                (span, 1., l / b, h / b)
+            }
+            Endpoint::Right => (b.mul_add(span, a), b, lo, hi),
+        };
+        if let Err(e) = reach.add(i, a, b, lo, hi) {
+            println!("ADD_ERR {e:?}");
+            return;
+        }
     }
     if std::env::args().nth(1).as_deref() == Some("--phase-one") {
         match g.phase_one() {
@@ -70,33 +85,37 @@ fn main() {
         }
         return;
     }
-    match g.controllable() {
-        Ok(k) => {
-            println!("K_OK");
-            for iv in &k {
-                println!("{:.17e} {:.17e}", iv.lo, iv.hi);
-            }
+    let p = reach
+        .reachability(
+            Interval::new(start, start).unwrap(),
+            Interval::new(0., f64::INFINITY).unwrap(),
+        )
+        .unwrap();
+    if p.controllable.iter().all(Option::is_some) {
+        println!("K_OK");
+        for iv in p.controllable.iter().flatten() {
+            println!("{:.17e} {:.17e}", iv.lo, iv.hi);
         }
-        Err(e) => println!("K_ERR {e:?}"),
+    } else {
+        println!("K_ERR Infeasible");
     }
-    match g.solve(start) {
-        Ok(p) => {
-            println!("SOLVE_OK {:.17e}", p.seconds);
-            println!(
-                "{}",
-                p.x.iter()
-                    .map(|v| format!("{v:.17e}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            println!(
-                "{}",
-                p.u.iter()
-                    .map(|v| format!("{v:.17e}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-        }
-        Err(e) => println!("SOLVE_ERR {e:?}"),
+    if let Some(seconds) = p.seconds {
+        println!("SOLVE_OK {:.17e}", seconds);
+        println!(
+            "{}",
+            p.x.iter()
+                .map(|v| format!("{v:.17e}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        println!(
+            "{}",
+            p.u.iter()
+                .map(|v| format!("{v:.17e}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    } else {
+        println!("SOLVE_ERR {:?}", p.status);
     }
 }

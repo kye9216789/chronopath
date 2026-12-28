@@ -196,6 +196,12 @@ def test_cancelling_duration(backend):
         rows = [[(0, 3, 0, 1), (1, 0, -inf, limit)], [(1, 0, -1, 1)], []]
         r, = _native.reachability([0., .5, 1.], [(rows, (0, 1), ZERO)], backend)
         y = Q(1, 3) + Q(limit)
+        if backend == "cpu" or r["unresolved_predicates"]:
+            x = Q(1 / 3)
+            assert 3 * x < 1 < 3 * Q(np.nextafter(float(x), inf))
+            y = x + Q(limit)
+            assert r["x"] == [float(x), float(y), 0.]
+            assert Q(r["x"][1]) - x == Q(r["u"][0]) == Q(limit)
         expected = 1 / (sqrt(1 / 3) + sqrt(y)) + 1 / sqrt(y)
         assert r["status"] == "Ok"
         assert r["seconds"] == pytest.approx(expected, rel=1e-9)
@@ -267,3 +273,11 @@ def test_nonuniform_cruise_batch(backend):
     np.testing.assert_allclose([r["x"] for r in results], np.tile(expected, (512, 1)),
                                atol=tol, rtol=0.)
     np.testing.assert_allclose([r["seconds"] for r in results], duration, atol=tol, rtol=0.)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_constant_contradiction_is_lane_local(backend):
+    bad = ([[(0, 0, 1, inf)], []], ZERO, (1, 1))
+    good = ([[(0, 0, -inf, 0)], []], ZERO, (1, 1))
+    results = _native.reachability([0., .5], [bad, good], backend)
+    assert [r["status"] for r in results] == ["Infeasible", "Ok"]

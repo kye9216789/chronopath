@@ -1,11 +1,27 @@
-//! Backward projection in (x,u), then greedy forward selection.
-//! Use exact rationals for the represented data until profile export.
 use crate::{
     Error, finite,
-    grid::{Adjacent, Endpoint, Grid, q},
+    grid::ReachGrid,
+    interior::{Envelope, Line, Range, compare, difference, eliminate, quotient},
+    physical::Row,
 };
 use num_rational::BigRational as Q;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::{Float, One, ToPrimitive, Zero};
+
+fn q(v: f64) -> Q {
+    let (m, e, sign) = v.integer_decode();
+    if m == 0 {
+        return Q::zero();
+    }
+    let shift = m.trailing_zeros();
+    let m = (m >> shift) as i64 * sign as i64;
+    let e = e + shift as i16;
+    let (n, d) = Q::from_integer(m.into()).into_raw();
+    Q::new_raw(n << e.max(0) as usize, d << (-e).max(0) as usize)
+}
+
+fn product(a: &Q, b: &Q) -> Q {
+    Q::new_raw(a.numer() * b.numer(), a.denom() * b.denom())
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Interval {
@@ -21,18 +37,7 @@ fn export(v: &Q) -> Result<f64, Error> {
     Ok(x)
 }
 
-#[derive(Clone)]
-struct Region {
-    lo: Q,
-    hi: Option<Q>,
-}
-impl Region {
-    fn node(fixed: Option<f64>) -> Self {
-        Self {
-            lo: fixed.map_or_else(Q::zero, q),
-            hi: fixed.map(q),
-        }
-    }
+impl Range {
     fn export(&self) -> Result<Interval, Error> {
         Ok(Interval {
             lo: export(&self.lo)?,
@@ -44,194 +49,7 @@ impl Region {
                 .unwrap_or(f64::INFINITY),
         })
     }
-    // Intersect with c*x <= d without discarding any nonzero determinant.
-    fn restrict(&mut self, c: Q, d: Q) -> Result<(), Error> {
-        if c > Q::zero() {
-            let bound = d / c;
-            if self.hi.as_ref().is_none_or(|hi| &bound < hi) {
-                self.hi = Some(bound);
-            }
-        } else if c < Q::zero() {
-            let bound = d / c;
-            if bound > self.lo {
-                self.lo = bound;
-            }
-        } else if d < Q::zero() {
-            return Err(Error::Infeasible);
-        }
-        if self.hi.as_ref().is_some_and(|hi| hi < &self.lo) {
-            return Err(Error::Infeasible);
-        }
-        Ok(())
-    }
 }
-
-/// For a right-end row substitute y=x+span*u before eliminating u.
-fn terms(row: &Adjacent, span: &Q) -> (Q, Q) {
-    let b = q(row.row.b);
-    let a = q(row.row.a);
-    match row.at {
-        Endpoint::Left => (a, b),
-        Endpoint::Right => (a + span * &b, b),
-    }
-}
-
-fn project(
-    rows: &[Adjacent],
-    fixed: Option<f64>,
-    next: &Region,
-    span: &Q,
-) -> Result<Region, Error> {
-    let mut x = Region::node(fixed);
-    let endpoint = |v: &Q| (q(-1.) / span, v / span);
-    let mut lower = vec![endpoint(&next.lo)];
-    let mut upper = Vec::new();
-    if let Some(hi) = &next.hi {
-        upper.push(endpoint(hi));
-    }
-    for row in rows {
-        let (a, b) = terms(row, span);
-        let bounds = row.bounds();
-        if a.is_zero() {
-            x.restrict(b.clone(), q(bounds.upper))?;
-            x.restrict(-b, -q(bounds.lower))?;
-        } else {
-            let slope = -b / &a;
-            let (lo, hi) = if a > Q::zero() {
-                (bounds.lower, bounds.upper)
-            } else {
-                (bounds.upper, bounds.lower)
-            };
-            lower.push((slope.clone(), q(lo) / &a));
-            upper.push((slope, q(hi) / a));
-        }
-    }
-    crate::interior::eliminate(&lower, &upper, |a, b| x.restrict(a, b))?;
-    Ok(x)
-}
-
-fn successor(rows: &[Adjacent], span: &Q, x: &Q, next: &Region) -> Result<Q, Error> {
-    // Backward projection established viability, so only upper endpoints
-    // can determine the maximum. Do not reconstruct an expanded x,y row.
-    let mut best = next.hi.clone();
-    for row in rows {
-        let (a, b) = terms(row, span);
-        if !a.is_zero() {
-            let bound = if a > Q::zero() {
-                row.bounds().upper
-            } else {
-                row.bounds().lower
-            };
-            let y = x + span * ((q(bound) - b * x) / a);
-            if best.as_ref().is_none_or(|hi| &y < hi) {
-                best = Some(y);
-            }
-        }
-    }
-    best.filter(|y| y >= &next.lo).ok_or(Error::Numerical)
-}
-
-// Check the actual output, using uncancelled physical terms. The contribution
-// from quantizing the two nodes is capped independently of the grid spacing.
-fn verify(row: &Adjacent, left: f64, right: f64, u: f64, span: f64) -> Result<(), Error> {
-    let state = match row.at {
-        Endpoint::Left => left,
-        Endpoint::Right => right,
-    };
-    let (a, b) = (row.row.a, row.row.b);
-    let bx = finite(b * state)?;
-    let value = finite(a.mul_add(u, bx))?;
-    let limit = value.clamp(row.bounds().lower, row.bounds().upper);
-    let violation = (value - limit).abs();
-    if violation == 0. {
-        return Ok(());
-    }
-    let scale = finite(a * u)?.abs().max(bx.abs()).max(limit.abs());
-    let eps = f64::EPSILON;
-    let quantization = a.abs() * (eps * left + eps * right) / span;
-    let allowance = 16. * eps * scale + quantization.min(eps.sqrt() * scale);
-    if violation > allowance {
-        return Err(Error::Numerical);
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-pub struct Profile {
-    pub controllable: Vec<Interval>,
-    pub x: Vec<f64>,
-    pub u: Vec<f64>,
-    pub seconds: f64,
-}
-
-impl Grid {
-    fn regions(&self) -> Result<Vec<Region>, Error> {
-        if self.fixed.last() == Some(&None) {
-            return Err(Error::InvalidInput);
-        }
-        let mut k: Vec<_> = self.fixed.iter().copied().map(Region::node).collect();
-        for i in (0..self.stages.len()).rev() {
-            k[i] = project(&self.stages[i], self.fixed[i], &k[i + 1], &q(self.spans[i]))?;
-        }
-        Ok(k)
-    }
-    /// Prescribe final squared speed. Intervals are rounded to nearest f64.
-    pub fn controllable(&self) -> Result<Vec<Interval>, Error> {
-        self.regions()?.iter().map(Region::export).collect()
-    }
-    /// Start is a squared speed. Unbounded or unresolved outputs are numerical errors.
-    pub fn solve(&self, start: f64) -> Result<Profile, Error> {
-        if !start.is_finite() || start < 0. {
-            return Err(Error::InvalidInput);
-        }
-        let k = self.regions()?;
-        let controllable: Vec<_> = k.iter().map(Region::export).collect::<Result<_, _>>()?;
-        if start < controllable[0].lo || start > controllable[0].hi {
-            return Err(Error::Infeasible);
-        }
-        let mut current = q(start);
-        // A rounded interval endpoint can fall just outside the real set.
-        // Keep the supplied start in the output and audit it like every node.
-        if current < k[0].lo {
-            current = k[0].lo.clone();
-        }
-        if let Some(hi) = &k[0].hi
-            && current > *hi
-        {
-            current = hi.clone();
-        }
-        let mut x = vec![start];
-        let mut u = Vec::new();
-        let mut seconds = 0.;
-        for (i, rows) in self.stages.iter().enumerate() {
-            let span = self.spans[i];
-            current = successor(rows, &q(span), &current, &k[i + 1])?;
-            let next = export(&current)?;
-            if x[i] == 0. && next == 0. {
-                return Err(Error::GreedyStop);
-            }
-            let acceleration = finite((next - x[i]) / span)?;
-            for row in rows {
-                verify(row, x[i], next, acceleration, span)?;
-            }
-            let time = span / (x[i].sqrt() + next.sqrt());
-            if !time.is_normal() {
-                return Err(Error::Numerical);
-            }
-            seconds = finite(seconds + time)?;
-            x.push(next);
-            u.push(acceleration);
-        }
-        Ok(Profile {
-            controllable,
-            x,
-            u,
-            seconds,
-        })
-    }
-}
-
-use crate::{grid::ReachGrid, physical::Row};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -267,7 +85,7 @@ impl Interval {
     }
 }
 
-impl Region {
+impl Range {
     fn intersect(&self, interval: Interval) -> Option<Self> {
         let mut r = self.clone();
         r.lo = r.lo.max(q(interval.lo));
@@ -278,14 +96,13 @@ impl Region {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Projection<'a> {
+enum Pass<'a> {
     Local,
-    Backward(&'a Q, &'a Region),
-    Forward(&'a Q, &'a Region),
+    Backward(&'a Q, &'a Range, Option<Q>),
+    Forward(&'a Q, &'a Range),
 }
 
-fn extrema(rows: &[Row], mut range: Region, pass: Projection<'_>) -> Option<Region> {
+fn extrema(rows: &[Row], mut range: Range, pass: Pass<'_>) -> Option<Range> {
     let mut lower = Vec::new();
     let mut upper = Vec::new();
     let mut plane = |a: Q, b: Q, d: Q| {
@@ -297,25 +114,35 @@ fn extrema(rows: &[Row], mut range: Region, pass: Projection<'_>) -> Option<Regi
             } else {
                 &mut lower
             };
-            lines.push((-b / &a, d / a));
+            lines.push(Line(quotient(&-b, &a), quotient(&d, &a)));
             Some(())
         }
     };
     for row in rows {
         let b = q(row.b);
         let mut a = q(row.a);
-        if let Projection::Forward(span, _) = pass {
-            a -= span * &b;
+        if let Pass::Forward(span, _) = pass {
+            a = difference(&a, &product(span, &b));
         }
+        let bound = |d: f64, lower: bool| {
+            let value = q(d);
+            if let Pass::Backward(_, _, Some(gap)) = &pass
+                && lower == (row.a > 0.)
+            {
+                return value + &a * gap;
+            }
+            value
+        };
         if row.bounds.upper.is_finite() {
-            plane(a.clone(), b.clone(), q(row.bounds.upper))?;
+            plane(a.clone(), b.clone(), bound(row.bounds.upper, false))?;
         }
         if row.bounds.lower.is_finite() {
-            plane(-a, -b, -q(row.bounds.lower))?;
+            let d = bound(row.bounds.lower, true);
+            plane(-a, -b, -d)?;
         }
     }
-    if let Projection::Backward(span, other) | Projection::Forward(span, other) = pass {
-        let a = if matches!(pass, Projection::Forward(..)) {
+    if let Pass::Backward(span, other, _) | Pass::Forward(span, other) = pass {
+        let a = if matches!(pass, Pass::Forward(..)) {
             -span
         } else {
             span.clone()
@@ -325,12 +152,69 @@ fn extrema(rows: &[Row], mut range: Region, pass: Projection<'_>) -> Option<Regi
             plane(a, q(1.), hi.clone())?;
         }
     }
-    for (m, c) in lower {
-        for (n, d) in &upper {
-            range.restrict(&m - n, d - &c).ok()?;
-        }
-    }
+    eliminate(Envelope { lower, upper }, &mut range).ok()?;
     Some(range)
+}
+
+pub(crate) fn round_outward(value: &mut Q, upper: bool) -> Result<(), Error> {
+    if value.is_zero() {
+        *value = Q::zero();
+        return Ok(());
+    }
+    const EXACT_BITS: u64 = 256;
+    const FRACTION_BITS: i64 = 192;
+    if value.numer().bits().max(value.denom().bits()) <= EXACT_BITS {
+        return Ok(());
+    }
+    let exponent = value.numer().bits() as i64 - value.denom().bits() as i64;
+    if !(-1100..=1024).contains(&exponent) {
+        return Err(Error::Numerical);
+    }
+    let shift = FRACTION_BITS - exponent;
+    let negative = value.numer() < Q::zero().numer();
+    let mut n = value.numer().magnitude() << shift.max(0) as usize;
+    let d = value.denom().magnitude() << (-shift).max(0) as usize;
+    if upper != negative {
+        n += &d - 1u32;
+    }
+    *value = Q::new(
+        ((n / d) << (-shift).max(0) as usize).into(),
+        Q::one().to_integer() << shift.max(0) as usize,
+    );
+    if negative {
+        *value = -value.clone();
+    }
+    Ok(())
+}
+
+impl Range {
+    fn bounded(mut self) -> Result<Self, Error> {
+        round_outward(&mut self.lo, false)?;
+        if let Some(h) = &mut self.hi {
+            round_outward(h, true)?;
+        }
+        Ok(self)
+    }
+    fn inward(&self) -> Result<Self, Error> {
+        let lo = export_witness(&self.lo)?;
+        let lo = if q(lo) < self.lo {
+            q(finite(lo.next_up())?)
+        } else {
+            q(lo)
+        };
+        let hi = self
+            .hi
+            .as_ref()
+            .map(|h| {
+                let x = export_witness(h)?;
+                Ok(if q(x) > *h { q(x.next_down()) } else { q(x) })
+            })
+            .transpose()?;
+        if hi.as_ref().is_some_and(|v| v < &lo) {
+            return Err(Error::Numerical);
+        }
+        Ok(Self { lo, hi })
+    }
 }
 
 fn export_witness(value: &Q) -> Result<f64, Error> {
@@ -357,10 +241,22 @@ fn segment_seconds(span: f64, x: f64, y: f64) -> Result<f64, Error> {
     Ok(seconds)
 }
 
-fn export_sets(sets: &[Option<Region>]) -> Result<Vec<Option<Interval>>, Error> {
+fn export_sets(sets: &[Option<Range>]) -> Result<Vec<Option<Interval>>, Error> {
     sets.iter()
-        .map(|s| s.as_ref().map(Region::export).transpose())
+        .map(|s| s.as_ref().map(Range::export).transpose())
         .collect()
+}
+
+pub(crate) fn valid(rows: &[Row], x: &Q, acc: &Q, exported: &Q) -> bool {
+    rows.iter().all(|r| {
+        let b = product(&q(r.b), x);
+        let a = q(r.a);
+        [acc, exported].iter().all(|&v| {
+            let z = difference(&b, &-product(&a, v));
+            (!r.bounds.lower.is_finite() || !compare(&z, &q(r.bounds.lower)).is_lt())
+                && (!r.bounds.upper.is_finite() || !compare(&z, &q(r.bounds.upper)).is_gt())
+        })
+    })
 }
 
 impl ReachGrid {
@@ -376,7 +272,7 @@ impl ReachGrid {
     ) -> Result<Reachability, Error> {
         Interval::new(start.lo, start.hi)?;
         Interval::new(end.lo, end.hi)?;
-        match self.exact_reachability(start, end, extrema) {
+        match self.project_chain(start, end, extrema) {
             Err(Error::Numerical) => Ok(Reachability {
                 status: Status::UnresolvedPredicate,
                 unresolved_predicates: 1,
@@ -394,7 +290,7 @@ impl ReachGrid {
         }
     }
 
-    fn exact_reachability(
+    fn project_chain(
         &self,
         start: Interval,
         end: Interval,
@@ -405,29 +301,37 @@ impl ReachGrid {
         let feasible: Vec<_> = self
             .stages
             .iter()
-            .map(|rows| extrema(rows, Region::node(None), Projection::Local))
+            .map(|rows| extrema(rows, Range::node(None), Pass::Local))
             .collect();
         let mut k = vec![None; n + 1];
         let mut l = vec![None; n + 1];
         k[n] = feasible[n].as_ref().and_then(|r| r.intersect(end));
         l[0] = feasible[0].as_ref().and_then(|r| r.intersect(start));
         for i in (0..n).rev() {
-            k[i] = k[i + 1].as_ref().and_then(|next| {
-                extrema(
-                    &self.stages[i],
-                    Region::node(None),
-                    Projection::Backward(&spans[i], next),
-                )
-            });
+            k[i] = k[i + 1]
+                .as_ref()
+                .and_then(|next| {
+                    extrema(
+                        &self.stages[i],
+                        Range::node(None),
+                        Pass::Backward(&spans[i], next, None),
+                    )
+                })
+                .map(Range::bounded)
+                .transpose()?;
         }
         for i in 0..n {
-            l[i + 1] = l[i].as_ref().and_then(|prev| {
-                extrema(
-                    &self.stages[i],
-                    feasible[i + 1].clone()?,
-                    Projection::Forward(&spans[i], prev),
-                )
-            });
+            l[i + 1] = l[i]
+                .as_ref()
+                .and_then(|prev| {
+                    extrema(
+                        &self.stages[i],
+                        feasible[i + 1].clone()?,
+                        Pass::Forward(&spans[i], prev),
+                    )
+                })
+                .map(Range::bounded)
+                .transpose()?;
         }
         let mut result = Reachability {
             feasible: export_sets(&feasible)?,
@@ -442,20 +346,92 @@ impl ReachGrid {
             active_ties: false,
             monotone_successor: false,
         };
-        let Some(initial) = k[0].as_ref().and_then(|r| r.intersect(start)) else {
+        let Some(_) = k[0].as_ref().and_then(|r| r.intersect(start)) else {
             return Ok(result);
         };
+        for reserve in [false, true] {
+            if self
+                .rollout(start, &spans, &k, &mut result, reserve)
+                .is_ok()
+                && (!reserve || result.status == Status::Ok)
+            {
+                break;
+            }
+            result.status = Status::UnresolvedPredicate;
+            result.greedy_stop_stage = None;
+            result.active_ties = false;
+            result.x.clear();
+            result.u.clear();
+        }
+        if result.status == Status::UnresolvedPredicate {
+            result.unresolved_predicates = 1;
+        }
+        if result.status != Status::Ok {
+            return Ok(result);
+        }
+        if let Some(profiles) = profiles {
+            for (back, forward) in k.into_iter().zip(l) {
+                let (Some(b), Some(f)) = (back, forward) else {
+                    return Err(Error::Numerical);
+                };
+                let fast = match (b.hi, f.hi) {
+                    (Some(x), Some(y)) => x.min(y),
+                    (x, y) => x.or(y).ok_or(Error::Numerical)?,
+                };
+                profiles.push((fast.reduced(), b.lo.max(f.lo).reduced()));
+            }
+        }
+        Ok(result)
+    }
+
+    fn rollout(
+        &self,
+        start: Interval,
+        spans: &[Q],
+        k: &[Option<Range>],
+        result: &mut Reachability,
+        reserve: bool,
+    ) -> Result<(), Error> {
+        let n = self.spans.len();
+        let mut inner = vec![Range::node(None); n + 1];
+        inner[n] = k[n].as_ref().ok_or(Error::Numerical)?.inward()?;
+        for i in (0..n).rev() {
+            let neighbor = &inner[i + 1];
+            let gap = if reserve
+                && let Some(hi) = &neighbor.hi
+                && hi > &neighbor.lo
+            {
+                let y = export(hi)?;
+                Some(q(y - y.next_down()) / &spans[i])
+            } else {
+                None
+            };
+            let back = extrema(
+                &self.stages[i],
+                Range::node(None),
+                Pass::Backward(&spans[i], neighbor, gap),
+            )
+            .ok_or(Error::Numerical)?;
+            inner[i] = back.inward()?;
+        }
+        let initial = inner[0].intersect(start).ok_or(Error::Numerical)?;
         let Some(mut x) = initial.hi else {
             result.status = Status::Unbounded;
             result.greedy_stop_stage = Some(0);
-            return Ok(result);
+            return Ok(());
         };
+        let mut ceiling = k[0]
+            .as_ref()
+            .and_then(|r| r.intersect(start))
+            .and_then(|r| r.hi)
+            .ok_or(Error::Numerical)?;
         result.x.push(export_witness(&x)?);
         let mut seconds = 0.;
         let mut monotone = true;
         for (i, span) in spans.iter().enumerate() {
-            let mut best = k[i + 1].as_ref().ok_or(Error::Numerical)?.hi.clone();
+            let mut best = inner[i + 1].hi.clone();
             let mut tied = false;
+            let mut decreasing_limit: Option<Q> = None;
             for row in &self.stages[i] {
                 let d = if row.a > 0. {
                     row.bounds.upper
@@ -467,12 +443,27 @@ impl ReachGrid {
                 }
                 let a = q(row.a);
                 let b = q(row.b);
-                monotone &= span * &b / &a <= q(1.);
-                let y = &x + span * ((q(d) - b * &x) / a);
-                if best.as_ref().is_none_or(|v| y < *v) {
+                let successor = |v: &Q| {
+                    difference(
+                        v,
+                        &product(span, &quotient(&difference(&product(&b, v), &q(d)), &a)),
+                    )
+                };
+                let y = successor(&x);
+                if compare(&quotient(&product(span, &b), &a), &q(1.)).is_gt() {
+                    monotone = false;
+                    let limit = successor(&ceiling);
+                    if decreasing_limit
+                        .as_ref()
+                        .is_none_or(|v| compare(&limit, v).is_lt())
+                    {
+                        decreasing_limit = Some(limit);
+                    }
+                }
+                if best.as_ref().is_none_or(|v| compare(&y, v).is_lt()) {
                     best = Some(y);
                     tied = false;
-                } else if best.as_ref() == Some(&y) {
+                } else if best.as_ref().is_some_and(|v| compare(&y, v).is_eq()) {
                     tied = true;
                 }
             }
@@ -480,36 +471,57 @@ impl ReachGrid {
             let Some(y) = best else {
                 result.status = Status::Unbounded;
                 result.greedy_stop_stage = Some(i);
-                return Ok(result);
+                return Ok(());
             };
-            if x.is_zero() && y.is_zero() {
+            let mut target = &y;
+            if !reserve
+                && let Some(limit) = &decreasing_limit
+                && limit >= &inner[i + 1].lo
+                && limit < &y
+            {
+                target = limit;
+            }
+            let nearest = export_witness(target)?;
+            let next = if q(nearest) > *target {
+                nearest.next_down()
+            } else {
+                nearest
+            };
+            let state = q(next);
+            if state < inner[i + 1].lo {
+                return Err(Error::Numerical);
+            }
+            if x.is_zero() && state.is_zero() {
                 result.status = Status::GreedyStop;
                 result.greedy_stop_stage = Some(i);
-                return Ok(result);
+                return Ok(());
             }
-            let next = export_witness(&y)?;
+            ceiling = target.clone();
+            round_outward(&mut ceiling, true)?;
+            let acc = quotient(&difference(&state, &x), span);
+            let u = export_witness(&acc)?;
+            let greedy = if state == x && next == nearest && *target != state {
+                export_witness(&quotient(&difference(target, &x), span))?
+            } else {
+                u
+            };
+            let u = [greedy, u, u.next_down(), u.next_up()]
+                .into_iter()
+                .find(|v| v.is_finite() && valid(&self.stages[i], &x, &acc, &q(*v)))
+                .ok_or(Error::Numerical)?;
             let time = segment_seconds(self.spans[i], result.x[i], next)?;
             seconds = finite(seconds + time)?;
             result.x.push(next);
-            result.u.push(export_witness(&((&y - &x) / span))?);
-            x = y;
+            result.u.push(u);
+            x = state;
+        }
+        if !valid(&self.stages[n], &x, &Q::zero(), &Q::zero()) {
+            return Err(Error::Numerical);
         }
         result.status = Status::Ok;
-        if let Some(profiles) = profiles {
-            for (back, forward) in k.into_iter().zip(l) {
-                let (Some(b), Some(f)) = (back, forward) else {
-                    return Err(Error::Numerical);
-                };
-                let fast = match (b.hi, f.hi) {
-                    (Some(x), Some(y)) => x.min(y),
-                    (x, y) => x.or(y).ok_or(Error::Numerical)?,
-                };
-                profiles.push((fast, b.lo.max(f.lo)));
-            }
-        }
         result.monotone_successor = monotone;
         result.seconds = Some(seconds);
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -517,6 +529,55 @@ impl ReachGrid {
 mod reach_tests {
     use super::*;
     const ZERO: Interval = Interval { lo: 0., hi: 0. };
+
+    #[test]
+    fn long_rational_chain_is_enclosed() {
+        for sign in [-1., 1.] {
+            let mut exact = q(sign);
+            let mut lo = exact.clone();
+            let mut hi = exact.clone();
+            for _ in 0..160 {
+                exact = (exact + q(sign)) / q(7.);
+                lo = (lo + q(sign)) / q(7.);
+                hi = (hi + q(sign)) / q(7.);
+                round_outward(&mut lo, false).unwrap();
+                round_outward(&mut hi, true).unwrap();
+                assert!(lo <= exact && exact <= hi);
+                assert!(lo.denom().bits().max(hi.denom().bits()) <= 256);
+            }
+            assert!(lo < hi);
+        }
+    }
+
+    #[test]
+    fn representable_export_checks_both_accelerations() {
+        let mut g = ReachGrid::new(&[0., 0.5, 1.]).unwrap();
+        g.add(0, 10., 0., 0., 1.).unwrap();
+        let r = g.reachability(ZERO, ZERO).unwrap();
+        assert_eq!(r.status, Status::Ok);
+        assert_eq!(r.x[1], 0.1_f64.next_down());
+        assert_eq!(r.u[0], r.x[1]);
+        g.add(0, 10., 0., 1., 1.).unwrap();
+        let r = g.reachability(ZERO, ZERO).unwrap();
+        assert_eq!(r.status, Status::UnresolvedPredicate);
+        assert!(r.controllable[0].is_some() && r.x.is_empty());
+    }
+
+    #[test]
+    fn vertex_between_floats_allows_an_interior_predecessor() {
+        let mut g = ReachGrid::new(&[0., 0.5]).unwrap();
+        g.add(0, 3., 3., f64::NEG_INFINITY, 1.).unwrap();
+        g.add(0, 3., 0., -2., f64::INFINITY).unwrap();
+        let unit = Interval::new(0., 1.).unwrap();
+        let r = g.reachability(unit, unit).unwrap();
+        assert_eq!(r.status, Status::Ok);
+        assert_eq!(r.controllable[0].unwrap().hi, 1.);
+        assert!(r.x[0] < 1. && r.x[0] >= 1f64.next_down().next_down());
+        for u in [q(r.u[0]), q(r.x[1]) - q(r.x[0])] {
+            assert!(q(3.) * (&u + q(r.x[0])) <= q(1.));
+            assert!(q(3.) * u >= q(-2.));
+        }
+    }
 
     #[test]
     fn one_sided_terminal_and_intervals() {
@@ -564,8 +625,7 @@ mod reach_tests {
         );
         let all = Interval::new(0., f64::INFINITY).unwrap();
         assert_eq!(g.reachability(ZERO, all).unwrap().status, Status::Unbounded);
-        g.add(0, 0., 0., 1., 1.).unwrap();
-        assert!(g.reachability(ZERO, all).unwrap().feasible[0].is_none());
+        assert_eq!(g.add(0, 0., 0., 1., 1.), Err(Error::Infeasible));
     }
 
     #[test]

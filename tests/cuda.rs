@@ -1519,10 +1519,15 @@ fn reachability_ambiguous_greedy_predicates() {
         for i in [0, 1, 2] {
             assert_eq!(r[i].unresolved_predicates, 1);
         }
-        for (v, t) in r[1..]
-            .iter()
-            .zip([316227766.8828633, 87866130.04133561, 4097.731318059496])
-        {
+        assert!((r[1].seconds.unwrap() / 316227766.8828633 - 1.).abs() < 1e-9);
+        for (v, p) in r[2..].iter().zip([53, 24]) {
+            let x = 1_f64 / 3.;
+            let y = 2f64.powi(-p);
+            let t = 1. / (x.sqrt() + y.sqrt()) + 1. / y.sqrt();
+            if v.unresolved_predicates != 0 {
+                assert_eq!(v.x, [x, y, 0.]);
+                assert_eq!(v.u[0], y - x);
+            }
             assert!((v.seconds.unwrap() / t - 1.).abs() < 1e-9);
         }
         let short = gpu.solve(&short).unwrap();

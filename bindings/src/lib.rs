@@ -1015,7 +1015,6 @@ mod _native {
         use chronopath::{grid::ReachGrid, reachability::Interval};
 
         let invalid = |e| PyValueError::new_err(format!("reachability input: {e:?}"));
-        let template = ReachGrid::new(nodes).map_err(invalid)?;
         if lanes.is_empty() {
             return Err(PyValueError::new_err("empty reachability batch"));
         }
@@ -1024,12 +1023,7 @@ mod _native {
             if rows.len() != nodes.len() {
                 return Err(PyValueError::new_err("expected one row list per node"));
             }
-            let mut grid = template.clone();
-            for (i, stage) in rows.into_iter().enumerate() {
-                for [a, b, lo, hi] in stage {
-                    grid.add(i, a, b, lo, hi).map_err(invalid)?;
-                }
-            }
+            let grid = ReachGrid::from_rows(nodes, rows).map_err(invalid)?;
             problems.push((
                 grid,
                 Interval::new(sl, sh).map_err(invalid)?,
