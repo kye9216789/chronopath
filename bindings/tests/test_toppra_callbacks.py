@@ -257,7 +257,7 @@ def test_empty_velocity_intervals(backend, base, slope, limits, expected):
         def compute_constraint_params(self, path, gridpoints):
             return super().compute_constraint_params(path, gridpoints)
 
-    path = ta.SplineInterpolator(GRID, GRID[:, None] * slope)
+    path = ta.PiecewisePolynomialPath([0, 1], [[slope], [np.zeros_like(slope)]])
     row = Passthrough(limits if base is c.JointVelocityConstraint else lambda s: limits)
     bounds = row.compute_constraint_params(path, GRID)[-1]
     np.testing.assert_array_equal(bounds, np.tile(expected, (len(GRID), 1)))
@@ -293,7 +293,7 @@ def test_empty_and_invalid_interior_bounds(key, mu):
 
 def test_varying_velocity_uses_path_domain():
     grid = GRID + 2
-    path = ta.SplineInterpolator(grid, grid[:, None])
+    path = ta.PiecewisePolynomialPath([2, 3], [[[1.0]], [[2.0]]])
     calls = []
 
     def limits(s):
