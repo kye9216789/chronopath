@@ -2,7 +2,6 @@ from fractions import Fraction
 
 import numpy as np
 import pytest
-
 from chronopath import has_cuda
 from chronopath.cone import (
     solve_cone_barrier,
@@ -347,3 +346,22 @@ def test_certified_lower_successor(backend):
     x, y = map(Fraction, result.x[1:3])
     assert 9*x*x + y*y <= 16
     assert float(x) == pytest.approx(4/3, rel=1e-6)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_multi_row_cancelling_affine_bound(backend):
+    p = [-1. + 2.**-52, 2., 1.]
+    cases = [
+        (1., [[v / 2 for v in p]] * 4),
+        (1., [p, [0., 1., -.5]]),
+        (5., [[-3. + 2.**-50, 6., 3.], [-4. + 2.**-50, 8., 4.]]),
+        (5., [[-3. * (1. - 2.**-51), 6., 3.], [-4. * (1. - 2.**-51), 8., 4.]]),
+    ]
+    rows = [(1, "left", 1., 0., -1., .25)]
+    for a, matrix in cases:
+        cones = [(0, "left", a, -2*a, a, matrix)]
+        r = solve_cone_reachability(NODES[:3], rows, cones, .5, .5, backend=backend)
+        assert r.status == "Ok"
+        np.testing.assert_array_equal(r.x, [.5] * 3)
+        np.testing.assert_array_equal(r.u, [0.] * 2)
+        np.testing.assert_allclose(r.seconds, np.sqrt(2.), rtol=1e-15)

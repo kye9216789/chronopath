@@ -404,3 +404,68 @@ fn certified_deceleration_ramp() {
     }
     assert_eq!(r.x.len(), 6);
 }
+
+#[test]
+fn multi_row_cancelling_affine_bound() {
+    let p = [-1. + f64::EPSILON, 2., 1.];
+    let fixed = Interval::new(0.5, 0.5).unwrap();
+    let cases = [
+        (1., vec![p.map(|x| x / 2.); 4]),
+        (1., vec![p, [0., 1., -0.5]]),
+        (
+            5.,
+            vec![
+                [-3. + 2f64.powi(-50), 6., 3.],
+                [-4. + 2f64.powi(-50), 8., 4.],
+            ],
+        ),
+        (
+            5.,
+            vec![
+                [-3. * (1. - 2f64.powi(-51)), 6., 3.],
+                [-4. * (1. - 2f64.powi(-51)), 8., 4.],
+            ],
+        ),
+    ];
+    let mut jobs = Vec::new();
+    for (a, p) in cases {
+        let mut grid = ConeGrid::new(&[0., 0.5, 1.]).unwrap();
+        grid.add_linear(
+            1,
+            Left,
+            Row::new(1., 0., Bounds::new(-1., 0.25).unwrap()).unwrap(),
+        )
+        .unwrap();
+        grid.add(
+            0,
+            Left,
+            ConeRow {
+                a,
+                b: -2. * a,
+                rhs: a,
+                p,
+            },
+        )
+        .unwrap();
+        jobs.push((grid, fixed, fixed));
+    }
+    let check = |r: ConeReachability| {
+        assert_eq!(r.status, ConeStatus::Ok);
+        assert_eq!(r.x, [0.5; 3]);
+        assert_eq!(r.u, [0.; 2]);
+        assert!((r.seconds.unwrap() - 2f64.sqrt()).abs() <= f64::EPSILON);
+    };
+    for (grid, start, end) in &jobs {
+        check(grid.reachability(*start, *end).unwrap());
+    }
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        use chronopath::cuda::{ConeCuda, ReachPrecision};
+        for precision in [ReachPrecision::F32, ReachPrecision::F64] {
+            let gpu = ConeCuda::new(precision).unwrap();
+            for r in gpu.solve_reachability(&jobs).unwrap() {
+                check(r);
+            }
+        }
+    }
+}

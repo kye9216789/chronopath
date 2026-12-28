@@ -6,6 +6,7 @@ use crate::{
     interior::PhaseFailure,
     physical::{Bounds, Row},
 };
+use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive, Zero};
 
@@ -222,331 +223,137 @@ impl ConeGrid {
 
 #[derive(Clone)]
 struct Face {
-    t: [f64; 3],
-    z: Vec<[f64; 3]>,
-}
-fn norm(v: impl Iterator<Item = f64>) -> f64 {
-    v.fold(0., f64::hypot)
-}
-fn binade(v: f64) -> f64 {
-    f64::from_bits((v.to_bits() & (0x7ff << 52)).max(1 << 52))
+    t: [BigInt; 3],
+    gram: [[BigInt; 3]; 3],
 }
 
-fn minor(v: &[f64; 3], p: &[f64; 3], j: usize) -> f64 {
-    if p[j] == 0. || v[1] == 0. {
-        return v[j];
+fn ratio(n: BigInt, d: &BigInt) -> f64 {
+    BigRational::new_raw(n, d.clone()).to_f64().unwrap()
+}
+
+fn restrict_linear(h: &BigInt, t: &BigInt, r: &mut Interval) {
+    if h.is_positive() {
+        r.lo = r.lo.max(ratio(-t, h));
+    } else if h.is_negative() {
+        r.hi = r.hi.min(ratio(-t, h));
+    } else if t.is_negative() {
+        r.lo = f64::INFINITY;
+        r.hi = f64::NEG_INFINITY;
     }
-    if v == p || (v[j] == -v[1] && p[j] == -p[1]) {
-        return 0.;
+}
+
+fn restrict_quadratic(a: &BigInt, b: BigInt, c: BigInt, h: &BigInt, t: BigInt, r: &mut Interval) {
+    if a.is_zero() {
+        restrict_linear(h, &t, r);
+        restrict_linear(&(b << 1), &c, r);
+        return;
     }
-    let product = v[1] * p[j];
-    if product.is_normal() && (v[j] * p[1]).is_finite() {
-        (v[j].mul_add(p[1], -product) - v[1].mul_add(p[j], -product)) / p[1]
+    let discriminant = &b * &b - a * &c;
+    if discriminant.is_negative() || (a.is_negative() && h * &b < a * t) {
+        r.lo = f64::INFINITY;
+        r.hi = f64::NEG_INFINITY;
+        return;
+    }
+    let (lo, hi) = if discriminant.is_zero() {
+        let vertex = ratio(-b, a);
+        (vertex, vertex)
     } else {
-        (q(v[j]) - q(v[1]) * q(p[j]) / q(p[1])).to_f64().unwrap()
+        let shift = 64usize.saturating_sub(discriminant.bits() as usize / 2);
+        let root = (discriminant << (2 * shift)).sqrt();
+        let v = if b.is_negative() { root } else { -root } - (b << shift);
+        let p = ratio(v.clone(), &(a << shift));
+        let q = ratio(c << shift, &v);
+        (p.min(q), p.max(q))
+    };
+    if a.is_negative() {
+        r.lo = r.lo.max(lo);
+        r.hi = r.hi.min(hi);
+    } else if h.is_positive() {
+        r.lo = r.lo.max(hi);
+    } else {
+        r.hi = r.hi.min(lo);
     }
 }
 
 impl Face {
-    fn new(mut r: ConeRow, at: Endpoint, span: Option<f64>, rev: bool) -> Self {
-        r.normalize();
-        let transform = |[a, b, p]: [f64; 3]| {
-            let d = a / span.unwrap_or(1.);
-            let mut c = if span.is_none() || matches!(at, Endpoint::Left) {
-                [b - d, d, p]
-            } else {
-                [-d, b + d, p]
-            };
+    fn new(r: ConeRow, at: Endpoint, span: Option<f64>, rev: bool) -> Self {
+        let right = usize::from(span.is_some() && matches!(at, Endpoint::Right));
+        let span = q(span.unwrap_or(1.));
+        let transform = |[a, b, c]: [f64; 3]| {
+            let mut v = [q(-a), q(a), q(c) * &span];
+            v[right] += q(b) * &span;
             if rev {
-                c.swap(0, 1)
+                v.swap(0, 1);
             }
-            c
+            v
         };
-        Self {
-            t: transform([-r.a, -r.b, r.rhs]),
-            z: r.p.into_iter().map(transform).collect(),
-        }
+        Self::from_affine(
+            transform([-r.a, -r.b, r.rhs]),
+            r.p.into_iter().map(transform).collect(),
+        )
     }
-    fn pivot(&self) -> &[f64; 3] {
-        self.z
+
+    fn from_affine(t: [BigRational; 3], z: Vec<[BigRational; 3]>) -> Self {
+        let unit = t
             .iter()
-            .max_by(|a, b| a[1].abs().total_cmp(&b[1].abs()))
+            .chain(z.iter().flatten())
+            .map(BigRational::denom)
+            .max()
             .unwrap()
+            .clone();
+        let integer = |v: BigRational| v.numer() * (&unit / v.denom());
+        let t = t.map(integer);
+        let z: Vec<_> = z.into_iter().map(|row| row.map(integer)).collect();
+        let gram = std::array::from_fn(|i| {
+            std::array::from_fn(|j| &t[i] * &t[j] - z.iter().map(|v| &v[i] * &v[j]).sum::<BigInt>())
+        });
+        Self { t, gram }
     }
-    fn perpendicular(
-        &self,
-        residual: impl Fn(&[f64; 3]) -> f64,
-        d: f64,
-    ) -> impl Iterator<Item = f64> {
-        let along = self.z.iter().map(|v| residual(v) * (v[1] / d)).sum::<f64>();
-        self.z
-            .iter()
-            .map(move |v| (-along).mul_add(v[1] / d, residual(v)))
+
+    fn restrict(&self, fixed: usize, x: &BigRational, r: &mut Interval) {
+        let free = 1 - fixed;
+        let g = &self.gram;
+        let (n, d) = (x.numer(), x.denom());
+        let b = &g[free][fixed] * n + &g[free][2] * d;
+        let c = (&g[fixed][fixed] * n + ((&g[fixed][2] * d) << 1usize)) * n + &g[2][2] * d * d;
+        let t = &self.t[fixed] * n + &self.t[2] * d;
+        restrict_quadratic(
+            &(&g[free][free] * d * d),
+            b * d,
+            c,
+            &(&self.t[free] * d),
+            t,
+            r,
+        );
     }
-    fn dot(&self, j: usize, d: f64) -> f64 {
-        let scale = binade(d);
-        let mut sum: f64 = 0.;
-        let mut error = 0.;
-        for v in &self.z {
-            let b = v[1] / scale;
-            let product = v[j] * b;
-            let next = sum + product;
-            let delta = next - sum;
-            error += (sum - (next - delta)) + (product - delta) + v[j].mul_add(b, -product);
-            sum = next;
+
+    fn restrict_domain(&self, r: &mut Interval) {
+        let g = &self.gram;
+        let a = &g[1][1];
+        if a.is_positive() {
+            return;
         }
-        (sum + error) / (d / scale)
-    }
-    fn domain(&self) -> Option<Self> {
-        let [a, h, c] = self.t;
-        let d = norm(self.z.iter().map(|v| v[1]));
-        if !d.is_finite()
-            || !self
-                .t
-                .iter()
-                .chain(self.z.iter().flatten())
-                .all(|v| v.is_finite())
-        {
-            return Some(self.clone());
-        }
-        if d == 0. {
-            return (h == 0.).then(|| self.clone());
-        }
-        let near_parabolic = (h.abs() - d).abs() <= (self.z.len() as f64 + 2.) * f64::EPSILON * d;
-        if !near_parabolic && h.abs() > d {
-            return None;
-        }
-        let pivot = self.pivot();
-        let k = h / d;
-        let mut z: Vec<_> = self
-            .perpendicular(|v| minor(v, pivot, 0), d)
-            .zip(self.perpendicular(|v| minor(v, pivot, 2), d))
-            .map(|(a, b)| [a, 0., b])
-            .collect();
-        let axial = |j: usize| {
-            if z.iter().all(|v| v[j] == 0.) {
-                minor(&self.t, pivot, j)
+        let axial = |i: usize| &self.t[1] * &g[1][i] - a * &self.t[i];
+        let (h, t) = (axial(0), axial(2));
+        if a.is_zero() {
+            if self.t[1].is_zero() {
+                restrict_quadratic(
+                    &g[0][0],
+                    g[0][2].clone(),
+                    g[2][2].clone(),
+                    &self.t[0],
+                    self.t[2].clone(),
+                    r,
+                );
+            } else if h.is_zero() && t.is_zero() {
+                restrict_quadratic(&g[0][0], g[0][2].clone(), g[2][2].clone(), &h, t, r);
             } else {
-                (-k).mul_add(self.dot(j, d), self.t[j])
-            }
-        };
-        let mut t = [axial(0), 0., axial(2)];
-        let mut s = (1. - k) * (1. + k);
-        if near_parabolic {
-            let dot = |j: usize| {
-                self.z
-                    .iter()
-                    .map(|v| q(v[j]) * q(v[1]))
-                    .sum::<num_rational::BigRational>()
-            };
-            let square = dot(1);
-            let gap = &square - q(h) * q(h);
-            if gap < q(0.) {
-                return None;
-            }
-            let mut equality = gap == q(0.);
-            for (j, value) in [(0, a), (2, c)] {
-                let projected = q(value) - q(h) * dot(j) / &square;
-                equality &= projected == q(0.);
-                t[j] = projected.to_f64().unwrap();
-            }
-            if equality {
-                for (row, v) in z.iter_mut().zip(&self.z) {
-                    for j in [0, 2] {
-                        row[j] = (q(v[j]) - q(v[1]) * q(self.t[j]) / q(h)).to_f64().unwrap();
-                    }
-                }
-                return Some(Self { t, z });
-            }
-            s = (gap / square).to_f64().unwrap();
-        }
-        let scale = s.sqrt();
-        for v in &mut z {
-            v[0] *= scale;
-            v[2] *= scale;
-        }
-        Some(Self { t, z })
-    }
-    fn restrict(&self, x: f64, r: &mut Interval) {
-        let [a, h, c] = self.t;
-        let t = a.mul_add(x, c);
-        let z = |v: &[f64; 3]| v[0].mul_add(x, v[2]);
-        let d = norm(self.z.iter().map(|v| v[1]));
-        let n = norm(self.z.iter().map(z));
-        let empty = Interval {
-            lo: f64::INFINITY,
-            hi: f64::NEG_INFINITY,
-        };
-        if ![d, n, t, h].into_iter().all(f64::is_finite) {
-            *r = empty;
-            return;
-        }
-        let affine = |v: &[f64; 3]| q(v[0]) * q(x) + q(v[2]);
-        if d == 0.
-            && let [v] = self.z.as_slice()
-        {
-            let rhs = affine(v).abs() - affine(&self.t);
-            if h == 0. {
-                if rhs > q(0.) {
-                    *r = empty;
-                }
-            } else {
-                let bound = (rhs / q(h)).to_f64().unwrap();
-                if h > 0. {
-                    r.lo = r.lo.max(bound);
-                } else {
-                    r.hi = r.hi.min(bound);
-                }
+                restrict_linear(&h, &t, r);
             }
             return;
         }
-        if d == 0. && h == 0. {
-            if t < n {
-                *r = empty;
-            }
-            return;
-        }
-        if d > 0. && a == 0. && h == 0. && self.z.iter().all(|v| v[0] == -v[1] && v[2] == 0.) {
-            if c < 0. {
-                *r = empty;
-                return;
-            }
-            let radius = c / d;
-            let lower = if radius > x * 0.5 && radius < x * 2. && c.is_normal() {
-                x.mul_add(d, -c) / d
-            } else {
-                x - radius
-            };
-            r.lo = r.lo.max(lower);
-            r.hi = r.hi.min(x + radius);
-            return;
-        }
-        let s1 = binade(d.max(h.abs()));
-        let s0 = if n == 0. && t == 0. {
-            s1
-        } else {
-            binade(n.max(t.abs()))
-        };
-        let restore = |w: f64| {
-            let ratio = s0 / s1;
-            if ratio.is_normal() {
-                w * ratio
-            } else if s0 > s1 {
-                w / s1 * s0
-            } else {
-                w * s0 / s1
-            }
-        };
-        let (t, h, n) = (t / s0, h / s1, n / s0);
-        let half_line = |r: &mut Interval, w: f64| {
-            let y = restore(w);
-            if y.is_nan() {
-                *r = empty;
-            } else if h > 0. {
-                r.lo = r.lo.max(y)
-            } else {
-                r.hi = r.hi.min(y)
-            }
-        };
-        if d == 0. {
-            half_line(r, (n - t) / h);
-            return;
-        }
-        let parallel = self.z.iter().map(|v| (z(v) / s0) * (v[1] / d)).sum::<f64>();
-        let pivot = self.pivot();
-        let residual = |v: &[f64; 3]| {
-            let slope = minor(v, pivot, 0);
-            let offset = minor(v, pivot, 2);
-            let w = slope.mul_add(x, offset);
-            if offset != 0. && w.abs() <= 8. * f64::EPSILON * offset.abs() {
-                return ((affine(v) - q(v[1]) * affine(pivot) / q(pivot[1])) / q(s0))
-                    .to_f64()
-                    .unwrap();
-            }
-            w / s0
-        };
-        let perp = norm(self.perpendicular(residual, d));
-        if perp == 0. {
-            if a == 0. && c == 0. && self.z.iter().all(|v| v[0] == 0.) && h.abs() > d / s1 {
-                let signed = n.copysign(z(pivot)) * pivot[1].signum();
-                let axis = d / s1;
-                let y = signed / (h - axis);
-                let z = -signed / (h + axis);
-                half_line(r, if h > 0. { y.max(z) } else { y.min(z) });
-                return;
-            }
-            let intercept = affine(&self.t);
-            let displacement = affine(pivot) / q(pivot[1]);
-            for axis in [q(d), -q(d)] {
-                let slope = &axis - q(self.t[1]);
-                let rhs = &intercept - axis * &displacement;
-                if slope == q(0.) {
-                    if rhs < q(0.) {
-                        *r = empty;
-                        return;
-                    }
-                    continue;
-                }
-                let bound = (rhs / &slope).to_f64().unwrap();
-                if slope > q(0.) {
-                    r.hi = r.hi.min(bound);
-                } else {
-                    r.lo = r.lo.max(bound);
-                }
-            }
-            return;
-        }
-        let d = d / s1;
-        let aa = (d - h.abs()) * (d + h.abs());
-        let bb = self
-            .z
-            .iter()
-            .map(|v| (z(v) / s0) * (v[1] / s1))
-            .sum::<f64>()
-            - t * h;
-        let cc = (n - t.abs()) * (n + t.abs());
-        let axial = d.mul_add(t, -h * parallel);
-        let radial = aa.abs().sqrt() * perp;
-        let det_root = if aa > 0. {
-            if axial < radial {
-                r.lo = f64::INFINITY;
-                r.hi = f64::NEG_INFINITY;
-                return;
-            }
-            ((axial - radial) * (axial + radial)).sqrt()
-        } else {
-            axial.hypot(radial)
-        };
-        if aa == 0. {
-            if bb * h >= 0. && (bb != 0. || perp > 0.) {
-                r.lo = f64::INFINITY;
-                r.hi = f64::NEG_INFINITY;
-                return;
-            }
-            let bound = if bb == 0. { -t / h } else { -0.5 * cc / bb };
-            half_line(r, bound);
-            return;
-        }
-        let v = -bb - det_root.copysign(bb);
-        let (p, q) = if det_root == 0. {
-            (-bb / aa, -bb / aa)
-        } else if v == 0. {
-            (0., 0.)
-        } else {
-            (v / aa, cc / v)
-        };
-        let (p, q) = (restore(p), restore(q));
-        if p.is_nan() || q.is_nan() {
-            *r = empty;
-            return;
-        }
-        let (l, u) = (p.min(q), p.max(q));
-        if aa > 0. || h > 0. {
-            r.lo = r.lo.max(if aa > 0. { l } else { u })
-        }
-        if aa > 0. || h < 0. {
-            r.hi = r.hi.min(if aa > 0. { u } else { l })
-        }
+        let projected = |i: usize, j: usize| &g[1][i] * &g[1][j] - a * &g[i][j];
+        restrict_quadratic(&projected(0, 0), projected(0, 2), projected(2, 2), &h, t, r);
     }
 }
 
@@ -583,8 +390,9 @@ impl Stage {
         for plane in &self.planes {
             plane.restrict(0, x, &mut r);
         }
+        let x = q(x);
         for f in &self.faces {
-            f.restrict(x, &mut r)
+            f.restrict(0, &x, &mut r)
         }
         r
     }
@@ -593,12 +401,9 @@ impl Stage {
             for plane in &self.planes {
                 plane.restrict(1, other.lo, &mut domain);
             }
-            for mut f in self.faces.iter().cloned() {
-                f.t.swap(0, 1);
-                for v in &mut f.z {
-                    v.swap(0, 1)
-                }
-                f.restrict(other.lo, &mut domain);
+            let x = q(other.lo);
+            for f in &self.faces {
+                f.restrict(1, &x, &mut domain);
             }
             return intersect(domain, POS);
         }
@@ -607,12 +412,8 @@ impl Stage {
                 plane.restrict(1, 0., &mut domain);
             }
         }
-        for mut f in self.faces.iter().filter_map(Face::domain) {
-            f.t.swap(0, 1);
-            for v in &mut f.z {
-                v.swap(0, 1)
-            }
-            f.restrict(0., &mut domain)
+        for f in &self.faces {
+            f.restrict_domain(&mut domain);
         }
         if domain.lo > domain.hi || !domain.lo.is_finite() {
             return None;
@@ -680,9 +481,10 @@ impl Stage {
         if upper.is_infinite() {
             let mut recession = self.clone();
             for f in &mut recession.faces {
-                f.t[2] = 0.;
-                for v in &mut f.z {
-                    v[2] = 0.;
+                f.t[2].set_zero();
+                for j in 0..3 {
+                    f.gram[j][2].set_zero();
+                    f.gram[2][j].set_zero();
                 }
             }
             for plane in &mut recession.planes {
@@ -719,10 +521,13 @@ impl ConeGrid {
         let mut stage = Stage::default();
         for (at, row) in self.faces(i) {
             let mut nonzero = row.p.iter().filter(|v| **v != [0.; 3]);
-            if let Some(&[u, x, c]) = nonzero.next()
-                && nonzero.next().is_none()
-            {
-                for sign in [-1., 1.] {
+            let first = nonzero.next();
+            if nonzero.next().is_none() {
+                let [u, x, c] = first.copied().unwrap_or([0.; 3]);
+                for sign in [-1., 1.]
+                    .into_iter()
+                    .take(if first.is_some() { 2 } else { 1 })
+                {
                     let d = (q(row.a) + q(sign * u)) / q(span.unwrap_or(1.));
                     let mut coefficients = [-&d, d, q(row.rhs) - q(sign * c)];
                     let right = span.is_some() && matches!(at, Endpoint::Right);
@@ -893,12 +698,12 @@ mod tests {
     #[test]
     fn cancelling_intercepts() {
         for (delta, x) in [(2f64.powi(-52), 0.5), (2f64.powi(-12), 0.6)] {
-            let face = Face {
-                t: [1., -1., 1.],
-                z: vec![[1. - delta, delta - 1., 1.]],
-            };
+            let face = Face::from_affine(
+                [1., -1., 1.].map(q),
+                vec![[1. - delta, delta - 1., 1.].map(q)],
+            );
             let mut r = POS;
-            face.restrict(x, &mut r);
+            face.restrict(0, &q(x), &mut r);
             assert_eq!((r.lo, r.hi), (0., x));
         }
     }
@@ -907,13 +712,11 @@ mod tests {
     fn distant_vertex_half_lines() {
         for (h, v) in [(1., 1e-16), (1., 1e-17), (1e200, 1e-150)] {
             for sign in [-1., 1.] {
-                let face = Face {
-                    t: [0., h, 0.],
-                    z: vec![[0., sign * v, sign]],
-                };
+                let face = Face::from_affine([0., h, 0.].map(q), vec![[0., sign * v, sign].map(q)]);
                 let mut r = ALL;
-                face.restrict(0., &mut r);
-                assert_eq!((r.lo, r.hi), (1. / (h - v), f64::INFINITY));
+                face.restrict(0, &q(0.), &mut r);
+                let bound = (q(1.) / (q(h) - q(v))).to_f64().unwrap();
+                assert_eq!((r.lo, r.hi), (bound, f64::INFINITY));
             }
         }
     }
@@ -921,20 +724,17 @@ mod tests {
     #[test]
     fn parallel_half_lines() {
         for h in [-1., 1.] {
-            let mut face = Face {
-                t: [0., h, -h],
-                z: vec![[0., 1., -1.]],
-            };
+            let face = |c| Face::from_affine([0., h, c].map(q), vec![[0., 1., -1.].map(q)]);
             let mut r = ALL;
-            face.restrict(0., &mut r);
+            face(-h).restrict(0, &q(0.), &mut r);
             let expected = if h > 0. {
                 (1., f64::INFINITY)
             } else {
                 (f64::NEG_INFINITY, 1.)
             };
             assert_eq!((r.lo, r.hi), expected);
-            face.t[2] = face.t[2].next_down();
-            face.restrict(0., &mut r);
+            let face = face((-h).next_down());
+            face.restrict(0, &q(0.), &mut r);
             assert!(r.lo > r.hi);
         }
     }
