@@ -325,3 +325,76 @@ def test_independently_rounded_solver_exports():
             paths[0], limits, gridpoints=np.linspace(0, 1, count), certify="enclose"
         )
         assert r.diagnostics.internode.verdict == "proven"
+
+
+@pytest.mark.parametrize(
+    "coefficients,profile,constraint,limit,remainder",
+    [
+        (
+            [0, 0.01, 0.94, 0.1],
+            PROFILE,
+            V,
+            2.19,
+            {"tangent": [0.01, np.nextafter(2.19, np.inf)]},
+        ),
+        (
+            [0, 0.03],
+            ([0, 0.03], [1e-16, 31]),
+            A,
+            15.5,
+            {"tangent": [0.03, 0.03], "curvature": [-1, 1]},
+        ),
+    ],
+)
+def test_polynomial_sample_sign(coefficients, profile, constraint, limit, remainder):
+    path = ta.PolynomialPath(coefficients)
+    for options, expected in (
+        ({"method": "sample"}, "sampled"),
+        ({"remainders": remainder}, "sampled"),
+        ({}, "proven"),
+    ):
+        report = cp.verify_between_nodes(
+            path, profile, [constraint([limit])], **options
+        )
+        assert report.verdict == expected
+        assert report.worst_sampled_margin == 0
+        lower = constraint([np.nextafter(limit, 0)])
+        assert (
+            cp.verify_between_nodes(path, profile, [lower], **options).verdict
+            == "violated"
+        )
+
+
+@pytest.fixture(params=["torch", "jax"])
+def tensor(request):
+    xp = pytest.importorskip(request.param)
+    if request.param == "jax":
+        with xp.enable_x64(True):
+            yield lambda values: xp.numpy.asarray(values, dtype=xp.numpy.float64)
+    else:
+        yield lambda values: xp.tensor(values, dtype=xp.float64, device="cpu")
+
+
+@pytest.mark.parametrize("nodes", [9, 30, 100])
+def test_tensor_certification(tensor, nodes):
+    path = ta.PiecewisePolynomialPath(tensor([0, 1]), tensor([[[1]], [[0]]]))
+    limits = [V([2]), A([3])]
+    grid = np.linspace(0, 1, nodes)
+    result = cp.retime(path, limits, gridpoints=grid, mu=0.01, certify="enclose")
+    assert result.diagnostics.internode.verdict == "proven"
+    traj = result.trajectory
+    assert cp.verify_between_nodes(path, traj, limits).verdict == "proven"
+    refined = cp.refine_grid(path, limits, gridpoints=grid, mu=0.01)
+    assert refined.termination == "Proven" and refined.report.verdict == "proven"
+    times = np.asarray(traj.times).copy()
+    times[1] = np.nextafter(times[1], np.inf)
+    traj.times = tensor(times)
+    with pytest.raises(ValueError, match="timing"):
+        cp.verify_between_nodes(path, traj, limits)
+
+
+def test_tensor_nonfinite_limit(tensor):
+    path = ta.PolynomialPath([0, 1])
+    limit = V(tensor([[-np.inf, np.nextafter(1.0, 0)]]))
+    with pytest.raises(ValueError, match="nonfinite"):
+        cp.verify_between_nodes(path, PROFILE, [limit])

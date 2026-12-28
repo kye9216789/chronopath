@@ -6,7 +6,7 @@ from math import inf, isfinite, nextafter, ulp
 
 import numpy as np
 
-from . import _native
+from . import _native, clock
 from .grid import _mesh
 from .paths import PiecewisePolynomial
 from .retime import Profile, _host
@@ -145,8 +145,10 @@ def _profile(value):
     if packed:
         speed = np.sqrt(x)
         dt = np.diff(s) / ((speed[:-1] + speed[1:]) * 0.5)
-        times = np.r_[0.0, np.cumsum(dt)]
-        if p[-1] != times[-1] or not np.array_equal(_host(value.times), times):
+        prefix = clock.evaluate(value.s, value.packed, value.s[:1] * 0).prefix
+        if p[-1] != np.cumsum(dt)[-1] or not np.array_equal(
+            _host(value.times), _host(prefix)
+        ):
             raise ValueError("inconsistent packed trajectory timing")
         if not np.isfinite(u).all() or (
             not np.array_equal(u, expected) and not _consistent_exports(s, x, u)
@@ -219,13 +221,14 @@ def _constraints(values):
     return limits
 
 
-def _model(path, s, limits, dof, rem):
+def _model(poly, s, limits, dof, rem):
     if "varying" in limits:
         return None
     v, a, torque = (limits.get(k) for k in ("vlim", "alim", "tau_lim"))
     if torque is not None and (rem is None or "effort" not in rem):
         return None
-    poly = _polynomial(path) if rem is None else None
+    if rem is not None:
+        poly = None
     if poly is None and rem is None:
         return None
     if rem is not None and set(rem) - {
@@ -288,7 +291,25 @@ def _model(path, s, limits, dof, rem):
     return knots.tolist(), poly is not None, segments
 
 
-def _sample(path, s, x, u, limits, samples):
+def _exact_jets(poly, point, axis):
+    knots, coefficients = poly
+    segment = np.searchsorted(knots[1:-1], point, side="right")
+    t = Fraction(point) - Fraction(knots[segment])
+    a, b, c, d = map(Fraction, coefficients[segment, axis])
+    tangent = a + t * (2 * b + t * (3 * c + t * 4 * d))
+    curvature = 2 * b + t * (6 * c + t * 12 * d)
+    return tangent, curvature
+
+
+def _sample(path, poly, s, x, u, limits, samples):
+    if (
+        poly is not None
+        and isinstance(path, PiecewisePolynomial)
+        and path._xp is not np
+    ):
+        path = PiecewisePolynomial(
+            poly[0], _host(path.c).astype(float, copy=False), axis=path.axis
+        )
     z = np.linspace(s[:-1], s[1:], samples + 2, axis=1)
     z[:-1] = np.minimum(z[:-1], np.nextafter(s[1:-1], s[:-2])[:, None])
     fraction = (z - s[:-1, None]) / np.diff(s)[:, None]
@@ -310,22 +331,40 @@ def _sample(path, s, x, u, limits, samples):
     tangent = jet(1)
     margin = np.full(len(grid), np.inf)
 
-    def compare(y, b, *, velocity=False):
+    def compare(y, b, *, velocity=False, acceleration=False):
         if b.shape[-2:] != (tangent.shape[1], 2):
             raise ValueError("joint limit dimension mismatch")
+        b = np.asarray(_host(b), dtype=float)
+        if not np.isfinite(b).all() or not np.isfinite(y).all():
+            raise ValueError("nonfinite physical sample or joint limits")
         gaps = np.minimum(y - b[..., 0], b[..., 1] - y)
-        if velocity:
+        if velocity or (acceleration and poly is not None):
             bounds = np.broadcast_to(b, y.shape + (2,))
-            near = (gaps < 0) & (-gaps <= 4 * np.abs(np.spacing(y)))
-            for i, j in zip(*np.nonzero(near)):
+            candidates = gaps < 0
+            if poly is None:
+                candidates &= -gaps <= 4 * np.abs(np.spacing(y))
+            for i, j in zip(*np.nonzero(candidates)):
                 lo, hi = map(Fraction, bounds[i, j])
-                slope = Fraction(float(tangent[i, j]))
                 stage = i // z.shape[1]
                 left, right = map(Fraction, s[stage : stage + 2])
                 start, end = map(Fraction, x[stage : stage + 2])
                 ratio = (Fraction(grid[i]) - left) / (right - left)
-                signed_square = slope * abs(slope) * (start + ratio * (end - start))
-                if lo * abs(lo) <= signed_square <= hi * abs(hi):
+                squared_speed = start + ratio * (end - start)
+                if poly is not None:
+                    slope, bend = _exact_jets(poly, grid[i], j)
+                else:
+                    slope = Fraction(float(tangent[i, j]))
+                if velocity:
+                    value = slope * abs(slope) * squared_speed
+                    lo, hi = lo * abs(lo), hi * abs(hi)
+                else:
+                    rate = (
+                        Fraction(float(u[stage]))
+                        if u is not None
+                        else (end - start) / Fraction(2 * (s[stage + 1] - s[stage]))
+                    )
+                    value = slope * rate + bend * squared_speed
+                if lo <= value <= hi:
                     gaps[i, j] = 0
         margin[:] = np.minimum(margin, gaps.min(axis=1))
 
@@ -337,7 +376,11 @@ def _sample(path, s, x, u, limits, samples):
     if "alim" in limits or "tau_lim" in limits:
         curvature = jet(2)
     if "alim" in limits:
-        compare(tangent * accel + curvature * state.reshape(-1, 1), limits["alim"])
+        compare(
+            tangent * accel + curvature * state.reshape(-1, 1),
+            limits["alim"],
+            acceleration=True,
+        )
     if "tau_lim" in limits:
         c = limits["tau_lim"]
         jets = (jet(0), tangent, curvature)
@@ -386,8 +429,9 @@ def verify_between_nodes(
         raise ValueError("expected sample or enclose, positive samples and depth 0..12")
     s, x, u = _profile(traj_or_profile)
     limits = _constraints(constraints)
-    z, margin, dof = _sample(path, s, x, u, limits, samples)
-    model = _model(path, s, limits, dof, remainders) if method == "enclose" else None
+    poly = _polynomial(path)
+    z, margin, dof = _sample(path, poly, s, x, u, limits, samples)
+    model = _model(poly, s, limits, dof, remainders) if method == "enclose" else None
     evidence = [[] for _ in s[:-1]]
     if model is not None:
         for i, v, w in _native.check_stages(
@@ -453,7 +497,7 @@ def refine_grid(
         v.shape != (p.shape[1], 2) for k, v in limits.items() if k in ("vlim", "alim")
     ):
         raise ValueError("joint limit dimension mismatch")
-    model = _model(path, s, limits, p.shape[1], None)
+    model = _model(poly, s, limits, p.shape[1], None)
     if (
         model is None
         or not np.isfinite([v_start, v_end, mu]).all()
