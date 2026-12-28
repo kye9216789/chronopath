@@ -766,10 +766,84 @@ def comparison(official, quick, exact):
             )
 
 
+def serial7_case(b, n, reps, driver):
+    import torch
+    import chronopath.torch as ct
+    from chronopath import dynamics, rnea
+    from chronopath.nurbs import DynamicNurbsPath
+    from chronopath.robot import RobotModel, example_urdf
+
+    robot = RobotModel.from_urdf_string(example_urdf("serial7"))
+    nodes = tuple(np.linspace(0, 1, n + 1))
+
+    def tensor(value):
+        return torch.as_tensor(value, device="cuda", dtype=torch.float64)
+
+    grid = tensor(nodes)
+    knots = tensor(np.repeat([0.0, 1.0], 4))
+    base = np.outer([0.0, 0.17, 0.43, 0.6], np.linspace(0.7, 1.2, 7))
+    controls = tensor(np.linspace(0.9, 1.1, b)[:, None, None] * base).requires_grad_()
+    weights = tensor(np.tile([1.0, 1.1, 0.9, 1.0], (b, 1))).requires_grad_()
+
+    def pack():
+        jets = DynamicNurbsPath(knots, 3, controls, weights).jets(grid, 2)
+        torque = rnea.torque_rows(robot, *jets, -40.0, 40.0)
+        return dynamics.tensor_problem(nodes, torque, backend="cuda", mu=0.004)
+
+    spec, params = pack()
+    params = params.detach().requires_grad_()
+
+    def step(resident):
+        problem, p = (spec, params) if resident else pack()
+        y, ok = ct.solve_with_status(problem, p)
+        loss = torch.where(ok, y[:, -1], 0.0).sum()
+        grad = torch.autograd.grad(loss, (p,) if resident else (controls, weights))
+        return loss, ok, grad
+
+    for _ in range(3):
+        step(False)
+        step(True)
+    torch.cuda.synchronize()
+    with driver.trace() as events:
+        step(True)
+    trace = counters(events)
+    if events is not None and any("HostFunc" in k or "Callback" in k for k in events):
+        raise RuntimeError(events)
+    torch.cuda.synchronize()
+    samples = {"resident": [], "workflow": []}
+    peaks = dict.fromkeys(samples, 0)
+    failures = dict.fromkeys(samples, 0)
+    for i in range(reps):
+        for name in list(samples) if i % 2 == 0 else list(reversed(samples)):
+            torch.cuda.reset_peak_memory_stats()
+            start = perf_counter()
+            loss, ok, grad = step(name == "resident")
+            torch.cuda.synchronize()
+            samples[name].append(1000 * (perf_counter() - start))
+            peaks[name] = max(peaks[name], torch.cuda.max_memory_allocated())
+            failures[name] += int((~ok).sum())
+            if not all(t.isfinite().all() for t in (loss, *grad)):
+                raise RuntimeError("nonfinite loss or derivative")
+            del loss, ok, grad
+    emit(
+        "serial7",
+        dtype="float64",
+        b=b,
+        n=n,
+        reps=reps,
+        trace=trace,
+        peak_bytes=peaks,
+        failures=failures,
+        samples_ms=samples,
+        p50_p95_ms={k: np.percentile(v, [50, 95]).tolist() for k, v in samples.items()},
+    )
+
+
 def main():
     global DTYPE
     parser = argparse.ArgumentParser()
     parser.add_argument("--barrier-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--serial7", action="store_true")
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--no-cupti", action="store_true")
     parser.add_argument("--dtypes", default="float32,float64")
@@ -781,6 +855,15 @@ def main():
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args()
+    if args.serial7:
+        driver = NoTrace() if args.no_cupti else Driver("cu13/lib/libcupti.so.13")
+        try:
+            for n in (64, 128):
+                for b in (64, 128, 256):
+                    serial7_case(b, n, 2 if args.quick else 20, driver)
+        finally:
+            driver.close()
+        return
     dtypes = args.dtypes.split(",")
     if not set(dtypes) <= {"float32", "float64"}:
         parser.error("expected float32,float64")

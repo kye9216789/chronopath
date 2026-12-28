@@ -262,6 +262,18 @@ def test_double(mu, graded):
         True,
         False,
     ]
+    if mu == 1e-6:
+        _, j, v = run(p, direction, seed)
+        for h in (1e-3, 1e-4, 1e-5):
+            delta = h * direction[:2]
+            fd = (f(p[:2] + delta) - f(p[:2] - delta)) / (2 * h)
+            np.testing.assert_allclose(j[:2], fd, rtol=2e-6, atol=2e-7)
+            np.testing.assert_allclose(
+                (v[:2] * direction[:2]).sum(1),
+                (fd * seed[:2]).sum(1),
+                rtol=2e-6,
+                atol=2e-7,
+            )
     with pytest.raises(TypeError):
         run(p, direction.astype("f"), seed)
 

@@ -1823,3 +1823,195 @@ fn duration_projected_stage_tangent() {
         }
     }
 }
+
+#[test]
+fn fp64_wave_continuation() {
+    let n = 200;
+    let nodes: Vec<_> = (0..=n).map(|i| i as f64 / n as f64).collect();
+    let mut fixed = vec![None; n + 1];
+    fixed[0] = Some(0.);
+    fixed[n] = Some(0.);
+    let mut g = Grid::new(&nodes, &fixed).unwrap();
+    let mut original = Vec::new();
+    for (i, &s) in nodes[..n].iter().enumerate() {
+        let joint = Joint {
+            tangent: 0.7 + 0.3 * (3.1 * s).sin(),
+            curvature: 0.93 * (3.1 * s).cos(),
+            velocity: Bounds::new(-1.3, 1.3).unwrap(),
+            acceleration: Bounds::new(-2.1, 2.1).unwrap(),
+        };
+        for row in rows(&[joint], &[]).unwrap() {
+            original.push((i, row));
+            if i > 0 || row.a != 0. {
+                g.add(i, Left, row).unwrap();
+            }
+        }
+    }
+    let mus = [0.004, 1e-4, 1e-6, 1e-8, 1e-9, 1e-10];
+    let batch = CudaF64::new()
+        .unwrap()
+        .solve_f64(&vec![g.clone(); mus.len()], &mus)
+        .unwrap();
+    for (&mu, result) in mus.iter().zip(batch.results()) {
+        let cpu = g
+            .barrier(Options {
+                mu,
+                ..Options::default()
+            })
+            .unwrap();
+        assert!(cpu.min_slack.unwrap() > 0.);
+        println!(
+            "wave {mu:e} CPU {} {} CUDA {:?}",
+            cpu.seconds,
+            cpu.scaled_residual,
+            result
+                .as_ref()
+                .map(|p| (p.seconds, p.residual, p.device_residual, p.iterations))
+        );
+        let y = match result {
+            Ok(y) => y,
+            Err(Error::PrecisionLimit | Error::IterationLimit) if mu <= 1e-8 => continue,
+            Err(e) => panic!("mu={mu} {e:?}"),
+        };
+        assert!(y.residual <= 1e-9 && y.device_residual <= 1e-9 && y.iterations <= 100);
+        assert!((y.seconds - cpu.seconds).abs() < 1e-9);
+        for &(i, r) in &original {
+            let u = (y.x[i + 1] - y.x[i]) / (2. * (nodes[i + 1] - nodes[i]));
+            assert!(r.bounds.contains(r.a.mul_add(u, r.b * y.x[i])));
+        }
+    }
+}
+
+#[test]
+fn fp64_psd_continuation() {
+    use chronopath::barrier::QuadraticCost;
+    let gpu = CudaF64::new().unwrap();
+    for (h, widths, a, c, d, time_weight) in [
+        (
+            0.04971498466121203,
+            [
+                1.5778939214234375,
+                2.030586846290974e-8,
+                1.8453281254733875,
+                1.1552614825892622,
+            ],
+            0.0004031840729796042,
+            0.004901659233248946,
+            -0.0014331160812914522,
+            0.0009338113568995225,
+        ),
+        (
+            0.0019626134785464674,
+            [
+                1.7265009021764768,
+                6.157978242965197e-8,
+                1.4177784019330963,
+                1.9593006491469231,
+            ],
+            1.2938791042519128e-7,
+            2.347012365833834e-7,
+            -2.8602461146603743e-8,
+            0.0017317055012756755,
+        ),
+    ] {
+        let mut g = Grid::new(
+            &[0., h, 2. * h, 3. * h, 4. * h],
+            &[Some(1.), None, None, None, Some(1.)],
+        )
+        .unwrap();
+        for (i, w) in widths.into_iter().enumerate() {
+            g.add(
+                i,
+                Left,
+                Row::new(2. * h, 0., Bounds::new(-w, w).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        let cost = QuadraticCost {
+            time_weight,
+            stages: vec![[a, 0., c, 0., d]; 4],
+        };
+        let batch = gpu.solve_with_cost(&[g], &[1e-10], Some(&[cost])).unwrap();
+        let y = batch.results()[0].as_ref().unwrap();
+        assert!(y.residual <= 1e-9 && y.device_residual <= 1e-9 && y.iterations <= 100);
+        for (x, w) in y.x.windows(2).zip(widths) {
+            assert!((x[1] - x[0]).abs() < w);
+        }
+    }
+}
+
+#[test]
+fn fp64_coupled_minimum_time_retry() {
+    let gpu = CudaF64::new().unwrap();
+    for (id, h, widths, mu) in [
+        (
+            283,
+            0.00037914742421234384,
+            [
+                6.544282227711653e-07,
+                0.002620198229357208,
+                0.011220098086048413,
+                1.8225469608978112e-07,
+                4.859037017903013e-07,
+                1.06181261267044e-07,
+                3.181331394208993e-07,
+                0.00015389954559672447,
+            ],
+            1e-07,
+        ),
+        (
+            3215,
+            0.0006441369669794036,
+            [
+                1.0057435118595221e-07,
+                3.638968885729633e-05,
+                0.5681922575891064,
+                0.00039671422590123917,
+                1.528098126671068e-07,
+                3.667634636234745e-07,
+                3.124905549887404e-07,
+                0.00012524929115026678,
+            ],
+            0.0001,
+        ),
+        (
+            3427,
+            0.0003832128722303474,
+            [
+                0.0001412197832787907,
+                0.009636878422182358,
+                0.6722113739646532,
+                4.7587882181516286e-08,
+                1.3288608526681492e-05,
+                8.046031578142437e-07,
+                0.00014451609740436105,
+                2.386337250633858e-06,
+            ],
+            1e-05,
+        ),
+    ] {
+        let nodes: Vec<_> = (0..=8).map(|i| i as f64 * h).collect();
+        let mut f = vec![None; 9];
+        f[0] = Some(1.);
+        f[8] = Some(1.);
+        let mut g = Grid::new(&nodes, &f).unwrap();
+        for (i, w) in widths.into_iter().enumerate() {
+            g.add(
+                i,
+                Left,
+                Row::new(2. * h, 0., Bounds::new(-w, w).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        let batch = gpu.solve_f64(&[g], &[mu]).unwrap();
+        let y = batch.results()[0]
+            .as_ref()
+            .unwrap_or_else(|err| panic!("lane {id}: {err:?}"));
+        assert!(y.residual <= 1e-9 && y.device_residual <= 1e-9 && y.iterations <= 100);
+        assert!(y.x.iter().all(|&x| x > 0.));
+        for ((x, span), width) in y.x.windows(2).zip(nodes.windows(2)).zip(widths) {
+            let u = (x[1] - x[0]) / (2. * (span[1] - span[0]));
+            assert!((2. * h * u).abs() < width);
+        }
+    }
+}

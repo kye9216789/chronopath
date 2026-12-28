@@ -127,9 +127,13 @@ extern "C" __global__ void phase_one_f64(double *state, Layout p) {
 using Index = unsigned;
 struct Params { Index batch, n, stride, width; };
 struct Node {
-    double x, trial, g, scale, diag, off, pivot, lower, rhs, step, time, cross;
+    double x, trial, g, scale, diag, off, pivot, lower;
+    union { double gradient_tail; double rhs; };
+    double step, time, cross;
     __device__ void add(double gradient, double curvature) {
-        g += gradient;
+        double sum = g+gradient;
+        gradient_tail += sum_error(g,gradient,sum);
+        g = sum;
         scale += fabs(gradient);
         diag += curvature;
     }
@@ -174,8 +178,15 @@ struct Chain {
     __device__ Status initialize() {
         return sweep(data, seed, {1,n,0,capacity}, true);
     }
-    __device__ void restart_at_target() {
-        for (Index i=0; i<n; ++i) v[i].x = seed[i];
+    __device__ void restore(const double *x) {
+        for (Index i=0; i<n; ++i) v[i].x = x[i];
+    }
+    __device__ bool minimum_time() const {
+        if (!cost) return true;
+        if (cost[0] != 1) return false;
+        for (Index j=1; j<=5*(n-1); ++j)
+            if (cost[j]) return false;
+        return true;
     }
 };
 
@@ -242,12 +253,13 @@ struct Slacks {
     }
 };
 
-__device__ bool assemble(Chain c, double mu, double &seconds, double &residual, Result &failure) {
+__device__ bool assemble(Chain c, double mu, double &seconds, double &residual, Result &failure, bool leading_step) {
     Node *v = c.v;
     seconds = residual = 0;
     for (Index i=0; i<c.n; ++i) {
         double x = v[i].x;
         v[i] = {};
+        v[i].gradient_tail = 0;
         v[i].x = x;
         if (c.free_node(i)) v[i].add(-mu/x,mu/x/x);
         else v[i].diag = 1;
@@ -324,6 +336,9 @@ __device__ bool assemble(Chain c, double mu, double &seconds, double &residual, 
     }
     for (Index i=0; i<c.n; ++i) {
         Node &p = v[i];
+        double leading = p.g;
+        p.g += p.gradient_tail;
+        p.rhs = leading_step ? -leading : -p.g;
         if (!(p.diag >= minimum && isfinite(p.diag) && isfinite(p.g) && isfinite(p.scale)
               && isfinite(p.off) && isfinite(p.cross) && isfinite(p.time))) return false;
         if (c.free_node(i) && !p.scale) return false;
@@ -449,16 +464,50 @@ __device__ bool search(Chain c, double mu, double alpha) {
     return isfinite(change) && change <= 1e-4*slope;
 }
 
+__device__ bool coupled_bounds(Chain c) {
+    for (Index i=0; i+1<c.n; ++i) {
+        for (Index j=c.begin(i); j<c.begin(i+1); ++j) {
+            const double *r = c.rows+5*j;
+            if (r[0] && coefficient(r[0],r[1],c.span(i),Index(r[4]),Index(r[4])))
+                return true;
+        }
+    }
+    return false;
+}
+
 __device__ Result newton(Chain c, double target, double *out) {
     if (!(target >= minimum && isfinite(target))) return Unsupported;
-    c.restart_at_target();
+    c.restore(c.seed);
+    double *center = c.rows+5*c.capacity;
+    double *stalled = center+c.n;
+    double stalled_residual = 0;
+    double centered = 0, intermediate = 0, retry = 0;
     double mu = target < 1e-3 ? fmin(.02,target*16384) : target;
+    if (mu > target && mu < .02) {
+        if (!c.minimum_time()) retry = .02;
+        else if (coupled_bounds(c)) {
+            intermediate = mu;
+            mu = .02;
+        }
+    }
+    bool leading_step = false;
     for (Index iter=0;;) {
         if (iter == 100) mu = target;
         double time, residual;
         Result failure = Numerical;
-        if (assemble(c,mu,time,residual,failure)) {
+        if (assemble(c,mu,time,residual,failure,leading_step)) {
+            if (iter == 100 && stalled_residual && residual > stalled_residual) {
+                c.restore(stalled);
+                stalled_residual = 0;
+                continue;
+            }
             if (mu > target && residual <= .05) {
+                if (intermediate) {
+                    retry = intermediate;
+                    intermediate = 0;
+                }
+                centered = mu;
+                for (Index i=0; i<c.n; ++i) center[i] = c.v[i].x;
                 mu = fmax(target,.125*mu);
                 continue;
             }
@@ -472,7 +521,6 @@ __device__ Result newton(Chain c, double target, double *out) {
                     return Success;
                 }
                 if (iter == 100) return IterationLimit;
-                for (Index i=0; i<c.n; ++i) c.v[i].rhs = -c.v[i].g;
                 if (solve(c.v,c.n)) {
                     double alpha = 1;
                     while (alpha > 0x1p-64 && !search(c,mu,alpha)) alpha *= .5;
@@ -487,13 +535,39 @@ __device__ Result newton(Chain c, double target, double *out) {
                         out[3] = iter;
                         return Success;
                     }
+                    if (mu == target && retry && c.minimum_time()) {
+                        stalled_residual = residual;
+                        for (Index i=0; i<c.n; ++i) stalled[i] = c.v[i].x;
+                    }
                     failure = PrecisionLimit;
                 }
             }
         }
-        if (mu == target) return failure;
-        mu = target;
-        c.restart_at_target();
+        if (mu == target) {
+            if (iter == 100 || (failure != IllConditioned && failure != PrecisionLimit)) return failure;
+            if (retry) {
+                mu = retry;
+                retry = centered = 0;
+            } else if (!leading_step && target < 1e-3 && (!c.minimum_time() || coupled_bounds(c))) {
+                leading_step = true;
+            } else return failure;
+            c.restore(c.seed);
+        } else if (centered) {
+            c.restore(center);
+            mu += .5*(centered-mu);
+            centered = 0;
+        } else if (intermediate) {
+            for (Index i=0; i<c.n; ++i) {
+                double x = c.v[i].x;
+                c.v[i].x = c.seed[i];
+                c.seed[i] = x;
+            }
+            mu = intermediate;
+            intermediate = 0;
+            retry = target;
+        } else {
+            mu = target;
+        }
     }
 }
 
