@@ -1,5 +1,6 @@
 mod cone;
 mod ffi;
+mod validation;
 
 use chronopath::{
     barrier::{
@@ -793,6 +794,8 @@ fn launch_device(
 mod _native {
     #[pymodule_export]
     use super::cone::{PreparedCone, cone_barrier, cone_reachability};
+    #[pymodule_export]
+    use super::validation::{check_stages, refine_stages};
     use super::*;
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[pyfunction]

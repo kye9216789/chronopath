@@ -44,6 +44,7 @@ class Diagnostics:
     greedy_stop_stage: int | None = None
     message: str = ""
     converged: object = None
+    internode: object = None
 
     feasible = property(lambda self: self.X)
     controllable = property(lambda self: self.K)
@@ -482,6 +483,7 @@ def retime(
     mu=0.0,
     backend="cpu",
     return_data=False,
+    certify: str | None = None,
 ):
     """Solve a path or a list of exact paths sharing one grid and constraints.
 
@@ -495,6 +497,25 @@ def retime(
     from .toppra.parametrizer import _tracing
 
     from .toppra.constraint.constraint import _validate_constraints, _is_conic
+
+    if certify is not None:
+        from dataclasses import replace
+        from .validation import verify_between_nodes
+
+        if certify not in ("sample", "enclose") or parametrizer != "const_accel":
+            raise ValueError("expected sample or enclose with constant acceleration")
+        constraints = tuple(constraints)
+        result = retime(path, constraints, gridpoints=gridpoints, v_start=v_start,
+                        v_end=v_end, parametrizer=parametrizer, mu=mu,
+                        backend=backend, return_data=return_data)
+
+        def checked(r):
+            if r.trajectory is None:
+                return r
+            report = verify_between_nodes(r.trajectory.path, r.trajectory, constraints, method=certify)
+            return replace(r, diagnostics=replace(r.diagnostics, internode=report))
+
+        return [checked(r) for r in result] if isinstance(result, list) else checked(result)
 
     batch = isinstance(path, (list, tuple))
     paths = [_geometry(p) for p in path] if batch else [_geometry(path)]

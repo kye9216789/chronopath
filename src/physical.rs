@@ -84,35 +84,53 @@ pub(crate) fn node_rows(
     for &j in joints {
         j.velocity.validate()?;
         let acceleration = Row::new(j.tangent, j.curvature, j.acceleration)?;
-        if stop || j.tangent == 0. {
-            if !j.velocity.contains(0.) {
-                return Err(Error::Infeasible);
-            }
-        } else {
-            let l = j.velocity.lower / j.tangent;
-            let r = j.velocity.upper / j.tangent;
-            if (l == 0. && j.velocity.lower != 0.) || (r == 0. && j.velocity.upper != 0.) {
-                return Err(Error::Numerical);
-            }
-            if j.velocity.lower < j.velocity.upper && l == r {
-                return Err(Error::Numerical);
-            }
-            let lo = l.min(r).max(0.);
-            let hi = l.max(r);
-            if hi < 0. {
-                return Err(Error::Infeasible);
-            }
-            let square = |v: f64| {
-                let x = finite(v * v)?;
-                if v != 0. && !x.is_normal() {
-                    return Err(Error::Numerical);
-                }
-                Ok(x)
-            };
-            result.push(Row::new(0., 1., Bounds::new(square(lo)?, square(hi)?)?)?);
+        if let Some(row) = velocity_row(j.tangent, j.velocity, stop)? {
+            result.push(row);
         }
         result.push(acceleration);
     }
+    append_torques(&mut result, torques)?;
+    Ok(result)
+}
+pub(crate) fn velocity_row(
+    tangent: f64,
+    velocity: Bounds,
+    stop: bool,
+) -> Result<Option<Row>, Error> {
+    if stop || tangent == 0. {
+        if !velocity.contains(0.) {
+            return Err(Error::Infeasible);
+        }
+    } else {
+        let l = velocity.lower / tangent;
+        let r = velocity.upper / tangent;
+        if (l == 0. && velocity.lower != 0.) || (r == 0. && velocity.upper != 0.) {
+            return Err(Error::Numerical);
+        }
+        if velocity.lower < velocity.upper && l == r {
+            return Err(Error::Numerical);
+        }
+        let lo = l.min(r).max(0.);
+        let hi = l.max(r);
+        if hi < 0. {
+            return Err(Error::Infeasible);
+        }
+        let square = |v: f64| {
+            let x = finite(v * v)?;
+            if v != 0. && !x.is_normal() {
+                return Err(Error::Numerical);
+            }
+            Ok(x)
+        };
+        return Ok(Some(Row::new(
+            0.,
+            1.,
+            Bounds::new(square(lo)?, square(hi)?)?,
+        )?));
+    }
+    Ok(None)
+}
+pub(crate) fn append_torques(result: &mut Vec<Row>, torques: &[Torque]) -> Result<(), Error> {
     for &t in torques {
         t.limits.validate()?;
         if !t.bias.is_finite() {
@@ -127,5 +145,5 @@ pub(crate) fn node_rows(
         }
         result.push(Row::new(t.inertia, t.quadratic, bounds)?);
     }
-    Ok(result)
+    Ok(())
 }
