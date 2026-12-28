@@ -273,3 +273,53 @@ fn target_stall_preserves_the_centered_quadratic_iterate() {
     assert!(p.scaled_residual < 0.05);
     assert!(p.seconds <= (7. * spacing) * (1. + 1e-12));
 }
+
+fn four_stage_grid(spacing: f64, widths: [f64; 4]) -> Grid {
+    let nodes = [0., 1., 2., 3., 4.].map(|i| i * spacing);
+    let mut grid = Grid::new(&nodes, &[Some(1.), None, None, None, Some(1.)]).unwrap();
+    for (i, width) in widths.into_iter().enumerate() {
+        grid.add(i, Endpoint::Left, symmetric_row(2. * spacing, 0., width))
+            .unwrap();
+    }
+    grid
+}
+
+#[test]
+fn coupled_minimum_time_recovers_at_intermediate_mu() {
+    let grid = four_stage_grid(0.5, [1., 0.4, 1e-5, 1.2]);
+    let target = 4.4e-8;
+    let (p, budget) = grid.barrier_budget(target, 100).unwrap();
+    assert!(matches!(budget, Budget::Met(g) if g.total <= target));
+    assert!(p.iterations <= 100);
+    for tolerance in [1e-8, 1e-7] {
+        let p = grid
+            .barrier(Options {
+                mu: 2e-9,
+                tolerance,
+                ..Options::default()
+            })
+            .unwrap();
+        assert_eq!(p.status, Status::Converged);
+        assert!(p.scaled_residual <= tolerance);
+        assert!(p.max_condition <= 2f64.powi(26));
+    }
+}
+
+#[test]
+fn quadratic_warm_failure_preserves_direct_target_convergence() {
+    let grid = four_stage_grid(16., [1., 6e-8, 6e-8, 1.2]);
+    let cost = QuadraticCost {
+        time_weight: 0.5,
+        stages: vec![[1., 0.25, 2., 0., -0.4]; 4],
+    };
+    let options = Options {
+        mu: 1e-9,
+        ..Options::default()
+    };
+    let solved = grid.prepare_with_cost(options, Some(cost)).unwrap();
+    let p = solved.solution();
+    assert_eq!(p.status, Status::Converged);
+    assert!(p.scaled_residual <= options.tolerance);
+    assert!(p.min_slack.unwrap() > 0.);
+    assert!(p.max_condition <= 2f64.powi(26));
+}

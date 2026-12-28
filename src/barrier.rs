@@ -141,10 +141,16 @@ impl QuadraticCost {
             })
     }
 }
-struct Centered {
+struct Iterate {
     mu: f64,
     x: Vec<f64>,
     slacks: Vec<f64>,
+}
+
+#[derive(Default)]
+struct Restarts {
+    intermediate: Option<Iterate>,
+    on_target_failure: Option<Iterate>,
 }
 
 struct Newton<'a> {
@@ -341,7 +347,8 @@ impl<'a> Newton<'a> {
     fn backoff(
         &mut self,
         target: f64,
-        centered: Option<Centered>,
+        centered: Option<Iterate>,
+        restarts: &mut Restarts,
         x: &mut Vec<f64>,
         s: &mut Vec<f64>,
     ) {
@@ -349,6 +356,13 @@ impl<'a> Newton<'a> {
             self.mu += (previous.mu - self.mu) * 0.5;
             *x = previous.x;
             *s = previous.slacks;
+        } else if let Some(seed) = restarts.intermediate.take() {
+            self.mu = seed.mu;
+            restarts.on_target_failure = Some(Iterate {
+                mu: target,
+                x: std::mem::replace(x, seed.x),
+                slacks: std::mem::replace(s, seed.slacks),
+            });
         } else {
             self.mu = target;
         }
@@ -587,19 +601,25 @@ impl Grid {
         let mut x = seed.x;
         let continuation = options.mu < 1e-3 && options.max_iterations > 0;
         let minimum_time = cost.is_none_or(QuadraticCost::is_minimum_time);
-        let mut warm_retry = None;
+        let mut restarts = Restarts::default();
         if continuation {
             let coupled_bounds = solver.rows.iter().any(|row| {
                 let [left, right] = row.derivative;
                 left != 0. && right != 0.
             });
-            solver.mu = if minimum_time && coupled_bounds {
-                0.02
-            } else {
-                (16384. * options.mu).min(0.02)
-            };
-            if !minimum_time && solver.mu < 0.02 {
-                warm_retry = Some((x.clone(), s.clone()));
+            solver.mu = (16384. * options.mu).min(0.02);
+            if solver.mu < 0.02 {
+                let restart = |mu| Iterate {
+                    mu,
+                    x: x.clone(),
+                    slacks: s.clone(),
+                };
+                if minimum_time && coupled_bounds {
+                    restarts.intermediate = Some(restart(solver.mu));
+                    solver.mu = 0.02;
+                } else if !minimum_time {
+                    restarts.on_target_failure = Some(restart(0.02));
+                }
             }
         }
         let (mut max_condition, mut max_linear_residual) = (0f64, 0f64);
@@ -615,7 +635,7 @@ impl Grid {
             let h = match solver.system(&x, &s) {
                 Ok(h) => h,
                 Err(_) if solver.mu > options.mu => {
-                    solver.backoff(options.mu, centered.take(), &mut x, &mut s);
+                    solver.backoff(options.mu, centered.take(), &mut restarts, &mut x, &mut s);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -637,7 +657,10 @@ impl Grid {
                 }
             }
             if solver.mu > options.mu && scaled_residual <= options.tolerance.max(0.05) {
-                centered = Some(Centered {
+                if let Some(seed) = restarts.intermediate.take() {
+                    restarts.on_target_failure = Some(seed);
+                }
+                centered = Some(Iterate {
                     mu: solver.mu,
                     x: x.clone(),
                     slacks: s.clone(),
@@ -661,23 +684,16 @@ impl Grid {
                     iterations += 1;
                     continue;
                 }
-                let retry = match trial {
-                    Err(Failure::IllConditioned) => centered.is_none() || solver.mu == options.mu,
-                    Ok(None) => {
-                        centered.is_none()
-                            && solver.mu > options.mu
-                            && iterations <= options.max_iterations / 2
-                    }
-                    _ => false,
-                };
-                if retry && let Some(seed) = warm_retry.take() {
-                    (x, s) = seed;
-                    solver.mu = 0.02;
+                if solver.mu == options.mu
+                    && matches!(trial, Err(Failure::IllConditioned))
+                    && let Some(seed) = restarts.on_target_failure.take()
+                {
+                    (solver.mu, x, s) = (seed.mu, seed.x, seed.slacks);
                     centered = None;
                     continue;
                 }
                 if solver.mu > options.mu {
-                    solver.backoff(options.mu, centered.take(), &mut x, &mut s);
+                    solver.backoff(options.mu, centered.take(), &mut restarts, &mut x, &mut s);
                     continue;
                 }
                 trial?;
@@ -796,16 +812,17 @@ mod tests {
         let mut solver = Newton::from_grid(&grid, 0.001).unwrap();
         let mut x = vec![0., 0.5, 0.];
         let mut s = solver.slacks(&x).unwrap();
-        let center = Centered {
+        let mut restarts = Restarts::default();
+        let center = Iterate {
             mu: 0.008,
             x: vec![0., 1., 0.],
             slacks: vec![1.],
         };
-        solver.backoff(1e-10, Some(center), &mut x, &mut s);
+        solver.backoff(1e-10, Some(center), &mut restarts, &mut x, &mut s);
         assert!((solver.mu - 0.0045).abs() < f64::EPSILON);
         assert_eq!(x[1], 1.);
         assert_eq!(s, solver.slacks(&x).unwrap());
-        solver.backoff(1e-10, None, &mut x, &mut s);
+        solver.backoff(1e-10, None, &mut restarts, &mut x, &mut s);
         assert_eq!(solver.mu, 1e-10);
         assert_eq!(x[1], 1.);
         assert_eq!(s, solver.slacks(&x).unwrap());
