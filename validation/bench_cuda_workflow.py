@@ -70,7 +70,7 @@ class Driver:
                 self.events[name] += 1
                 if "HostFunc" in name or "Callback" in name:
                     self.trailing_callbacks += 1
-                elif "Launch" in name:
+                elif "LaunchKernel" in name or "GraphLaunch" in name:
                     self.trailing_callbacks = 0
 
         self.record = record
@@ -845,6 +845,13 @@ def serial7_case(b, n, reps, driver):
     )
 
 
+def callback_counts(events, trailing):
+    total = sum(v for k, v in events.items() if "HostFunc" in k or "Callback" in k)
+    if not any("LaunchKernel" in k or "GraphLaunch" in k for k in events):
+        raise RuntimeError(f"No kernel or graph launch in trace: {events}")
+    return total - trailing, trailing
+
+
 def training(framework, b, n, dtype):
     """Measure one case per process so the JAX peak belongs to this case."""
     from chronopath import resident, rnea
@@ -935,7 +942,20 @@ def training(framework, b, n, dtype):
         train = lowered.compile()
 
     driver = Driver(library)
+    control_trailing = 0
     try:
+        if not is_torch:
+            control = jax.jit(lambda x: x + 1)
+            wait(control(initial))
+            with driver.trace() as events:
+                result = control(initial)
+            wait(result)
+            counters(events)
+            interleaved, control_trailing = callback_counts(
+                events, driver.trailing_callbacks
+            )
+            if interleaved or control_trailing > 1:
+                raise RuntimeError(f"Unexpected callbacks in plain JIT control: {events}")
         wait(train(initial))
         timing, _ = measure(lambda: update(initial), wait, 20)
         if is_torch:
@@ -951,12 +971,15 @@ def training(framework, b, n, dtype):
         if is_torch
         else device.memory_stats()["peak_bytes_in_use"]
     )
-    trace["callbacks"] = sum(
-        v for k, v in events.items() if "HostFunc" in k or "Callback" in k
+    interleaved, trailing = callback_counts(events, driver.trailing_callbacks)
+    trace.update(
+        callbacks=interleaved + trailing,
+        trailing_callbacks=trailing,
+        ir_callbacks=0 if is_torch else ir.count("callback"),
+        interleaved_driver_callbacks=interleaved,
+        trailing_driver_callbacks=trailing,
+        control_trailing_callbacks=control_trailing,
     )
-    trace["trailing_callbacks"] = driver.trailing_callbacks
-    if not is_torch:
-        trace["ir_callbacks"] = ir.count("callback")
     losses, failures, bad = history
     _, (last, final_failures, final_bad) = update(final)
     assert not int(final_failures) and not bool(final_bad)
@@ -981,7 +1004,7 @@ def training(framework, b, n, dtype):
         p95_ms=float(np.percentile(timing["samples"], 95)),
         **trace,
     )
-    if trace["callbacks"]:
+    if trace["ir_callbacks"] or interleaved or trailing > control_trailing:
         raise RuntimeError(f"CUDA host functions in training trace: {events}")
 
 

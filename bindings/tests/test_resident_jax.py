@@ -56,3 +56,15 @@ def test_terminal_vmap():
 
         out = jax.jit(jax.vmap(run))(rows)
         cases.check_terminal(*map(np.asarray, out))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_terminal_boundaries(dtype):
+    with jax.enable_x64():
+        rows, expected = cases.boundary_rows(dtype == jnp.float32)
+
+        def run(data):
+            return cases.boundary_mask(data, backend)
+
+        for check in (run, jax.jit(run)):
+            np.testing.assert_array_equal(check(jnp.asarray(rows)), expected)

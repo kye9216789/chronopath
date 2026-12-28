@@ -28,7 +28,7 @@ def solve(spec, params, terminal=None):
     Warm the static layout before CUDA graph capture.
     """
     xp = clock._namespace(params)
-    if params.ndim < 1 or params.shape[-1] != spec.inputs or 0 in params.shape[:-1]:
+    if params.ndim < 1 or params.shape[-1] != spec.inputs or 0 in params.shape:
         raise ValueError("expected nonempty batches of packed parameters")
     if params.dtype not in (xp.float32, xp.float64):
         raise TypeError("expected float32 or float64 parameters")

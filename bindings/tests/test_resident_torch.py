@@ -2,7 +2,7 @@ from importlib.util import find_spec
 
 import numpy as np
 import pytest
-from chronopath import has_metal, resident, trajectory
+from chronopath import Problem, has_metal, resident, trajectory
 from chronopath.constraints import compile_constraints
 
 NODES = tuple(i / 8 for i in range(9))
@@ -106,6 +106,44 @@ def check_terminal(ok, duration):
     assert (duration[ok] > 0).all() and not duration[~ok].any()
 
 
+def boundary_rows(single):
+    dtype = np.float32 if single else np.float64
+    eps = np.finfo(dtype).eps
+    x = 9 / 16
+    limit = x + eps / 2
+    rows = np.tile(np.array([1, 0, 0, -2, 2], dtype), (8, len(NODES), 2, 1))
+    final = rows[:, -1]
+    final[:2, 0] = [eps, 1 + eps, 0, limit, limit]
+    final[0, 1] = [1, 0, 0, 0, 1]
+    final[1, 1] = [1, 0, 0, -1 / 16, -1 / 16]
+    final[2, 0] = [0, 1 + eps, 0, x, limit]
+    final[3:6, 0] = [3, 0, 0, 1, 2]
+    final[3, 1] = [1, 0, 0, 0, 1 / 3]
+    final[4, 1] = [1, 0, 0, 0, np.nextafter(dtype(1 / 3), dtype(0))]
+    final[5, 1] = [-6, 0, 0, -2, -2]
+    final[6:, 0] = [0, 1, eps / 8, x, x]
+    final[6:, 1] = [0, 0, 0, 0, 0]
+    final[7, 0, -1] = limit
+    return rows, [False, True, False, single, False, True, False, True]
+
+
+def boundary_mask(rows, backend):
+    return resident.retime(
+        NODES,
+        linear=tuple(rows[..., i] for i in range(5)),
+        end=0.75,
+        discretization="collocation",
+        backend=backend,
+        mu=0.004,
+    ).feasible
+
+
+def test_empty_spec():
+    spec = Problem((0.0, 1.0), ("stop", "stop"), ())
+    with pytest.raises(ValueError, match="nonempty"):
+        resident.solve(spec, np.empty((2, 1, 3, 0)))
+
+
 if find_spec("torch"):
     import torch
 
@@ -196,3 +234,11 @@ if find_spec("torch"):
         rows = torch.tensor(terminal_rows(), device=device, dtype=dtype)
         out = collocate(rows, "metal" if device == "mps" else device)
         check_terminal(*(x.cpu().numpy() for x in out))
+
+    @pytest.mark.parametrize("device,dtype", devices)
+    def test_terminal_boundaries(device, dtype):
+        rows, expected = boundary_rows(dtype == torch.float32)
+        data = torch.tensor(rows, device=device)
+        backend = "metal" if device == "mps" else device
+        for run in (boundary_mask, torch.compile(boundary_mask, backend="eager")):
+            np.testing.assert_array_equal(run(data, backend).cpu().numpy(), expected)
