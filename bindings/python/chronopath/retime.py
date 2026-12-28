@@ -147,11 +147,19 @@ def _sample(path, grid):
 
 def _blocks(path, constraints, grid, jets, endpoints=None):
     from .constraints import _velocity_nodes, velocity_rows
-    from .toppra.constraint import JointVelocityConstraint
+    from .toppra.constraint import DiscretizationType, JointVelocityConstraint
+    from .toppra.constraint.constraint import _canonical_params
+    from .toppra.constraint.linear_constraint import _canonical_override, _linear_blocks
 
     xp = _namespace(jets[0])
     for constraint in constraints:
-        if isinstance(constraint, JointVelocityConstraint):
+        callback = _canonical_override(constraint)
+        if callback is not None:
+            if xp is not np:
+                raise NotImplementedError("canonical callbacks require host geometry")
+            params = _canonical_params(callback, path, grid)
+            yield from _linear_blocks(params, grid, DiscretizationType.Collocation)
+        elif isinstance(constraint, JointVelocityConstraint):
             limits = constraint.limits(grid, jets[1])
             if endpoints is None:
                 yield "node", velocity_rows(*limits, xp=xp)
@@ -193,7 +201,9 @@ def _node_rows(path, constraints, grid):
 
     _, jets = _sample(path, grid)
     if _namespace(jets[0]) is not np:
-        raise NotImplementedError("exact reachability requires host paths")
+        raise NotImplementedError(
+            "exact reachability requires host paths; canonical callbacks require host geometry"
+        )
     rows = []
     for scheme, block in _blocks(path, constraints, grid, jets):
         if (

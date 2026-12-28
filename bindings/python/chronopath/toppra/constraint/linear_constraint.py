@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 import numpy as np
 
 from ...constraints import linear_rows
@@ -33,7 +35,8 @@ class LinearConstraint(Constraint):
     """Canonical F(a u + b x + c) <= g, with optional simple bounds.
 
     Parameters can be constant or node-leading arrays. A callable first
-    argument or a subclass can supply the seven canonical arrays at once.
+    argument supplies raw node data like the array constructor. Subclass
+    overrides of compute_constraint_params supply final discretized rows.
     """
 
     constraint_type = ConstraintType.CanonicalLinear
@@ -54,7 +57,13 @@ class LinearConstraint(Constraint):
         self.params = a, b, c, F, g, ubound, xbound
         self.set_discretization_type(discretization_scheme)
 
-    def compute_constraint_params(self, path, gridpoints):
+    def compute_constraint_params(self, path, gridpoints, scaling=-1):
+        params = self._raw_params(path, gridpoints)
+        if self.discretization_type == DiscretizationType.Interpolation:
+            return canlinear_colloc_to_interpolate(*params, gridpoints, self.identical)
+        return params
+
+    def _raw_params(self, path, gridpoints):
         if callable(self.params[0]):
             result = tuple(self.params[0](path, gridpoints))
             return result + self.params[5:] if len(result) == 5 else result
@@ -66,9 +75,6 @@ class LinearConstraint(Constraint):
                 f"Wrong dimension: constraint dof ({self.dof}) not equal to path dof ({path.dof})"
             )
 
-    def _raw_params(self, path, grid):
-        return self.compute_constraint_params(path, grid)
-
     def blocks(self, path, grid, jets):
         if _namespace(jets[0]) is not np:
             raise NotImplementedError("canonical callbacks require host geometry")
@@ -77,8 +83,30 @@ class LinearConstraint(Constraint):
         )
 
 
+def _require_host(value):
+    if any(
+        cls.__module__.split(".")[0] in ("torch", "jax", "jaxlib")
+        for cls in type(value).__mro__
+    ):
+        raise NotImplementedError("canonical callbacks must return host arrays")
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for item in value:
+            _require_host(item)
+    elif isinstance(value, np.ndarray) and value.dtype.hasobject:
+        for item in value.flat:
+            _require_host(item)
+
+
+def _node_values(value, n, width):
+    values = np.asarray(value, dtype=float)
+    if width == 1 and values.shape == (n,):
+        values = values[:, None]
+    return np.broadcast_to(values, (n, width))
+
+
 def _linear_blocks(params, grid, scheme):
     a, b, c, F, g, ub, xb = params
+    _require_host((a, b, c, F, g, ub, xb))
     n = len(grid)
     if a is not None:
         F = np.asarray(F, dtype=float)
@@ -87,19 +115,14 @@ def _linear_blocks(params, grid, scheme):
         m, d = F.shape[-2:]
 
         def project(v):
-            v = np.asarray(v, dtype=float)
-            if d == 1 and v.shape == (n,):
-                v = v[:, None]
-            v = np.broadcast_to(v, (n, d))
+            v = _node_values(v, n, d)
             return (F @ v[..., None])[..., 0]
 
         if any(v is None for v in (b, c, g)) or not all(
             np.isfinite(v).all() for v in (a, b, c, F, g)
         ):
             raise ValueError("expected finite canonical parameters")
-        if m == 1 and np.shape(g) == (n,):
-            g = np.asarray(g)[:, None]
-        rhs = np.broadcast_to(g, (n, m)) - project(c)
+        rhs = _node_values(g, n, m) - project(c)
         yield (
             scheme,
             np.stack((project(a), project(b), np.full_like(rhs, -np.inf), rhs), -1),
@@ -108,12 +131,15 @@ def _linear_blocks(params, grid, scheme):
         raise ValueError("incomplete canonical constraint")
     for bounds, u in ((ub, True), (xb, False)):
         if bounds is not None:
-            sides = np.broadcast_to(bounds, (n, 2))
+            sides = np.asarray(np.broadcast_to(bounds, (n, 2)), dtype=float)
+            if np.isnan(sides).any():
+                raise ValueError("invalid linear row")
+            lo, hi = sides.T
+            empty = (lo > hi) | (lo == np.inf) | (hi == -np.inf)
             coefficients = np.broadcast_to([float(u), float(not u)], (n, 2))
-            yield (
-                (DiscretizationType.Collocation if u else "node"),
-                np.concatenate((coefficients, sides), -1)[:, None, :],
-            )
+            rows = np.concatenate((coefficients, sides), -1)
+            rows[empty] = [0.0, 0.0, 1.0, 2.0]
+            yield (DiscretizationType.Collocation if u else "node"), rows[:, None, :]
 
 
 class JointVelocityConstraint(LinearConstraint):
@@ -122,7 +148,7 @@ class JointVelocityConstraint(LinearConstraint):
         self.vlim = _limits(vlim)
         self.dof = len(self.vlim)
 
-    def compute_constraint_params(self, path, gridpoints):
+    def compute_constraint_params(self, path, gridpoints, scaling=-1):
         from ...constraints import velocity_rows
 
         self._check_dimension(path)
@@ -150,10 +176,21 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
         LinearConstraint.__init__(self)
         self.vlim_func = vlim_func
 
+    def get_dof(self):
+        """Use sampled limits when available, or probe zero if in domain."""
+        if self.dof is None:
+            try:
+                limits = self.vlim_func(0.0)
+            except ValueError:
+                return None
+            return len(_limits(limits))
+        return self.dof
+
     def limits(self, grid, tangent):
         bounds = np.stack([_limits(self.vlim_func(s)) for s in grid])
         if bounds.shape[:-1] != tangent.shape:
             raise ValueError("varying velocity limit dimension mismatch")
+        self.dof = bounds.shape[1]
         bounds = _like(bounds, tangent)
         return tangent, bounds[..., 0], bounds[..., 1]
 
@@ -161,25 +198,29 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
 class _SecondOrderRows(LinearConstraint):
     def compute_constraint_params(self, path, gridpoints, scaling=-1):
         self._check_dimension(path)
-        params = self._raw_params(path, gridpoints)
-        if self.discretization_type == DiscretizationType.Collocation:
-            return params
-        return canlinear_colloc_to_interpolate(*params, gridpoints, self.identical)
+        return super().compute_constraint_params(path, gridpoints, scaling)
 
 
 def canlinear_colloc_to_interpolate(
     a, b, c, F, g, xbound, ubound, gridpoints, identical=False
 ):
+    _require_host((a, b, c, F, g, xbound, ubound))
     if a is None:
         return a, b, c, F, g, xbound, ubound
-    a, b, c, F, g = map(np.asarray, (a, b, c, F, g))
+    F, g = np.asarray(F), np.asarray(g)
+    if F.ndim not in (2, 3) or not F.size:
+        raise ValueError("expected F with shape (..., rows, outputs)")
+    rows, outputs = F.shape[-2:]
+    n = len(gridpoints)
+    a, b, c = (_node_values(v, n, outputs) for v in (a, b, c))
+    if g.shape != (rows,):
+        g = _node_values(g, n, rows)
 
     def successor(values):
         return np.concatenate((values[1:], values[-1:]))
 
     right = successor(a).astype(float, copy=False)
     right[:-1] += 2 * np.diff(gridpoints)[:, None] * b[1:]
-    rows, outputs = F.shape[-2:]
     blocks = np.zeros((*F.shape[:-2], 2 * rows, 2 * outputs))
     blocks[..., :rows, :outputs] = F
     blocks[..., rows:, outputs:] = F if F.ndim == 2 else successor(F)
@@ -352,3 +393,26 @@ class JointTorqueConstraint(SecondOrderConstraint):
             a, b, c, *_ = self._raw_params(path, grid)
             rows = linear_rows(a, b, c, *self.tau_lim.T, xp=np)
         yield self.discretization_type, rows
+
+
+_NATIVE_CALLBACKS = (
+    (JointVelocityConstraint, JointVelocityConstraint.compute_constraint_params),
+    (_SecondOrderRows, _SecondOrderRows.compute_constraint_params),
+    (LinearConstraint, LinearConstraint.compute_constraint_params),
+)
+
+
+def _canonical_override(constraint):
+    """Keep native tensor and two-sided rows only for unmodified implementations."""
+    if not isinstance(constraint, LinearConstraint) and not (
+        hasattr(constraint, "get_constraint_type")
+        and constraint.get_constraint_type() == ConstraintType.CanonicalLinear
+    ):
+        return None
+    callback = constraint.compute_constraint_params
+    if getattr(callback, "__self__", None) is constraint:
+        implementation = getattr(callback, "__func__", None)
+        for family, expected in _NATIVE_CALLBACKS:
+            if isinstance(constraint, family):
+                return None if implementation is expected else callback
+    return callback

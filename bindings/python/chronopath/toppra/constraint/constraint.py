@@ -1,4 +1,5 @@
 from enum import IntEnum
+from inspect import signature
 
 
 class ConstraintType(IntEnum):
@@ -36,6 +37,21 @@ class Constraint:
 
     def compute_constraint_params(self, path, gridpoints):
         raise NotImplementedError
+
+
+def _canonical_params(callback, path, grid):
+    """Bind legacy required scaling before calling user code exactly once."""
+    try:
+        parameters = signature(callback).parameters
+    except (TypeError, ValueError):
+        return callback(path, grid)
+    scaling = parameters.get("scaling")
+    if scaling is not None and scaling.default is scaling.empty:
+        if scaling.kind is scaling.POSITIONAL_ONLY:
+            return callback(path, grid, -1)
+        if scaling.kind in (scaling.POSITIONAL_OR_KEYWORD, scaling.KEYWORD_ONLY):
+            return callback(path, grid, scaling=-1)
+    return callback(path, grid)
 
 
 def _validate_constraints(constraints):
