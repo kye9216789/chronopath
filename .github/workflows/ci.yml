@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       require_cuda:
-        description: Run strict CUDA suites on a Linux runner with PyTorch, JAX GPU and NVRTC 12/13
+        description: Run isolated PyTorch and JAX suites on a Linux CUDA runner
         type: boolean
         default: false
   pull_request:
@@ -59,49 +59,10 @@ jobs:
           echo "CP_RUST=$GITHUB_WORKSPACE/target/debug/examples/sensitivity" >> "$GITHUB_ENV"
       - name: Build CUDA-enabled wheel
         run: maturin build --release --locked --features cuda -m bindings/Cargo.toml -i python -o dist
-      - name: Require CUDA suites without skips
+      - name: Require CUDA capture and GPU JIT in separate environments without skips
         if: inputs.require_cuda
         run: |
-          python -m venv --system-site-packages .gpu
-          .gpu/bin/python -m pip install dist/*.whl pytest
-          require_cuda() {
-            .gpu/bin/python -I -B - "$@" <<'PY'
-          import sys
-          from collections import Counter
-          from pathlib import Path
-
-          import pytest
-
-          class RequireCuda:
-              def __init__(self):
-                  self.skips = []
-                  self.selected = Counter()
-
-              def pytest_collection_finish(self, session):
-                  self.selected.update(item.path.resolve() for item in session.items)
-
-              def pytest_collectreport(self, report):
-                  if report.skipped:
-                      self.skips.append(report.nodeid)
-
-              def pytest_runtest_logreport(self, report):
-                  if report.skipped:
-                      self.skips.append(report.nodeid)
-
-          modules = sys.argv[1:]
-          guard = RequireCuda()
-          status = pytest.main(["-q", "-rs", *modules], plugins=[guard])
-          if guard.skips:
-              raise SystemExit(f"CUDA required, {len(guard.skips)} skipped: {guard.skips[0]}")
-          if status:
-              raise SystemExit(status)
-          for module in modules:
-              if not guard.selected[Path(module).resolve()]:
-                  raise SystemExit(f"CUDA required, no tests selected in {module}")
-          PY
-          }
-          require_cuda bindings/tests/test_cuda.py bindings/tests/test_cuda_torch.py
-          XLA_PYTHON_CLIENT_PREALLOCATE=false require_cuda bindings/tests/test_cuda_jax.py
+          validation/check_wheels.sh --strict-cuda dist
       - name: Test installed wheel on CPU
         run: |
           python -m venv .cpu

@@ -35,6 +35,10 @@ to differentiate travel time with respect to geometry, limits and costs.
 
 ## Installation
 
+The core package `chronopath` requires only NumPy (>=1.26) at runtime.
+It exposes `chronopath.toppra` and leaves the top-level `toppra` namespace
+untouched. The spline examples below also use SciPy.
+
 From this checkout, use an active Python 3.12 virtual environment and a Rust
 toolchain that supports the 2024 edition. Install the Python dependencies first.
 
@@ -66,9 +70,11 @@ CUDA PyTorch (cu132, NVRTC 13) and JAX (CUDA 12, NVRTC 12). Install
 `rtgeomdl` in each for the NURBS examples. For JAX set
 `XLA_PYTHON_CLIENT_PREALLOCATE=false` before starting Python.
 
-The main wheel exports `chronopath.toppra` and leaves `import toppra` alone.
-To keep existing Python imports, install the optional drop-in wheel **in a
-clean environment without upstream toppra**, after installing ChronoPath.
+The optional `chronopath-toppra-compat` package requires `chronopath==0.1.0`
+and SciPy. It provides `toppra` with `SplineInterpolator`, `SimplePath`,
+`UnivariateSpline`, `ParametrizeConstAccel` and `ParametrizeSpline`, plus
+`TOPPRA` and `TOPPRAsd` under `toppra.algorithm`. Install it after the core
+in a **clean environment without upstream toppra**.
 
 ```sh
 python -m pip install ./compat
@@ -225,6 +231,57 @@ def loss(p, w):
 time, (dp, dw) = jax.jit(jax.value_and_grad(loss, (0, 1)))(p, w)
 assert jnp.isfinite(time) & jnp.isfinite(dp).all()
 p = p.at[:, 1:-1].add(-.005 * dp[:, 1:-1])
+```
+
+### Differentiate a moving sample time
+
+Use PyTorch on CUDA or Metal, or JAX in a separate environment (CUDA or CPU).
+For the path `q(s) = s`, the second lane requires positive acceleration throughout
+a rest-to-rest move. It fails, so its raw profile contains NaNs. Use `duration`
+(zero on failure) to form query times and check both masks before reducing.
+
+```python
+from importlib.util import find_spec
+from chronopath import resident
+
+nodes = tuple(i / 8 for i in range(9))
+if find_spec("torch"):
+    import torch as xp
+    backend = "cuda" if xp.cuda.is_available() else "metal"
+    grid = xp.tensor(nodes, device="cuda" if backend == "cuda" else "mps")
+    fraction = grid.new_tensor([0.317, 0.317], requires_grad=True)
+else:
+    import jax
+    import jax.numpy as xp
+    jax.config.update("jax_enable_x64", True)
+    backend = "cuda" if jax.default_backend() == "gpu" else "cpu"
+    grid = xp.array(nodes)
+    fraction = xp.array([0.317, 0.317])
+
+def path(s):
+    return s, xp.ones_like(s), xp.zeros_like(s)
+
+a = xp.ones_like(grid)[:, None]
+lo = xp.stack((-2 * a, a))
+result = resident.retime(nodes, linear=(xp.ones_like(lo), 0., 0., lo, 2.),
+                         backend=backend, mu=0.004)
+assert result.feasible.tolist() == [True, False]
+assert xp.isfinite(result.duration).all() and result.duration[1] == 0
+
+def sample_at(f):
+    return result.evaluate(path, grid, (f * result.duration)[:, None])
+
+def loss(f):
+    sample = sample_at(f)
+    return xp.where(sample.valid, sample.q, 0.).sum()
+
+assert sample_at(fraction).valid.tolist() == [[True], [False]]
+if xp.__name__ == "torch":
+    grad, = xp.autograd.grad(loss(fraction), fraction)
+else:
+    grad = jax.grad(loss)(fraction)
+assert xp.isfinite(grad).all() and grad[0] > 0 and grad[1] == 0
+print(result.duration.tolist(), grad.tolist())
 ```
 
 ### Combine RNEA torque and frame speed
