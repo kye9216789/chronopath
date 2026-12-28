@@ -100,6 +100,7 @@ struct Range{
         V z=c0+slope*fixed;
         R d=v.norm(),n=z.norm();
         if(!(isfinite(t)&&isfinite(h)&&isfinite(d)&&isfinite(n))){lo=1;hi=-1;return;}
+        if(d>0&&fabs(d-fabs(h))<=root(unit_eps)*d)ambiguous=true;
         if(d==0&&fixed!=0&&slope.peak()!=0&&(l!=0||c0.peak()!=0))ambiguous=true;
         if(d==0&&h==0){
             if(t<n){lo=1;hi=-1;}
@@ -298,6 +299,7 @@ D bool inward(R &edge,R limit,Predicate valid,bool reuse_limit=false){
         if(edge==limit)return false;
         edge=adjacent(edge,limit);
     }
+    R initial=edge;
     R witness=isfinite(limit)?edge+(limit-edge)/2:edge+fmax(R(1),edge);
     if(!valid(witness)){
         if(!reuse_limit||!isfinite(limit)||!valid(limit))return false;
@@ -309,7 +311,7 @@ D bool inward(R &edge,R limit,Predicate valid,bool reuse_limit=false){
         if(valid(mid))witness=mid;else edge=mid;
     }
     edge=witness;
-    return true;
+    return fabs(initial-edge)<=64*unit_eps*fmax(fabs(initial),fabs(edge));
 }
 extern "C" __global__ void cone_reach(const double *in,R *out,Layout dim){
     unsigned id=blockIdx.x*blockDim.x+threadIdx.x;

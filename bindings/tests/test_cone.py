@@ -345,6 +345,7 @@ def test_certified_lower_successor(backend):
     assert result.status == "Ok"
     x, y = map(Fraction, result.x[1:3])
     assert 9*x*x + y*y <= 16
+    assert not result.escalated
     assert float(x) == pytest.approx(4/3, rel=1e-6)
 
 
@@ -391,3 +392,22 @@ def test_rounded_slice_gap(backend):
             for u in (Fraction(r.u[0]), y - Fraction(start)):
                 assert sum((Fraction(a)*u + Fraction(b)*y + Fraction(k))**2
                            for a, b, k in p) <= Fraction(radius)**2
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_signed_cone_contraction(backend):
+    linear = [(1, "left", 1., 0., -1., 8.)]
+    lanes = []
+    for b in (2, 5):
+        for scale in (2.**-52, 1., 2.**52):
+            p = [[(-2.+2.**-48)*scale, b*scale, 0.]]
+            lanes.append((linear, [(0, "right", 2*scale, -b*scale, 0., p)], .5, .5))
+            reverse = [(1, "left", -2*scale, -b*scale, 0., [[-p[0][0], b*scale, 0.]])]
+            lanes.append(([(0, "left", 1., 0., -8., 8.)], reverse, .5, .5))
+    lanes.append((linear, [(0, "left", 0., 0., 1., [[1., 0., 0.]])], .5, .5))
+    *signed, clean = solve_cone_reachability_batch([0., .0625, .125], lanes, backend=backend)
+    for result in signed:
+        assert result.status == "Ok" and result.escalated == (backend != "cpu")
+        np.testing.assert_array_equal(result.x, [.5]*3)
+    assert clean.status == "Ok" and not clean.escalated
+    np.testing.assert_array_equal(clean.x, [.5, .625, .5])
