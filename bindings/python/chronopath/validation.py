@@ -2,14 +2,14 @@
 
 from dataclasses import dataclass
 from fractions import Fraction
-from math import inf, isfinite, nextafter, ulp
+from math import inf, isfinite, nextafter
 
 import numpy as np
 
-from . import _native, clock
+from . import _native
 from .grid import _mesh
-from .paths import PiecewisePolynomial
-from .retime import Profile, _host
+from .paths import PiecewisePolynomial, _namespace
+from .retime import Profile, _host, _path_reference
 
 
 @dataclass(frozen=True)
@@ -77,20 +77,25 @@ class RefinementResult:
         return self.history[-1].budget if self.history else None
 
 
-def _rounding_interval(value):
-    center = Fraction(float(value))
+def _rounding_interval(value, dtype):
+    value = float(value)
+    center = Fraction(value)
     lower, upper = nextafter(value, -inf), nextafter(value, inf)
-    left = value - lower if isfinite(lower) else ulp(value)
-    right = upper - value if isfinite(upper) else ulp(value)
+    if dtype == np.float32:
+        lower, upper = map(
+            float, np.nextafter(np.float32(value), np.array([-inf, inf], np.float32))
+        )
+    left = value - lower if isfinite(lower) else upper - value
+    right = upper - value if isfinite(upper) else value - lower
     return center - Fraction(left) / 2, center + Fraction(right) / 2
 
 
-def _consistent_exports(s, x, u):
+def _consistent_exports(spans, x, u, dtype):
+    if np.array_equal(u, (np.diff(x) / spans).astype(dtype)):
+        return True
     lo = hi = Fraction(x[0])
-    for i, (span, accel) in enumerate(zip(2 * np.diff(s), u)):
-        if not np.isfinite(span):
-            return False
-        a, b = _rounding_interval(float(accel))
+    for i, (span, accel) in enumerate(zip(spans, u)):
+        a, b = _rounding_interval(accel, dtype)
         lo += a * Fraction(span)
         hi += b * Fraction(span)
         if i + 2 == len(x) or x[i + 1] == 0:
@@ -98,11 +103,61 @@ def _consistent_exports(s, x, u):
                 return False
             lo = hi = Fraction(x[i + 1])
         else:
-            left, right = _rounding_interval(x[i + 1])
+            left, right = _rounding_interval(x[i + 1], dtype)
             lo, hi = max(lo, left), min(hi, right)
             if lo >= hi:
                 return False
     return True
+
+
+def _device_acceleration(s, x, u):
+    nodes = s.astype(np.float32)
+    lower = (s + np.nextafter(nodes, -inf).astype(float)) / 2
+    upper = (s + np.nextafter(nodes, inf).astype(float)) / 2
+    narrow = (2 * (lower[1:] - upper[:-1])).astype(np.float32)
+    wide = (2 * (upper[1:] - lower[:-1])).astype(np.float32)
+    delta = np.diff(x.astype(np.float32))
+    a, b = delta / narrow, delta / wide
+    return ((np.minimum(a, b) <= u) & (u <= np.maximum(a, b))).all()
+
+
+def _check_clock(s, x, total, value, single):
+    speed = np.sqrt(x)
+    dt = np.diff(s) / ((speed[:-1] + speed[1:]) * 0.5)
+    ends = np.cumsum(dt)
+    if (
+        not np.isfinite(ends).all()
+        or not (dt > 0).all()
+        or not (np.diff(ends) > 0).all()
+    ):
+        raise ValueError("invalid stage duration")
+    valid = total == ends[-1]
+    if single:
+        valid = (
+            abs(total - ends[-1]) <= 2 * len(s) * np.finfo(np.float32).eps * ends[-1]
+        )
+    xp = _namespace(value.s)
+    if xp is np and (not hasattr(value, "times") or value.s.dtype == np.float64):
+        prefix = ends
+    else:
+        grid = value.s
+        v = xp.sqrt(value.x if hasattr(value, "x") else value.packed[: len(s)])
+        durations = (grid[1:] - grid[:-1]) / ((v[:-1] + v[1:]) * 0.5)
+        prefix = _host(xp.cumsum(durations, -1))
+        if xp.__name__ == "jax.numpy" and not single:
+            valid |= total == prefix[-1]
+    if hasattr(value, "times"):
+        times = _host(value.times)
+        if (
+            times.shape != s.shape
+            or times[0] != 0
+            or times[-1] != total
+            or not (times[1:] > times[:-1]).all()
+            or not np.array_equal(times[1:-1], prefix[:-1])
+        ):
+            raise ValueError("inconsistent packed trajectory timing")
+    if not valid:
+        raise ValueError("inconsistent packed profile timing")
 
 
 def _profile(value):
@@ -113,24 +168,28 @@ def _profile(value):
     if isinstance(value, ParametrizeSpline):
         raise ValueError("verification requires constant acceleration")
     u = None
-    packed = False
+    total = None
     if isinstance(value, ParametrizeConstAccel):
         s = value.s
         p = _host(value.packed)
+        if p.shape not in ((len(s),), (2 * len(s),)):
+            raise ValueError("expected a single packed trajectory")
         x = p[: len(s)]
         if len(p) == 2 * len(s):
-            packed = True
+            total = p[-1]
             u = p[len(s) : -1]
     elif hasattr(value, "s") and hasattr(value, "x"):
         s, x = value.s, value.x
         u = getattr(value, "u", None)
+        total = getattr(value, "T", None)
     elif isinstance(value, tuple) and len(value) == 2:
         s, x = value
     else:
         raise ValueError(
             "expected a trajectory, profile or (gridpoints, squared speeds)"
         )
-    s = _mesh(_host(s))
+    source = _host(s)
+    s = _mesh(source)
     x = np.asarray(_host(x), dtype=float)
     if (
         x.shape != s.shape
@@ -141,27 +200,45 @@ def _profile(value):
         raise ValueError(
             "expected finite nonnegative squared speeds and no adjacent stops"
         )
-    expected = np.diff(x) / (2 * np.diff(s))
-    if packed:
-        speed = np.sqrt(x)
-        dt = np.diff(s) / ((speed[:-1] + speed[1:]) * 0.5)
-        prefix = clock.evaluate(value.s, value.packed, value.s[:1] * 0).prefix
-        if p[-1] != np.cumsum(dt)[-1] or not np.array_equal(
-            _host(value.times), _host(prefix)
-        ):
-            raise ValueError("inconsistent packed trajectory timing")
-        if not np.isfinite(u).all() or (
-            not np.array_equal(u, expected) and not _consistent_exports(s, x, u)
-        ):
+    with np.errstate(over="ignore"):
+        spans = 2 * np.diff(s)
+    if not np.isfinite(spans).all():
+        raise ValueError("nonfinite doubled span")
+    if isinstance(value, Profile) and (u is None or total is None):
+        raise ValueError("missing profile acceleration or timing")
+    if total is not None:
+        total = _host(total)
+        if total.shape != () or not np.isfinite(total) or total <= 0:
+            raise ValueError("invalid packed profile timing")
+        total = float(total)
+    single = False
+    if u is not None:
+        raw = _host(u)
+        u = np.asarray(raw, dtype=float)
+        if u.shape != spans.shape or not np.isfinite(u).all():
+            raise ValueError("invalid packed path acceleration")
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            single = raw.dtype == np.float32 or (
+                total is not None
+                and np.array_equal(x, x.astype(np.float32))
+                and np.array_equal(u, u.astype(np.float32))
+            )
+            dtype = np.float32 if raw.dtype == np.float32 else np.float64
+            consistent = _consistent_exports(spans, x, u, dtype)
+            if not consistent and single:
+                if source.dtype == np.float32:
+                    consistent = _device_acceleration(s, x, u)
+                else:
+                    consistent = np.array_equal(
+                        u, (np.diff(x) / spans).astype(np.float32)
+                    )
+        if not consistent:
             raise ValueError("inconsistent packed path acceleration")
-    elif u is not None:
-        u = np.asarray(_host(u), dtype=float)
-        if (
-            u.shape != expected.shape
-            or not np.isfinite(u).all()
-            or not np.allclose(u, expected, rtol=1e-12, atol=0)
-        ):
-            raise ValueError("inconsistent path acceleration")
+    if total is not None:
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            _check_clock(
+                s, x, total, value, single and total == float(np.float32(total))
+            )
     return s, x, u
 
 
@@ -302,6 +379,8 @@ def _exact_jets(poly, point, axis):
 
 
 def _sample(path, poly, s, x, u, limits, samples):
+    from .toppra.constraint import _like
+
     if (
         poly is not None
         and isinstance(path, PiecewisePolynomial)
@@ -310,9 +389,21 @@ def _sample(path, poly, s, x, u, limits, samples):
         path = PiecewisePolynomial(
             poly[0], _host(path.c).astype(float, copy=False), axis=path.axis
         )
-    z = np.linspace(s[:-1], s[1:], samples + 2, axis=1)
-    z[:-1] = np.minimum(z[:-1], np.nextafter(s[1:-1], s[:-2])[:, None])
-    fraction = (z - s[:-1, None]) / np.diff(s)[:, None]
+    ref = _path_reference(path, s)
+    if ref is s and hasattr(path, "path_interval"):
+        start = path.path_interval[0]
+        if _namespace(start) is not np:
+            ref = start
+    if _namespace(ref) is not np:
+        nodes = _host(_like(s, ref))
+        if not (nodes[1:] > nodes[:-1]).all():
+            raise ValueError("grid collapsed in path precision")
+    else:
+        nodes = s
+    z = np.linspace(nodes[:-1], nodes[1:], samples + 2, axis=1)
+    z[:-1] = np.minimum(z[:-1], np.nextafter(nodes[1:-1], nodes[:-2])[:, None])
+    z = z.astype(float, copy=False)
+    fraction = np.clip((z - s[:-1, None]) / np.diff(s)[:, None], 0, 1)
     state = (1 - fraction) * x[:-1, None] + fraction * x[1:, None]
     grid = z.ravel()
     speed = np.sqrt(state.reshape(-1, 1))
@@ -320,8 +411,10 @@ def _sample(path, poly, s, x, u, limits, samples):
         :, None
     ]
 
+    query = _like(grid, ref) if _namespace(ref) is not np else grid
+
     def jet(order):
-        values = _host(path(grid, order))
+        values = _host(path(query, order))
         if isinstance(path, PiecewisePolynomial) or type(path).__module__.startswith(
             "scipy.interpolate"
         ):
@@ -388,7 +481,7 @@ def _sample(path, poly, s, x, u, limits, samples):
         def normalized(points, order):
             if points is grid:
                 return jets[order]
-            return _host(path(points, order)).reshape(-1)
+            return _host(path(_like(points, query), order)).reshape(-1)
 
         a, b, bias, *_ = c._raw_params(normalized, grid)
         compare(a * accel + b * state.reshape(-1, 1) + bias, c.tau_lim)
@@ -409,6 +502,9 @@ def verify_between_nodes(
 ):
     """Check a trajectory, Profile or (s,x) pair, with samples interior points per stage.
 
+    Verification is offline for one profile. Interior times replay the native
+    scan. T uses serial FP64 or the JAX scan, with the native GPU audit bound
+    of 2 * nodes * eps32 relative for FP32 exports, including widened results.
     Certified remainders are absolute additive intervals broadcast to
     (stages,dof,2) under tangent and curvature. Optional coefficients are
     ascending local tangent powers (stages,dof,4), default zero. Curvature
