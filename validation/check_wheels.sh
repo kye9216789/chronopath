@@ -61,10 +61,15 @@ regression_tests=("$root"/bindings/tests/test_{toppra_callbacks,validation_joins
 require_tests() {
     local python=$1 framework=$2
     shift 2
-    PYTHONSAFEPATH=1 XLA_PYTHON_CLIENT_PREALLOCATE=false "$python" -I -B - "$framework" "$@" <<'PY'
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTEST_PLUGINS= \
+        PYTHONSAFEPATH=1 XLA_PYTHON_CLIENT_PREALLOCATE=false "$python" -I -B - "$framework" "$@" <<'PY'
+import os
 import sys
 from importlib.util import find_spec
 from pathlib import Path
+
+if os.environ.get("PYTEST_ADDOPTS"):
+    raise SystemExit("PYTEST_ADDOPTS is not permitted")
 
 import chronopath
 import pytest
@@ -109,7 +114,14 @@ class Required:
             self.passed_calls.add(report.nodeid)
 
 guard = Required()
-status = pytest.main(["-o", "addopts=", "-p", "no:cacheprovider", "-q", "-rs", *modules], plugins=[guard])
+status = pytest.main([
+    "-c", os.devnull, "--rootdir=.", "--confcutdir=.",
+    "-o", "addopts=",
+    "-o", "python_files=test_*.py",
+    "-o", "python_classes=Test*",
+    "-o", "python_functions=test_*",
+    "-p", "no:cacheprovider", "-q", "-rs", *modules,
+], plugins=[guard])
 if status:
     raise SystemExit(status)
 if guard.deselected:
