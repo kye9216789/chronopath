@@ -17,6 +17,135 @@ PATH = ta.PiecewisePolynomialPath([0, 1], [[[1.0]], [[0.0]]])
 VEL = c.JointVelocityConstraint([2.0])
 ACC = c.JointAccelerationConstraint([1.0])
 AXES = [0.01, 0.02, 0.03]
+UNEVEN = np.array([0, 0.07, 0.2, 0.5, 0.85, 1])
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_duration_interval_status(monkeypatch, count):
+    from chronopath.toppra.algorithm import algorithm
+
+    solver = TOPPRAsd([VEL, ACC], PATH, GRID)
+    solver.set_desired_duration(3)
+    expected = solver.compute_controllable_sets(0, 0)
+    raw = dict(status="Ok", unresolved_predicates=count, controllable=expected)
+    monkeypatch.setattr(algorithm, "_reach", lambda *args: (raw,))
+    assert solver.compute_trajectory().duration == pytest.approx(3)
+    data = solver.problem_data
+    assert data.return_code == ta.ParameterizationReturnCode.Ok
+    assert data.controllable_unresolved_predicates == count
+    np.testing.assert_array_equal(data.K, expected)
+    np.testing.assert_array_equal(solver.compute_controllable_sets(0, 0), expected)
+
+    raw["status"] = "UnresolvedPredicate"
+    assert solver.compute_trajectory() is None
+    assert data.diagnostics.status == "Ok"
+    assert data.controllable_status == "UnresolvedPredicate"
+    assert data.controllable_unresolved_predicates == count
+    assert data.return_code == ta.ParameterizationReturnCode.ErrForwardPassFail
+    assert solver.compute_parameterization(0, 0, True) == (None,) * 4
+    with pytest.raises(ArithmeticError):
+        solver.compute_controllable_sets(0, 0)
+    raw["status"] = "Infeasible"
+    assert solver.compute_trajectory() is None
+    assert data.return_code == ta.ParameterizationReturnCode.FailUncontrollable
+
+
+@pytest.mark.parametrize("bad", [None, (0, np.inf), (np.nan, 1), (2, 1), (-1, 0)])
+def test_duration_requires_valid_controllable_sets(monkeypatch, bad):
+    from chronopath.toppra.algorithm import algorithm
+
+    solver = TOPPRAsd([VEL, ACC], PATH, GRID)
+    solver.set_desired_duration(3)
+    bounds = solver.compute_controllable_sets(0, 0).tolist()
+    bounds[1] = bad
+    raw = dict(status="Ok", unresolved_predicates=1, controllable=bounds)
+    monkeypatch.setattr(algorithm, "_reach", lambda *args: (raw,))
+    assert solver.compute_parameterization(0, 0, True) == (None,) * 4
+    assert (
+        solver.problem_data.return_code
+        == ta.ParameterizationReturnCode.ErrForwardPassFail
+    )
+
+
+def _duration_on_ray(fast, target):
+    x = fast.copy()
+    lo, hi = 0.0, 1.0
+    for _ in range(np.finfo(float).nmant + 2):
+        alpha = (lo + hi) / 2
+        x[1:-1] = alpha * fast[1:-1]
+        speeds = np.sqrt(x)
+        duration = np.sum(2 * np.diff(UNEVEN) / (speeds[1:] + speeds[:-1]))
+        if duration > target:
+            lo = alpha
+        else:
+            hi = alpha
+    return x, duration
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("mode", [ta.ParametrizeConstAccel, ta.ParametrizeSpline])
+@pytest.mark.parametrize("start,end", [(0, 0), (0.25, 0.0625)])
+@pytest.mark.parametrize(
+    "cubic,target", [(True, 1), (True, 0.1), (False, 3), (False, 0.1)]
+)
+def test_nonuniform_duration(backend, mode, start, end, cubic, target):
+    path, constraints = PATH, [VEL, ACC]
+    if cubic:
+        path = ta.PolynomialPath([0, 1, 0, 10])
+        constraints = [
+            c.JointVelocityConstraint([40]),
+            c.JointAccelerationConstraint([100]),
+        ]
+    solver = TOPPRAsd(constraints, path, UNEVEN, parametrizer=mode, backend=backend)
+    solver.set_desired_duration(target)
+    curve = solver.compute_trajectory(start, end)
+    data = solver.problem_data
+    if cubic and backend == "cpu" and (start or target < 1):
+        assert data.duration_status == data.diagnostics.status == "UnresolvedPredicate"
+        assert data.controllable_status is None
+        assert data.return_code == ta.ParameterizationReturnCode.ErrForwardPassFail
+        assert curve is None and data.K is None
+        return
+    assert isinstance(curve, mode)
+    assert data.return_code == ta.ParameterizationReturnCode.Ok
+    assert data.controllable_status == data.diagnostics.status == "Ok"
+    if cubic and backend == "cpu":
+        assert data.duration_status == "UnresolvedPredicate"
+        assert data.stopped_profile_status == "Ok"
+    u, sd, _, k = solver.compute_parameterization(start, end, True)
+    tol = 5e-6 if backend == "cuda32" else 1e-12
+    cpu = TOPPRAsd(constraints, path, UNEVEN)
+    np.testing.assert_allclose(
+        k, cpu.compute_controllable_sets(end, end), atol=tol, rtol=tol
+    )
+    np.testing.assert_allclose(sd[[0, -1]], [start, end], atol=tol)
+    np.testing.assert_allclose(
+        u, np.diff(sd**2) / (2 * np.diff(UNEVEN)), atol=tol, rtol=tol
+    )
+    seconds = np.sum(2 * np.diff(UNEVEN) / (sd[1:] + sd[:-1]))
+    assert curve.duration == pytest.approx(seconds, abs=tol)
+    assert data.diagnostics.seconds == pytest.approx(seconds, abs=tol)
+    if target >= 1:
+        assert seconds == pytest.approx(target, abs=tol)
+    else:
+        assert seconds > target
+        np.testing.assert_allclose(sd**2, data.diagnostics.fast, atol=tol, rtol=tol)
+    if cubic:
+        reference = cp.retime(
+            path, constraints, gridpoints=UNEVEN, v_start=start, v_end=end
+        )
+        fast = reference.profile.x
+    else:
+        remaining = 2 * (1 - UNEVEN)
+        np.testing.assert_allclose(k[:, 0], np.maximum(0, end**2 - remaining), atol=tol)
+        np.testing.assert_allclose(k[:, 1], end**2 + remaining, atol=tol)
+        fast = np.minimum(start**2 + 2 * UNEVEN, end**2 + remaining)
+    np.testing.assert_allclose(data.diagnostics.fast, fast, atol=tol, rtol=tol)
+    x, duration = _duration_on_ray(fast, target)
+    np.testing.assert_allclose(
+        u, np.diff(x) / (2 * np.diff(UNEVEN)), atol=tol, rtol=tol
+    )
+    assert seconds == pytest.approx(duration, abs=tol)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
