@@ -1,8 +1,8 @@
-//! Machine-readable scalar comparison driver: V, a, start, end, grid...
 use chronopath::{
     Error,
-    grid::{Endpoint::Left, Grid},
+    grid::ReachGrid,
     physical::{Bounds, Joint, rows},
+    reachability::{Interval, Status},
 };
 fn run() -> Result<(), Error> {
     let args = std::env::args()
@@ -15,9 +15,7 @@ fn run() -> Result<(), Error> {
     if nodes.len() < 2 || start < 0. || end < 0. || end > v {
         return Err(Error::InvalidInput);
     }
-    let mut fixed = vec![None; nodes.len()];
-    fixed[nodes.len() - 1] = Some(end * end);
-    let mut grid = Grid::new(nodes, &fixed)?;
+    let mut grid = ReachGrid::new(nodes)?;
     let joint = Joint {
         tangent: 1.,
         curvature: 0.,
@@ -32,15 +30,23 @@ fn run() -> Result<(), Error> {
                 ..joint
             };
             for row in rows(&[second], &[])? {
-                grid.add(i, Left, row)?;
+                grid.add(i, row.a, row.b, row.bounds.lower, row.bounds.upper)?;
             }
         }
         for row in rows(&[joint], &[])? {
-            grid.add(i, Left, row)?;
+            grid.add(i, row.a, row.b, row.bounds.lower, row.bounds.upper)?;
         }
     }
-    let p = grid.solve(start * start)?;
+    let point = |x: f64| Interval::new(x * x, x * x);
+    let p = grid.reachability(point(start)?, point(end)?)?;
+    match p.status {
+        Status::Ok => {}
+        Status::Infeasible => return Err(Error::Infeasible),
+        Status::GreedyStop => return Err(Error::GreedyStop),
+        _ => return Err(Error::Numerical),
+    }
     for (k, x) in p.controllable.iter().zip(p.x) {
+        let k = k.ok_or(Error::Numerical)?;
         println!("{} {} {}", k.lo, k.hi, x);
     }
     Ok(())

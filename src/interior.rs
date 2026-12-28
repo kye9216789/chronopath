@@ -1,4 +1,3 @@
-//! Phase I on a chain. Strictness is relative to prescribed nodes.
 use crate::grid::{Adjacent, Endpoint, Grid, q};
 use num_rational::BigRational as Q;
 use num_traits::{ToPrimitive, Zero};
@@ -14,12 +13,9 @@ pub enum PhaseFailure {
 pub struct Interior {
     pub x: Vec<f64>,
     pub inequalities: usize,
-    /// Smallest free positivity or physical slack. None for constant problems.
     pub min_slack: Option<f64>,
 }
 
-// Only adjacent free coefficients remain. Exact arithmetic is local to
-// preprocessing and auditing, never propagated down the chain.
 #[derive(Clone)]
 pub(crate) struct Strip {
     pub row: Adjacent,
@@ -47,35 +43,45 @@ pub(crate) fn number(value: &Q) -> Result<f64, PhaseFailure> {
     Ok(v)
 }
 
+pub(crate) struct Empty;
+
+impl From<Empty> for PhaseFailure {
+    fn from(_: Empty) -> Self {
+        Self::Infeasible
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Range {
     pub lo: Q,
     pub hi: Option<Q>,
 }
 impl Range {
-    fn node(fixed: Option<f64>) -> Self {
+    pub(crate) fn node(fixed: Option<f64>) -> Self {
         Self {
             lo: fixed.map_or_else(Q::zero, q),
             hi: fixed.map(q),
         }
     }
-    fn restrict(&mut self, a: Q, b: Q) -> Result<(), PhaseFailure> {
+    pub(crate) fn restrict(&mut self, a: Q, b: Q) -> Result<(), Empty> {
         if a > Q::zero() {
-            let upper = b / a;
-            if self.hi.as_ref().is_none_or(|u| upper < *u) {
+            let upper = quotient(&b, &a);
+            if self.hi.as_ref().is_none_or(|u| before(&upper, u)) {
                 self.hi = Some(upper)
             }
         } else if a < Q::zero() {
-            self.lo = self.lo.clone().max(b / a);
+            let lower = quotient(&b, &a);
+            if before(&self.lo, &lower) {
+                self.lo = lower;
+            }
         } else if b < Q::zero() {
-            return Err(PhaseFailure::Infeasible);
+            return Err(Empty);
         }
-        if self.hi.as_ref().is_some_and(|u| u < &self.lo) {
-            return Err(PhaseFailure::Infeasible);
+        if self.hi.as_ref().is_some_and(|u| before(u, &self.lo)) {
+            return Err(Empty);
         }
         Ok(())
     }
-    // Rounding the propagated endpoint outwards can only enlarge the closure.
     fn outward(&mut self, rounded: &mut bool) -> Result<(), PhaseFailure> {
         let mut l = number(&self.lo)?;
         if q(l) != self.lo {
@@ -109,32 +115,58 @@ impl Range {
     }
 }
 
-type Line = (Q, Q);
+pub(crate) struct Line(pub Q, pub Q);
+
+#[derive(Default)]
+pub(crate) struct Envelope {
+    pub lower: Vec<Line>,
+    pub upper: Vec<Line>,
+}
+
+impl Envelope {
+    pub fn band(&mut self, slope: Q, lo: Q, hi: Q) {
+        self.lower.push(Line(slope.clone(), lo));
+        self.upper.push(Line(slope, hi));
+    }
+}
 
 struct Segment<'a> {
     line: &'a Line,
     start: Option<Q>,
 }
 
-fn crossing(left: &Line, right: &Line) -> Q {
-    let difference = |a: &Q, b: &Q| {
-        (
-            a.numer() * b.denom() - b.numer() * a.denom(),
-            a.denom() * b.denom(),
-        )
-    };
-    let (dc, dc_scale) = difference(&left.1, &right.1);
-    let (dm, dm_scale) = difference(&right.0, &left.0);
-    let (num, den) = (dc * dm_scale, dm * dc_scale);
-    if den < Zero::zero() {
-        Q::new_raw(-num, -den)
+pub(crate) fn difference(a: &Q, b: &Q) -> Q {
+    if a.denom() == b.denom() {
+        return Q::new_raw(a.numer() - b.numer(), a.denom().clone());
+    }
+    Q::new_raw(
+        a.numer() * b.denom() - b.numer() * a.denom(),
+        a.denom() * b.denom(),
+    )
+}
+
+pub(crate) fn quotient(a: &Q, b: &Q) -> Q {
+    let (n, d) = (a.numer() * b.denom(), a.denom() * b.numer());
+    if d < Zero::zero() {
+        Q::new_raw(-n, -d)
     } else {
-        Q::new_raw(num, den)
+        Q::new_raw(n, d)
     }
 }
 
+fn crossing(left: &Line, right: &Line) -> Q {
+    quotient(
+        &difference(&left.1, &right.1),
+        &difference(&right.0, &left.0),
+    )
+}
+
+pub(crate) fn compare(a: &Q, b: &Q) -> std::cmp::Ordering {
+    (a.numer() * b.denom()).cmp(&(b.numer() * a.denom()))
+}
+
 fn before(a: &Q, b: &Q) -> bool {
-    a.numer() * b.denom() < b.numer() * a.denom()
+    compare(a, b).is_lt()
 }
 
 fn envelope<'a>(lines: impl Iterator<Item = &'a Line>) -> Vec<Segment<'a>> {
@@ -153,52 +185,41 @@ fn envelope<'a>(lines: impl Iterator<Item = &'a Line>) -> Vec<Segment<'a>> {
     hull
 }
 
-pub(crate) fn eliminate<E>(
-    lower: &[Line],
-    upper: &[Line],
-    mut restrict: impl FnMut(Q, Q) -> Result<(), E>,
-) -> Result<bool, E> {
-    let offset = lower.len() - upper.len();
+pub(crate) fn eliminate(mut lines: Envelope, here: &mut Range) -> Result<bool, Empty> {
+    if lines.lower.is_empty() || lines.upper.is_empty() {
+        return Ok(false);
+    }
+    lines
+        .lower
+        .sort_unstable_by(|a, b| compare(&a.0, &b.0).then_with(|| compare(&b.1, &a.1)));
+    lines
+        .upper
+        .sort_unstable_by(|a, b| compare(&a.0, &b.0).then_with(|| compare(&a.1, &b.1)));
+    let unique = |a: &mut Line, b: &mut Line| compare(&a.0, &b.0).is_eq();
+    lines.lower.dedup_by(unique);
+    lines.upper.dedup_by(unique);
+    let lows = lines.lower.iter();
+    let highs = lines.upper.iter();
     let mut tight = false;
-    if lower.len() * upper.len() <= 16 {
-        for (i, (m, c)) in lower.iter().enumerate() {
-            for (j, (n, d)) in upper.iter().enumerate() {
-                if i == j + offset {
-                    tight |= i != 0 && c == d;
-                } else {
-                    tight |= m == n && c == d;
-                    restrict(m - n, d - c)?;
-                }
-            }
+    let mut j = 0;
+    for low in &lines.lower {
+        while j < lines.upper.len() && before(&lines.upper[j].0, &low.0) {
+            j += 1;
         }
-        return Ok(tight);
-    }
-    let mut order: Vec<_> = (0..lower.len()).collect();
-    order.sort_unstable_by(|&i, &j| lower[i].0.cmp(&lower[j].0));
-    let mut lows = Vec::new();
-    let mut highs = Vec::new();
-    for group in order.chunk_by(|&i, &j| lower[i].0 == lower[j].0) {
-        let i = *group.iter().max_by_key(|&&i| (&lower[i].1, i)).unwrap();
-        lows.push(&lower[i]);
-        if let Some(j) = group
-            .iter()
-            .filter_map(|i| i.checked_sub(offset))
-            .min_by_key(|&j| (&upper[j].1, std::cmp::Reverse(j)))
-        {
-            highs.push(&upper[j]);
-            if lower[i].1 > upper[j].1 {
-                restrict(Q::zero(), &upper[j].1 - &lower[i].1)?;
+        if let Some(high) = lines.upper.get(j).filter(|h| compare(&h.0, &low.0).is_eq()) {
+            if before(&high.1, &low.1) {
+                return Err(Empty);
             }
-            tight |= (i != 0 || j != 0 || offset != 0) && lower[i].1 == upper[j].1;
+            tight |= compare(&low.1, &high.1).is_eq();
         }
     }
-    let bottom = envelope(lows.into_iter());
-    let top = envelope(highs.into_iter().rev());
+    let bottom = envelope(lows);
+    let top = envelope(highs.rev());
     let (mut i, mut j) = (0, 0);
     loop {
-        let (m, c) = bottom[i].line;
-        let (n, d) = top[j].line;
-        restrict(m - n, d - c)?;
+        let Line(m, c) = bottom[i].line;
+        let Line(n, d) = top[j].line;
+        here.restrict(difference(m, n), difference(d, c))?;
         match (bottom.get(i + 1), top.get(j + 1)) {
             (None, None) => break,
             (Some(_), None) => i += 1,
@@ -221,28 +242,47 @@ fn project(
     rows: &[Strip],
     side: usize,
 ) -> Result<bool, PhaseFailure> {
-    let mut lower = vec![(Q::zero(), neighbor.lo.clone())];
-    let mut upper = Vec::new();
-    if let Some(hi) = &neighbor.hi {
-        upper.push((Q::zero(), hi.clone()));
-    }
+    let mut lines = Envelope::default();
+    let fixed = neighbor.hi.as_ref() == Some(&neighbor.lo);
+    let mut touches_fixed = false;
     for r in rows {
         let (a, b) = (&r.c[side], &r.c[1 - side]);
         if b.is_zero() {
             here.restrict(a.clone(), r.hi.clone())?;
             here.restrict(-a, -&r.lo)?;
         } else {
+            if fixed && a.is_zero() {
+                let value = b * &neighbor.lo;
+                touches_fixed |= value == r.lo || value == r.hi;
+            }
             let slope = -a / b;
             let (l, h) = if b > &Q::zero() {
                 (&r.lo, &r.hi)
             } else {
                 (&r.hi, &r.lo)
             };
-            lower.push((slope.clone(), l / b));
-            upper.push((slope, h / b));
+            lines.band(slope, l / b, h / b);
         }
     }
-    eliminate(&lower, &upper, |a, b| here.restrict(a, b))
+    if fixed {
+        for Line(m, c) in &lines.lower {
+            here.restrict(m.clone(), &neighbor.lo - c)?;
+        }
+        for Line(m, c) in &lines.upper {
+            here.restrict(-m, c - &neighbor.lo)?;
+        }
+    } else {
+        lines.lower.push(Line(Q::zero(), neighbor.lo.clone()));
+        if let Some(hi) = &neighbor.hi {
+            lines.upper.push(Line(Q::zero(), hi.clone()));
+        }
+    }
+    let tight = eliminate(lines, here)?;
+    here.lo = here.lo.reduced();
+    if let Some(h) = &mut here.hi {
+        *h = h.reduced();
+    }
+    Ok(tight || touches_fixed)
 }
 
 impl<'a> Problem<'a> {
@@ -337,8 +377,6 @@ impl<'a> Problem<'a> {
             }
         }
         if tight || boundary {
-            // A closed witness plus a forced equality proves empty interior.
-            // Without a witness, rounded enclosures alone are insufficient.
             return Err(if tight {
                 PhaseFailure::BoundaryOnly
             } else {
@@ -400,8 +438,6 @@ impl Grid {
         Ok(Some(Strip { row, c, lo, hi }))
     }
 
-    // Substitution can remove a constant whose rounded acceleration
-    // no longer cancels the state term. Replay even those original rows.
     pub(crate) fn physical_feasible(&self, x: &[f64]) -> bool {
         self.stages.iter().enumerate().all(|(i, rows)| {
             let d = x[i + 1] - x[i];
@@ -438,7 +474,6 @@ impl Adjacent {
             hi = a.max(b).next_up();
         }
         if row.a == 0. && row.b.abs() == 1. {
-            // A signed identity has no multiplication or addition error.
             (lo, hi) = (value, value);
         } else if row.b != 0. {
             let bx = row.b * state;

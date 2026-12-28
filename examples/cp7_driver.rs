@@ -1,14 +1,22 @@
 use chronopath::{
     grid::{Endpoint, Grid},
     physical::{Bounds, Row},
+    reachability::Interval,
 };
 use std::io::{self, Read};
 
-// Input format:
-// Line 1: nodes (space-separated f64)
-// Line 2: fixed (space-separated: "None" or f64)
-// Line 3: start (f64)
-// Remaining lines: stage_idx side(L|R) a b lower upper
+fn replay(row: Row, side: Endpoint, span: f64, x: f64, y: f64, u: f64) -> bool {
+    let q = |v| num_rational::BigRational::from_float(v).unwrap();
+    let state = match side {
+        Endpoint::Left => x,
+        Endpoint::Right => y,
+    };
+    [(q(y) - q(x)) / q(span), q(u)].into_iter().all(|control| {
+        let value = q(row.a) * control + q(row.b) * q(state);
+        q(row.bounds.lower) <= value && value <= q(row.bounds.upper)
+    })
+}
+
 fn main() {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input).unwrap();
@@ -39,6 +47,7 @@ fn main() {
             return;
         }
     };
+    let mut originals = Vec::new();
     for line in lines {
         let parts: Vec<&str> = line.split_whitespace().collect();
         let i: usize = parts[0].parse().unwrap();
@@ -62,6 +71,7 @@ fn main() {
             println!("ADD_ERR {e:?}");
             return;
         }
+        originals.push((i, side, row));
     }
     if std::env::args().nth(1).as_deref() == Some("--phase-one") {
         match g.phase_one() {
@@ -70,33 +80,59 @@ fn main() {
         }
         return;
     }
-    match g.controllable() {
-        Ok(k) => {
-            println!("K_OK");
-            for iv in &k {
-                println!("{:.17e} {:.17e}", iv.lo, iv.hi);
-            }
+    let p = g
+        .reachability(
+            Interval::new(start, start).unwrap(),
+            Interval::new(0., f64::INFINITY).unwrap(),
+        )
+        .unwrap();
+    if p.controllable.iter().all(Option::is_some) {
+        println!("K_OK");
+        for iv in p.controllable.iter().flatten() {
+            println!("{:.17e} {:.17e}", iv.lo, iv.hi);
         }
-        Err(e) => println!("K_ERR {e:?}"),
+    } else {
+        println!("K_ERR Infeasible");
     }
-    match g.solve(start) {
-        Ok(p) => {
-            println!("SOLVE_OK {:.17e}", p.seconds);
-            println!(
-                "{}",
-                p.x.iter()
-                    .map(|v| format!("{v:.17e}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            println!(
-                "{}",
-                p.u.iter()
-                    .map(|v| format!("{v:.17e}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
+    if let Some(seconds) = p.seconds {
+        if !originals.iter().all(|&(i, side, row)| {
+            let span = 2. * (nodes[i + 1] - nodes[i]);
+            replay(row, side, span, p.x[i], p.x[i + 1], p.u[i])
+        }) {
+            println!("SOLVE_ERR UnresolvedPredicate");
+            return;
         }
-        Err(e) => println!("SOLVE_ERR {e:?}"),
+        println!("SOLVE_OK {:.17e}", seconds);
+        println!(
+            "{}",
+            p.x.iter()
+                .map(|v| format!("{v:.17e}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        println!(
+            "{}",
+            p.u.iter()
+                .map(|v| format!("{v:.17e}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    } else {
+        println!("SOLVE_ERR {:?}", p.status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_checks_both_controls_at_original_endpoint() {
+        for (side, bound) in [(Endpoint::Left, 2.), (Endpoint::Right, 3.)] {
+            let row = Row::new(1., 1., Bounds::new(bound, bound).unwrap()).unwrap();
+            assert!(replay(row, side, 1., 1., 2., 1.));
+            assert!(!replay(row, side, 1., 1., 2., 1f64.next_up()));
+            assert!(!replay(row, side, 1f64.next_up(), 1., 2., 1.));
+        }
     }
 }

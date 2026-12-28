@@ -220,14 +220,7 @@ fn feasible(g: &ReachGrid, x: &[f64], u: &[f64]) -> bool {
             Q::zero()
         };
         let exported = q(u.get(i).copied().unwrap_or_default());
-        rows.iter().all(|r| {
-            let b = q(r.b) * q(x[i]);
-            [&acc, &exported].iter().all(|&v| {
-                let z = q(r.a) * v + &b;
-                (!r.bounds.lower.is_finite() || z >= q(r.bounds.lower))
-                    && (!r.bounds.upper.is_finite() || z <= q(r.bounds.upper))
-            })
-        })
+        crate::reachability::valid(rows, &q(x[i]), &acc, &exported)
     })
 }
 
@@ -342,6 +335,8 @@ fn compare_time(
         let (a, b) = if c < Q::zero() { (b, a) } else { (a, b) };
         low += a * &c;
         high += b * c;
+        crate::reachability::round_outward(&mut low, false).ok()?;
+        crate::reachability::round_outward(&mut high, true).ok()?;
     }
     let t = q(target);
     (low.cmp(&t) == high.cmp(&t)).then(|| low.cmp(&t))
