@@ -1,6 +1,7 @@
 from importlib import import_module, metadata
 from importlib.util import find_spec
 
+import numpy as np
 import pytest
 
 
@@ -35,3 +36,27 @@ def test_namespace():
 
     assert TOPPRA is toppra.algorithm.TOPPRA
     assert JointAccelerationConstraint is toppra.constraint.JointAccelerationConstraint
+
+
+@pytest.mark.skipif(find_spec("toppra") is None, reason="requires compatibility wheel")
+@pytest.mark.parametrize("parametrizer", ["ParametrizeConstAccel", "ParametrizeSpline"])
+def test_nonuniform_duration(parametrizer):
+    import toppra
+
+    solver = toppra.algorithm.TOPPRAsd(
+        [
+            toppra.constraint.JointVelocityConstraint([40]),
+            toppra.constraint.JointAccelerationConstraint([100]),
+        ],
+        toppra.PolynomialPath([0, 1, 0, 10]),
+        gridpoints=[0, 0.07, 0.2, 0.5, 0.85, 1],
+        parametrizer=parametrizer,
+    )
+    solver.set_desired_duration(1)
+    curve = solver.compute_trajectory()
+    assert curve.duration == pytest.approx(1)
+    assert solver.problem_data.return_code == toppra.ParameterizationReturnCode.Ok
+    u, sd, _, k = solver.compute_parameterization(0, 0, True)
+    assert k.shape == (6, 2) and np.isfinite(k).all()
+    np.testing.assert_array_equal(sd[[0, -1]], [0, 0])
+    np.testing.assert_allclose(u, np.diff(sd**2) / (2 * np.diff(solver.ss)))

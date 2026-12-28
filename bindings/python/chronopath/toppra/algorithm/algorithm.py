@@ -60,6 +60,10 @@ class ParameterizationData:
     sdd_vec: object = None
     v_vec: object = None
     diagnostics: object = None
+    duration_status: str | None = None
+    stopped_profile_status: str | None = None
+    controllable_status: str | None = None
+    controllable_unresolved_predicates: int | None = None
 
     def __repr__(self):
         n = None if self.gridpoints is None else len(self.gridpoints) - 1
@@ -172,7 +176,7 @@ class ReachabilityAlgorithm(ParameterizationAlgorithm):
             return _sets(getattr(raw, key))
         stages = _stages(self.path, self.constraints, self.gridpoints)
         (raw,) = _reach(self.gridpoints, [(stages, start, end)], self.backend)
-        if raw["unresolved_predicates"]:
+        if raw["status"] == "UnresolvedPredicate":
             raise ArithmeticError("unresolved interval predicates")
         return _sets(raw[key])
 
@@ -245,6 +249,24 @@ class TOPPRAsd(ReachabilityAlgorithm):
         """The native duration solver controls precision independently of atol."""
         return super().compute_parameterization(sd_start, sd_end, return_data)
 
+    def _duration_bounds(self, raw, start, end):
+        if raw["status"] not in ("Ok", "GreedyStop"):
+            return None
+        try:
+            bounds = np.asarray(raw.get("controllable"), dtype=float)
+        except (TypeError, ValueError):
+            return None
+        if (
+            bounds.shape != (self.N + 1, 2)
+            or not np.isfinite(bounds).all()
+            or (bounds[:, 0] < 0).any()
+            or (bounds[:, 0] > bounds[:, 1]).any()
+            or not bounds[0, 0] <= start**2 <= bounds[0, 1]
+            or not bounds[-1, 0] <= end**2 <= bounds[-1, 1]
+        ):
+            return None
+        return bounds
+
     def _compute(self, start, end):
         from ...duration import solve_duration
 
@@ -259,23 +281,28 @@ class TOPPRAsd(ReachabilityAlgorithm):
             raise ValueError("invalid endpoint speed")
         stages = _stages(self.path, self.constraints, self.gridpoints)
         backend = _exact_backend(self.backend)
+        terminal = (end**2,) * 2
         result = solve_duration(
             self.gridpoints,
             stages,
             self.desired_duration,
             start=(start**2,) * 2,
-            end=(end**2,) * 2,
+            end=terminal,
             backend=backend,
             saturate=True,
         )
+        data = self.problem_data
+        data.duration_status = result.status
+        data.stopped_profile_status = None
         if result.status == "UnresolvedPredicate" and start == end == 0:
             from ._duration import solve_stopped_profile
 
             result = solve_stopped_profile(
                 self.gridpoints, stages, self.desired_duration, backend, result
             )
-        data = self.problem_data
+            data.stopped_profile_status = result.status
         data.diagnostics = result
+        data.controllable_status = data.controllable_unresolved_predicates = None
         data.K = None
         data.sd_vec = data.sdd_vec = data.v_vec = None
         code = ParametrizationReturnCode
@@ -287,9 +314,19 @@ class TOPPRAsd(ReachabilityAlgorithm):
             )
             return None
         try:
-            data.K = self._intervals("controllable", end, end)
+            (raw,) = _reach(self.gridpoints, [(stages, (0.0, np.inf), terminal)], backend)
         except ArithmeticError:
             data.return_code = code.ErrForwardPassFail
+            return None
+        data.controllable_status = raw["status"]
+        data.controllable_unresolved_predicates = raw["unresolved_predicates"]
+        data.K = self._duration_bounds(raw, start, end)
+        if data.K is None:
+            data.return_code = (
+                code.FailUncontrollable
+                if raw["status"] == "Infeasible"
+                else code.ErrForwardPassFail
+            )
             return None
         data.return_code = code.Ok
         data.sd_vec = np.sqrt(result.x)

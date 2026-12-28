@@ -106,7 +106,15 @@ jobs:
           python -m venv .cpu
           .cpu/bin/python -m pip install dist/*.whl pytest
           .cpu/bin/python -I -c 'import chronopath, chronopath._native'
+          .cpu/bin/python -I -c 'from importlib.util import find_spec; assert find_spec("toppra") is None'
           .cpu/bin/python -I -m pytest -q bindings/tests
+      - name: Test isolated import toppra with both wheels
+        run: |
+          uv build --wheel compat --out-dir compat-dist
+          python -m venv .dropin
+          .dropin/bin/python -m pip install dist/*.whl compat-dist/*.whl pytest
+          .dropin/bin/python -I -c 'import toppra; assert toppra.__chronopath_compat__'
+          .dropin/bin/python -I -m pytest -q compat/tests
       - name: Test PyTorch on CPU
         run: |
           python -m venv .torch
