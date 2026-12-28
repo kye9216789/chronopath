@@ -1,16 +1,13 @@
 from fractions import Fraction
 from itertools import accumulate, product
 
-import numpy as np
-import pytest
-
 import chronopath as cp
 import chronopath.toppra as ta
+import numpy as np
+import pytest
 from chronopath.retime import Profile
-from chronopath.toppra.constraint import (
-    JointAccelerationConstraint as A,
-    JointVelocityConstraint as V,
-)
+from chronopath.toppra.constraint import JointAccelerationConstraint as A
+from chronopath.toppra.constraint import JointVelocityConstraint as V
 
 LINE = ta.PolynomialPath([0, 1])
 LIMITS = [V([4])]
@@ -233,3 +230,48 @@ def test_exact_clock_remainder_alignment():
     )
     report = cp.verify_between_nodes(LINE, traj, LIMITS, remainders={"tangent": [1, 1]})
     assert report.verdict == "proven"
+
+
+def test_remainder_switch_uses_active_acceleration():
+    s = np.array([1.0, 1.75, 2.5])
+    path = ta.PiecewisePolynomialPath(s, [[0, 5], [1, 1], [0, 0.75]])
+    speed = np.array([0.5, 1.0, 0.5])
+    traj = ta.ParametrizeConstAccel(
+        path, s, speed, packed=np.r_[speed**2, 0.5, -0.5, 2.0]
+    )
+    rem = {
+        "coefficients": [[[1, 0, 0, 0]], [[1, 7.5, 0, 0]]],
+        "tangent": [0, 0],
+        "curvature": [0, 0],
+    }
+    assert traj(np.nextafter(1.0, 0), 2) == 10.5
+    for limit, expected in [(10, "sampled"), (11, "proven")]:
+        report = cp.verify_between_nodes(path, traj, [A([limit])], remainders=rem)
+        assert report.stages[0].verdict == expected
+
+
+def test_curved_braking_to_rest():
+    path = ta.PiecewisePolynomialPath([0, 1], [[[0.5]], [[1.0]], [[0.0]]])
+    limits = [V([3]), A([4])]
+    result = cp.retime(
+        path, limits, gridpoints=np.linspace(0, 1, 11), v_start=1, v_end=0
+    )
+    relaxed = [V([3.1]), A([4.1])]
+    assert cp.verify_between_nodes(path, result.profile, relaxed).verdict == "proven"
+    assert cp.refine_grid(path, limits).termination == "Proven"
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_curved_position_quantization(dtype):
+    ulp = float(np.finfo(dtype).eps)
+    s = np.array([1, 1 + ulp], dtype)
+    path = ta.PiecewisePolynomialPath(
+        s, np.array([[[-0.25 / ulp]], [[1]], [[0]]], dtype)
+    )
+    x = np.array([1, 9], dtype)
+    u = np.array([4 / ulp], dtype)
+    total = dtype(ulp / 2)
+    p = Profile(s, x, u, total, np.sqrt(x), u)
+    state = cp.trajectory.evaluate(path, s, np.r_[x, u, total], dtype(ulp / 4))
+    assert state.q_dot.item() == 2
+    assert cp.verify_between_nodes(path, p, [V([1.7])]).verdict == "sampled"

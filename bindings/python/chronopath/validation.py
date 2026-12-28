@@ -191,33 +191,132 @@ def _outward(value, direction):
     return rounded
 
 
-def _clock_stage(model, grid, start, stop, rate, dt, need_lower, depth):
+def _clock_errors(origin, speed, rate, elapsed, dtype):
+    """Propagate round-to-nearest errors at the same representable offset.
+
+    Bound each operation by unit roundoff times its input magnitude plus
+    the smallest normal, using rational arithmetic throughout. Keep the
+    displacement error separate for checking the final addition's bin.
+    """
+    info = np.finfo(dtype)
+    unit = Fraction(float(info.eps)) / 2
+    tiny = Fraction(float(info.tiny))
+
+    def rounded(magnitude, error=0):
+        if magnitude + error > float(info.max):
+            raise OverflowError
+        return error + unit * (magnitude + error) + tiny
+
+    change = rate * elapsed
+    dw = rounded(max(speed, abs(speed + change)), rounded(abs(change)))
+    half_error = tiny if abs(rate) < 2 * tiny else 0
+    product = rounded(abs(change) / 2, half_error * elapsed)
+    mean = rounded(max(speed, speed + change / 2), product)
+    if rate < 0 and speed + change / 2 < mean:
+        return None
+    peak = min(elapsed, speed / -rate) if rate < 0 else elapsed
+    distance = (speed + rate * peak / 2) * peak
+    displacement = rounded(distance, mean * elapsed)
+    ds = rounded(abs(origin) + distance, displacement)
+    if rate >= 0:
+        intermediates = rate / 2, change / 2, speed + change / 2, distance
+        if all(float(dtype(float(x))) == x for x in intermediates):
+            displacement = 0
+    return distance + displacement, ds, dw
+
+
+def _execution_bounds(grid, start, stop, rate, times, dtype, final):
+    """Enclose position and the error in w² - 2u(s - s0) for a whole stage.
+
+    The forward displacement is nonnegative once the rounded mean speed
+    is bounded below by zero. At a terminal stop, the reverse displacement
+    must stay inside this same stage, or the proof is withheld.
+    """
     left, knot = map(Fraction, grid)
-    end = start + rate * dt
-    if end < 0:
-        return False
-    elapsed = float(dt)
-    rounded = grid[0] + (float(start) + 0.5 * float(rate) * elapsed) * elapsed
-    reached = max(left + (start + end) * dt / 2, rounded)
-    if not isfinite(rounded) or reached > model[0][-1]:
-        return False
-    right = _outward(max(reached, knot), inf)
-    if not isfinite(2 * (right - grid[0])):
-        return False
-    delta = 2 * rate * (Fraction(right) - left)
+    dt = Fraction(times[1]) - Fraction(times[0])
+    last = times[1] if dtype == np.float32 else nextafter(times[1], times[0])
+    elapsed = Fraction(float(dtype(last) - dtype(times[0])))
+    errors = _clock_errors(left, start, rate, elapsed, dtype)
+    if errors is None:
+        return None
+    distance, ds, dw = errors
+    end = start + rate * elapsed
+    maximum = max(start, abs(end), stop)
+    rounded_end = dtype(float(start)) + dtype(float(rate)) * dtype(float(elapsed))
+    if rate < 0 and min(end, float(rounded_end)) <= dw:
+        if final:
+            if stop:
+                return None
+            info = np.finfo(dtype)
+            time_error = Fraction(float(info.eps)) * dt + Fraction(float(info.tiny))
+            earliest = (start - dw) / -rate
+            reverse = max(0, dt - earliest + 2 * time_error)
+            _, back_s, back_w = _clock_errors(knot, stop, -rate, reverse, dtype)
+            if knot + rate * reverse**2 / 2 - back_s < left:
+                return None
+            ds, dw = max(ds, back_s), max(dw, back_w)
+            maximum = max(maximum, -rate * reverse)
+        elif end < 0 or rounded_end < 0:
+            return None
+    error = 2 * abs(rate) * ds + (2 * maximum + dw) * dw
+    reached = left + distance
+    if reached > float(np.finfo(dtype).max):
+        return None
+    right = dtype(float(reached))
+    if float(right) < reached:
+        _, midpoint = _rounding_interval(right, dtype)
+        if reached >= midpoint:
+            right = np.nextafter(right, dtype(inf))
     origins = start**2, stop**2 - 2 * rate * (knot - left)
-    for origin, direction in ((max(origins), inf), (min(origins), -inf)):
+    return max(float(right), grid[1]), min(origins) - error, max(origins) + error
+
+
+def _at_rest(poly, limits, left, right, rate):
+    """Bound acceleration at zero speed by the cubic tangent's Bernstein hull."""
+    if poly is None:
+        return False
+    if "vlim" in limits:
+        lo, hi = limits["vlim"].T
+        if (lo > 0).any() or (hi < 0).any():
+            return False
+    if "alim" not in limits:
+        return True
+    knots, coefficients = poly
+    for i, row in enumerate(coefficients):
+        if knots[i] > right or knots[i + 1] <= left:
+            continue
+        a = Fraction(max(left, knots[i])) - Fraction(knots[i])
+        b = Fraction(min(right, knots[i + 1])) - Fraction(knots[i])
+        for coeff, (lo, hi) in zip(row, limits["alim"]):
+            for t, h in ((a, b - a), (b, a - b)):
+                tangent, curvature = _segment_jets(coeff, t)
+                for value in (tangent, tangent + h * curvature / 3):
+                    if not float(lo) <= rate * value <= float(hi):
+                        return False
+    return True
+
+
+def _clock_stage(model, poly, limits, left, rate, execution, need_lower, depth):
+    if execution is None:
+        return False
+    right, lower, upper = execution
+    if right > model[0][-1] or not isfinite(2 * (right - left)):
+        return False
+    delta = 2 * rate * (Fraction(right) - Fraction(left))
+    for origin, direction in ((upper, inf), (lower, -inf)):
         if direction < 0 and not need_lower:
             continue
         endpoint = origin + delta
-        states = (origin, max(0, endpoint) if direction > 0 else endpoint)
-        if min(states) < 0 or max(states) > np.finfo(float).max:
+        if direction < 0 and min(origin, endpoint) <= 0:
+            return _at_rest(poly, limits, left, right, rate)
+        states = (origin, max(0, endpoint))
+        if max(states) > np.finfo(float).max:
             return False
         bounds = [_outward(state, direction) for state in states]
         if not any(bounds):
             return False
         checks = _native.check_stages(
-            model, [grid[0], right], bounds, [float(rate)], depth
+            model, [left, right], bounds, [float(rate)], depth
         )
         if any(verdict != "proven" for _, verdict, _ in checks):
             return False
@@ -226,19 +325,20 @@ def _clock_stage(model, grid, start, stop, rate, dt, need_lower, depth):
 
 def _clock_proof(poly, limits, clock, s, x, u, model, depth):
     v, times, single = clock
-    last = times[1:] if single or poly is None else np.nextafter(times[1:], times[:-1])
     curved = poly is not None and np.any(poly[1][:, :, 1:])
     if poly is None or curved or np.any(np.diff(poly[1], axis=0)):
         bounds = limits.get("vlim")
         need_lower = (
-            bounds is not None and ((bounds[:, 0] > 0) | (bounds[:, 1] < 0)).any()
-        ) or ("alim" in limits and curved)
+            (bounds is not None and ((bounds[:, 0] > 0) | (bounds[:, 1] < 0)).any())
+            or ("alim" in limits and (curved or poly is None))
+            or "tau_lim" in limits
+        )
         safe = np.empty(len(u), dtype=bool)
         for i, rate in enumerate(u):
-            dt = Fraction(last[i]) - Fraction(times[i])
             start, stop = Fraction(v[i]), Fraction(v[i + 1])
             rate = Fraction(rate)
             if poly is None or single:
+                dt = Fraction(times[i + 1]) - Fraction(times[i])
                 end = start + rate * dt
                 safe[i] = (
                     start**2 == Fraction(x[i])
@@ -246,11 +346,21 @@ def _clock_proof(poly, limits, clock, s, x, u, model, depth):
                     and end**2 == Fraction(x[i + 1])
                     and (start + end) * dt == 2 * (Fraction(s[i + 1]) - Fraction(s[i]))
                 )
-            if poly is not None and (not single or safe[i]):
-                safe[i] = _clock_stage(
-                    model, s[i : i + 2], start, stop, rate, dt, need_lower, depth
+                if not safe[i]:
+                    continue
+            try:
+                dtype = np.float32 if single else np.float64
+                grid = s[i : i + 2]
+                execution = _execution_bounds(
+                    grid, start, stop, rate, times[i : i + 2], dtype, i == len(u) - 1
                 )
+                safe[i] = _clock_stage(
+                    model, poly, limits, grid[0], rate, execution, need_lower, depth
+                )
+            except OverflowError:
+                safe[i] = False
         return safe
+    last = times[1:] if single else np.nextafter(times[1:], times[:-1])
     dt = last - times[:-1]
     end = v[:-1] + u * dt
     if single:
@@ -412,8 +522,8 @@ def _polynomial(path):
 def _constraints(values):
     from .toppra.constraint import (
         JointAccelerationConstraint,
-        JointVelocityConstraint,
         JointTorqueConstraint,
+        JointVelocityConstraint,
         JointVelocityConstraintVarying,
     )
 
@@ -507,7 +617,11 @@ def _exact_jets(poly, point, axis):
     knots, coefficients = poly
     segment = np.searchsorted(knots[1:-1], point, side="right")
     t = Fraction(point) - Fraction(knots[segment])
-    a, b, c, d = map(Fraction, coefficients[segment, axis])
+    return _segment_jets(coefficients[segment, axis], t)
+
+
+def _segment_jets(coeff, t):
+    a, b, c, d = map(Fraction, coeff)
     tangent = a + t * (2 * b + t * (3 * c + t * 4 * d))
     curvature = 2 * b + t * (6 * c + t * 12 * d)
     return tangent, curvature
@@ -648,6 +762,9 @@ def verify_between_nodes(
     For torque, effort encloses errors in a,b,c with shape (stages,dof,3,2)
     around effort_coefficients (stages,dof,3,3), ascending powers, default zero.
     The caller guarantees these intervals over each stage, including its one-sided limits.
+    Packed clocks also require coverage of rounded positions and speeds.
+    A reachable switch is checked with the active acceleration. Uncovered
+    clock ranges leave the stage sampled.
     """
     if (
         method not in ("sample", "enclose")

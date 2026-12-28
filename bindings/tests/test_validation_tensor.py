@@ -1,16 +1,14 @@
+from fractions import Fraction
 from importlib.util import find_spec
-
-import numpy as np
-import pytest
 
 import chronopath as cp
 import chronopath.toppra as ta
+import numpy as np
+import pytest
 from chronopath.nurbs import DynamicNurbsPath
 from chronopath.retime import Profile, _host
-from chronopath.toppra.constraint import (
-    JointAccelerationConstraint as A,
-    JointVelocityConstraint as V,
-)
+from chronopath.toppra.constraint import JointAccelerationConstraint as A
+from chronopath.toppra.constraint import JointVelocityConstraint as V
 
 
 def devices():
@@ -238,3 +236,89 @@ def test_native_prefix_serial_total(tensor64):
         for value in (profile, traj):
             assert cp.verify_between_nodes(path, value, [V([2.01])]).verdict == expected
             assert cp.verify_between_nodes(path, value, [V([4])]).verdict == "proven"
+
+
+def test_braking_crosses_knot_before_stop(tensor):
+    array, _, dtype = tensor
+    scalar = np.dtype(dtype).type
+    knot = np.nextafter(scalar(13.5), scalar(14))
+    path = ta.PiecewisePolynomialPath(
+        array([0, knot, 14.5]), array([[[1], [10]], [[0], [knot]]])
+    )
+    s, speed = array([0, 13.5, 14.5]), array([9, 0, 1])
+    packed = array([81, 0, 1, -3, 0.5, 5])
+    traj = ta.ParametrizeConstAccel(path, s, speed, packed=packed)
+    query = array(3 - 2 * np.spacing(scalar(3)))
+    assert _host(traj(query, 2)).item() == -30
+    for limit, expected in [(6, "sampled"), (31, "proven")]:
+        assert cp.verify_between_nodes(path, traj, [A([limit])]).verdict == expected
+
+
+def test_position_speed_decoupling(tensor):
+    array, _, dtype = tensor
+    ulp = float(np.finfo(dtype).eps)
+    s = array([1, 1 + 2 * ulp])
+    for slopes, speeds, rate, query, bounds in [
+        ([1, 10], [3, 1], -2, 0.2, [-22.5, 22.5]),
+        ([10, 1], [1, 3], 2, 0.4, [2.2, 100]),
+    ]:
+        path = ta.PiecewisePolynomialPath(
+            array([1, 1 + ulp, 1 + 2 * ulp]),
+            array([[[slopes[0]], [slopes[1]]], [[0], [slopes[0] * ulp]]]),
+        )
+        speed = array(speeds)
+        packed = array([speeds[0] ** 2, speeds[1] ** 2, rate / ulp, ulp])
+        traj = ta.ParametrizeConstAccel(path, s, speed, packed=packed)
+        observed = _host(traj(array(query * ulp), 1)).item()
+        assert not bounds[0] <= observed <= bounds[1]
+        assert cp.verify_between_nodes(path, traj, [V([bounds])]).verdict == "sampled"
+
+
+@pytest.fixture(
+    params=[
+        spec
+        for spec in devices()
+        if spec[2] == "float64" and (spec[0] == "jax" or spec[1] == "cuda")
+    ],
+    ids=lambda spec: "-".join(spec),
+)
+def parallel_scan(request):
+    yield from _tensor(*request.param)
+
+
+def test_terminal_reverse_jump(parallel_scan):
+    array, device, _ = parallel_scan
+    path = ta.PiecewisePolynomialPath(array([0, 1]), array([[[0.01]], [[1]], [[0]]]))
+    torch = path._xp.__name__ == "torch"
+    count, step = (14, 29) if torch else (3 if device == "cuda" else 17, 25)
+    cases = [(count, step, 6, 0.25, 0.26, 0.5)]
+    if device == "cpu":
+        cases.append((22, 51, 21, 0.125, 0.13, 0.75))
+    for n, stride, width, first, base, stop in cases:
+        ulp = np.spacing(base)
+        nodes = base + np.arange(n) * stride * ulp
+        s = np.r_[0, first, nodes, nodes[-1] + width * ulp]
+        v = np.ones_like(s)
+        v[:2] = s[1] / 4
+        v[-1] = stop
+        u = np.diff(v**2) / (2 * np.diff(s))
+        total = np.cumsum(2 * np.diff(s) / (v[1:] + v[:-1]))[-1]
+        packed = array(np.r_[v**2, u, total])
+        traj = ta.ParametrizeConstAccel(path, array(s), array(v), packed=packed)
+        t = np.nextafter(total, 0)
+        elapsed = t - float(traj.times[-2])
+        assert 1 + u[-1] * elapsed == 0
+        exact = 1 + Fraction(u[-1]) * Fraction(elapsed)
+        assert exact == (0 if stop == 0.5 else Fraction(1, 2**54))
+        assert _host(traj(array(t), 1)).item() > 1.05
+        assert cp.verify_between_nodes(path, traj, [V([1.05])]).verdict == "sampled"
+        if stop == 0.5:
+            jump = ta.PiecewisePolynomialPath(
+                array([0, s[-2], 1]), array([[[10], [1]], [[0], [10 * s[-2]]]])
+            )
+            back = ta.ParametrizeConstAccel(jump, array(s), array(v), packed=packed)
+            assert _host(back(array(t), 1)).item() == 15
+            assert (
+                cp.verify_between_nodes(jump, back, [A([1.1 * 2**50])]).verdict
+                == "sampled"
+            )
