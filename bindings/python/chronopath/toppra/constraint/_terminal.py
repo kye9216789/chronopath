@@ -151,6 +151,85 @@ def _recession(linear, cones):
     return _certify_terminal_u(1, homogeneous, directions)
 
 
+def _cone_polynomial(row):
+    a, b, rhs, matrix = row
+    a, b, rhs = map(Fraction, (a, b, rhs))
+    A, B, C = a * a, 2 * a * b, b * b
+    D, E = -2 * a * rhs, -2 * b * rhs
+    for column in matrix:
+        u, v, w = map(Fraction, column)
+        A -= u * u
+        B -= 2 * u * v
+        C -= v * v
+        D -= 2 * u * w
+        E -= 2 * v * w
+    return A, B, C, D, E
+
+
+def _limiting_rays(polynomials):
+    for A, B, C, _, _ in polynomials:
+        if not A:
+            if B:
+                yield -C / B, 0, 0
+            continue
+        p = -B / (2 * A)
+        d = p * p - C / A
+        if d >= 0:
+            lo, hi = _sqrt_bounds(d, 128)
+            for sign in (-1, 1):
+                if lo == hi:
+                    yield p + sign * lo, 0, 0
+                else:
+                    yield p, sign, d
+
+
+def _parallel_empty(necessary, cones):
+    polynomials = list(map(_cone_polynomial, cones))
+    for p, sign, d in set(_limiting_rays(polynomials)):
+        lower, upper = [], []
+        for a, b, lo, hi in necessary:
+            a, b = Fraction(a), Fraction(b)
+            if sign or not a or a * p + b:
+                continue
+            if hi != inf:
+                (upper if a > 0 else lower).append((Fraction(hi) / a, 0))
+            if lo != -inf:
+                (lower if a > 0 else upper).append((Fraction(lo) / a, 0))
+        for (a, b, _, _), (A, B, C, D, E) in zip(cones, polynomials):
+            if _nonneg_quad(Fraction(a) * p + Fraction(b), Fraction(a) * sign, d):
+                continue
+            slope = 2 * A * p + B
+            if A * (p * p + d) + B * p + C or sign * slope:
+                continue
+            if sign and A:
+                intercept = (-D / (2 * A), -sign * (D * p + E) / (2 * A * d))
+                positive = sign * A > 0
+            elif slope:
+                intercept = (-(D * p + E) / slope, 0)
+                positive = slope > 0
+            else:
+                continue
+            (lower if positive else upper).append(intercept)
+        if any(
+            not _nonneg_quad(hi - lo, b - a, d) for lo, a in lower for hi, b in upper
+        ):
+            return True
+    return False
+
+
+def _unbounded_acceleration(linear, cones, sign):
+    for a, _, lo, hi in linear:
+        if (sign * a > 0 and hi != inf) or (sign * a < 0 and lo != -inf):
+            return False
+    for row in cones:
+        A, B, _, D, _ = _cone_polynomial(row)
+        if sign * row[0] >= 0 or A < 0:
+            return False
+        if not A and (sign * B < 0 or (not B and sign * D <= 0)):
+            return False
+    return True
+
+
 def _anchor_probes(lo, hi, unbounded, dtype):
     if unbounded:
         while lo < hi:
@@ -262,6 +341,8 @@ def _certified_projection(projection, linear, cones, dtype, hints, necessary, en
         constant = [row for row in cones if not row[1] and not row[3][:, 1].any()]
         if _certify_terminal_u(0, independent, constant) is False:
             return None
+        if outer_hi == inf and _parallel_empty(necessary, cones):
+            return None
         anchor = _refine_projection(projection, necessary, linear, cones, dtype)
         if anchor is None:
             return None
@@ -298,6 +379,8 @@ def _certified_projection(projection, linear, cones, dtype, hints, necessary, en
             if endpoint is not None:
                 return endpoint, endpoint
             raise ArithmeticError("unresolved terminal recession")
-        if unbounded:
+        if unbounded or any(
+            _unbounded_acceleration(linear, cones, sign) for sign in (-1, 1)
+        ):
             return lower, inf
     return lower, boundary(max(inside), hi)

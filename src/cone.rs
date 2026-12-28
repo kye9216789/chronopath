@@ -6,7 +6,8 @@ use crate::{
     interior::PhaseFailure,
     physical::{Bounds, Row},
 };
-use num_traits::{Signed, ToPrimitive};
+use num_rational::BigRational;
+use num_traits::{Signed, ToPrimitive, Zero};
 
 #[derive(Clone, Debug)]
 pub struct ConeRow {
@@ -103,10 +104,13 @@ fn inward(mut edge: f64, limit: f64, valid: impl Fn(f64) -> bool) -> Option<f64>
     } else {
         edge.midpoint(limit)
     };
-    if !valid(interior) {
+    let mut witness = if valid(interior) {
+        interior.abs()
+    } else if limit.is_finite() && valid(limit) {
+        limit.abs()
+    } else {
         return None;
-    }
-    let mut witness = interior.abs();
+    };
     edge = edge.abs();
     while witness.to_bits().abs_diff(edge.to_bits()) > 1 {
         let mid = f64::from_bits(witness.to_bits().midpoint(edge.to_bits()));
@@ -546,17 +550,50 @@ impl Face {
     }
 }
 
-struct Stage(Vec<Face>);
+#[derive(Clone)]
+struct HalfSpace([BigRational; 3]);
+
+impl HalfSpace {
+    fn restrict(&self, fixed: usize, x: f64, r: &mut Interval) {
+        let slope = &self.0[1 - fixed];
+        let rhs = &self.0[2] - &self.0[fixed] * q(x);
+        if slope.is_zero() {
+            if rhs.is_negative() {
+                r.hi = f64::NEG_INFINITY;
+                r.lo = f64::INFINITY;
+            }
+        } else {
+            let bound = (rhs / slope).to_f64().unwrap();
+            if slope.is_positive() {
+                r.hi = r.hi.min(bound);
+            } else {
+                r.lo = r.lo.max(bound);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Stage {
+    faces: Vec<Face>,
+    planes: Vec<HalfSpace>,
+}
 impl Stage {
     fn slice(&self, x: f64, mut r: Interval) -> Interval {
-        for f in &self.0 {
+        for plane in &self.planes {
+            plane.restrict(0, x, &mut r);
+        }
+        for f in &self.faces {
             f.restrict(x, &mut r)
         }
         r
     }
     fn project(&self, mut domain: Interval, other: Interval) -> Option<Interval> {
         if other.lo == other.hi {
-            for mut f in self.0.iter().cloned() {
+            for plane in &self.planes {
+                plane.restrict(1, other.lo, &mut domain);
+            }
+            for mut f in self.faces.iter().cloned() {
                 f.t.swap(0, 1);
                 for v in &mut f.z {
                     v.swap(0, 1)
@@ -565,7 +602,12 @@ impl Stage {
             }
             return intersect(domain, POS);
         }
-        for mut f in self.0.iter().filter_map(Face::domain) {
+        for plane in &self.planes {
+            if plane.0[1].is_zero() {
+                plane.restrict(1, 0., &mut domain);
+            }
+        }
+        for mut f in self.faces.iter().filter_map(Face::domain) {
             f.t.swap(0, 1);
             for v in &mut f.z {
                 v.swap(0, 1)
@@ -636,19 +678,16 @@ impl Stage {
         };
         let mut upper = domain.hi;
         if upper.is_infinite() {
-            let recession = Stage(
-                self.0
-                    .iter()
-                    .cloned()
-                    .map(|mut f| {
-                        f.t[2] = 0.;
-                        for v in &mut f.z {
-                            v[2] = 0.
-                        }
-                        f
-                    })
-                    .collect(),
-            );
+            let mut recession = self.clone();
+            for f in &mut recession.faces {
+                f.t[2] = 0.;
+                for v in &mut f.z {
+                    v[2] = 0.;
+                }
+            }
+            for plane in &mut recession.planes {
+                plane.0[2] = q(0.);
+            }
             let dr = recession.slice(
                 1.,
                 Interval {
@@ -676,11 +715,28 @@ impl Stage {
 
 impl ConeGrid {
     fn stage(&self, i: usize, rev: bool) -> Stage {
-        Stage(
-            self.faces(i)
-                .map(|(at, r)| Face::new(r, at, self.spans.get(i).copied(), rev))
-                .collect(),
-        )
+        let span = self.spans.get(i).copied();
+        let mut stage = Stage::default();
+        for (at, row) in self.faces(i) {
+            let mut nonzero = row.p.iter().filter(|v| **v != [0.; 3]);
+            if let Some(&[u, x, c]) = nonzero.next()
+                && nonzero.next().is_none()
+            {
+                for sign in [-1., 1.] {
+                    let d = (q(row.a) + q(sign * u)) / q(span.unwrap_or(1.));
+                    let mut coefficients = [-&d, d, q(row.rhs) - q(sign * c)];
+                    let right = span.is_some() && matches!(at, Endpoint::Right);
+                    coefficients[usize::from(right)] += q(row.b) + q(sign * x);
+                    if rev {
+                        coefficients.swap(0, 1);
+                    }
+                    stage.planes.push(HalfSpace(coefficients));
+                }
+            } else {
+                stage.faces.push(Face::new(row, at, span, rev));
+            }
+        }
+        stage
     }
     fn has_successor(&self, i: usize, stage: &Stage, x: f64, next: Interval) -> bool {
         let valid = |y| self.certify(i, x, y, false);
@@ -765,7 +821,7 @@ impl ConeGrid {
             }
             let next = certified[i + 1].ok_or(Error::Numerical)?;
             let r = self.stage(i, false).slice(x, next);
-            let y = r.hi.min(next.hi);
+            let y = r.hi.max(next.lo);
             if y == f64::INFINITY {
                 out.status = ConeStatus::Unbounded;
                 return Ok(out);
@@ -779,9 +835,6 @@ impl ConeGrid {
                         self.certify(n, y, y, false)
                     }
             };
-            if y < next.lo {
-                return Ok(out);
-            }
             let Some(y) = inward(y, r.lo.min(y), valid) else {
                 return Ok(out);
             };

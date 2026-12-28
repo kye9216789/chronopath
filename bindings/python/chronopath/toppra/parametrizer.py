@@ -43,7 +43,7 @@ class ParametrizeConstAccel(AbstractGeometricPath):
     def dof(self):
         if hasattr(self.path, "dof"):
             return self.path.dof
-        if hasattr(self.path, "ctrlpts"):
+        if isinstance(self.path, trajectory.DynamicNurbsPath):
             return self.path.ctrlpts.shape[-1]
         return self.path(self.s[:1], 0).size
 
