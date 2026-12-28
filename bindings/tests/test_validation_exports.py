@@ -121,3 +121,77 @@ def test_fp32_clock_boundary():
         cp.verify_between_nodes(
             LINE, profile._replace(T=np.nextafter(edge, np.float32(np.inf))), LIMITS
         )
+
+
+@pytest.mark.parametrize("power,extra", [(20, 0), (20, 5), (22, 0), (22, 5)])
+def test_rounded_final_duration(power, extra):
+    path = ta.PolynomialPath([0, 1], s_end=2)
+    s = np.array([0, 1 - 2.0**-power, 1])
+    x = np.array([1.0, 1.0, 4.0])
+    u = np.array([0.0, 1.5 * 2**power])
+    total = float(np.float32(1 - 2.0**-power / 3) + np.float32(extra * 2**-23))
+    profile = Profile(s, x, u, total, np.sqrt(x), u)
+    traj = ta.ParametrizeConstAccel(path, s, profile.sd, packed=np.r_[x, u, total])
+    assert traj(np.nextafter(total, 0), 1) > 2.01
+    for value in (profile, traj):
+        assert cp.verify_between_nodes(path, value, [V([2.01])]).verdict == "sampled"
+        assert cp.verify_between_nodes(path, value, [V([6])]).verdict == "proven"
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_mixed_state_precision(dtype):
+    s = np.array([0, 1e-12, 1])
+    x = np.array([1.0, 1.0 + 1e-8, 1.0])
+    u = np.zeros(2, dtype=dtype)
+    speed = np.sqrt(x)
+    total = np.cumsum(2 * np.diff(s) / (speed[:-1] + speed[1:]))[-1]
+    with pytest.raises(ValueError, match="acceleration"):
+        cp.verify_between_nodes(
+            LINE, Profile(s, x, u, total, speed, u), [V([2]), A([1])]
+        )
+
+
+def test_widened_clock_requires_lossless_total():
+    s = np.array([0.0, 1.0])
+    x = np.array([1.0, 4.0])
+    u = np.array([1.5], np.float32)
+    total = float(np.float32(2 / 3))
+    p = Profile(s, x, u, total, np.sqrt(x), u)
+    assert cp.verify_between_nodes(LINE, p, LIMITS).verdict == "proven"
+    with pytest.raises(ValueError, match="timing"):
+        cp.verify_between_nodes(LINE, p._replace(T=np.nextafter(total, np.inf)), LIMITS)
+    s = np.array([0.0, 0.7])
+    u = np.array([float(np.float32(1.5 / s[-1]))])
+    total = s[-1] / 1.5
+    p = Profile(s, x, u, total, np.sqrt(x), u)
+    with pytest.raises(ValueError, match="acceleration"):
+        cp.verify_between_nodes(LINE, p, LIMITS)
+    widened = p._replace(T=float(np.float32(total)))
+    assert cp.verify_between_nodes(LINE, widened, LIMITS).verdict == "proven"
+
+
+@pytest.mark.parametrize(
+    "ulps,accel", [(1, 1e10), (1, 1e38), (2, 2**24), (16, 1650000)]
+)
+def test_unresolved_device_span(ulps, accel):
+    s = np.array([0.5, 0.5 + ulps * 2**-24], np.float32)
+    x = np.array([1.0, 4.0], np.float32)
+    u = np.array([accel], np.float32)
+    total = np.float32((s[1] - s[0]) / 1.5)
+    p = Profile(s, x, u, total, np.sqrt(x), u)
+    traj = ta.ParametrizeConstAccel(
+        LINE, s, p.sd, packed=np.r_[x, u, total].astype(float)
+    )
+    for value in (p, traj):
+        with pytest.raises(ValueError, match="acceleration"):
+            cp.verify_between_nodes(LINE, value, [V([2.01])])
+
+
+def test_rounded_clock_curvature():
+    path = ta.PolynomialPath([0, 0, 0.5], s_end=2)
+    x = np.array([1.0, 1.0])
+    u = np.array([0.0])
+    p = Profile(np.array([0.0, 1.0]), x, u, 1.0, x, u)
+    assert cp.verify_between_nodes(path, p, LIMITS).verdict == "proven"
+    rounded = p._replace(T=float(np.nextafter(np.float32(1), np.float32(2))))
+    assert cp.verify_between_nodes(path, rounded, [V([1])]).verdict == "sampled"

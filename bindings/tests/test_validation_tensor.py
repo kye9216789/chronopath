@@ -137,3 +137,64 @@ def test_jax_scan_total():
         packed = xp.concatenate((x, u, total[None]))
         traj = ta.ParametrizeConstAccel(path, s, xp.sqrt(x), packed=packed)
         assert cp.verify_between_nodes(path, traj, [V([2])]).verdict == "proven"
+
+
+def test_tensor_rounded_boundary(tensor):
+    array, _, _ = tensor
+
+    class StepDown(ta.AbstractGeometricPath):
+        path_interval = array([0, 1])
+        dof = 1
+
+        def __call__(self, s, order=0):
+            return (s <= 0.7) * 1.0
+
+    limit = np.nextafter(np.sqrt(1e-7), 0.0)
+    report = cp.verify_between_nodes(
+        StepDown(), ([0.0, 0.7, 1.0], [0.0, 1e-7, 1.0]), [V([limit])], samples=1
+    )
+    assert report.stages[1].verdict == "violated"
+
+
+def test_tensor_short_stage(tensor):
+    array, device, dtype = tensor
+    path = ta.PiecewisePolynomialPath(array([1, 2]), array([[[1]], [[0]]]))
+    if device != "cpu" and dtype == "float32":
+        result = cp.retime(
+            path,
+            [V([2]), A([3])],
+            gridpoints=np.array([1.0, 1 + 1.4 * 2**-23, 2.0]),
+            v_start=1.0,
+            v_end=1.5,
+            mu=0.01,
+            backend="metal" if device == "mps" else "cuda",
+            certify="enclose",
+        )
+        assert result.status == "Ok"
+        assert result.diagnostics.internode.verdict == "proven"
+        assert (
+            cp.verify_between_nodes(path, result.profile, [V([2])]).verdict == "proven"
+        )
+    else:
+        s = array([1, 1 + 2**-23, 2])
+        packed = array([1, 1, 1, 0, 0, 1])
+        traj = ta.ParametrizeConstAccel(path, s, packed[:3], packed=packed)
+        assert cp.verify_between_nodes(path, traj, [V([2])]).verdict == "proven"
+
+
+def test_tensor_executed_speed(tensor):
+    array, _, dtype = tensor
+    path = ta.PiecewisePolynomialPath(array([0, 2]), array([[[1]], [[0]]]))
+    s = array([0, 1 - 2**-20, 1])
+    total = float(np.float32(1 - 2**-20 / 3) + np.float32(5 * 2**-23))
+    packed = array([1, 1, 4, 0, 1.5 * 2**20, total])
+    traj = ta.ParametrizeConstAccel(path, s, array([1, 1, 2]), packed=packed)
+    assert _host(traj(array([total - 2**-23]), 1)).item() == 2.6875
+    assert cp.verify_between_nodes(path, traj, [V([2.01])]).verdict == "sampled"
+    if dtype == "float32":
+        for n, u in [(1, 1e10), (2, 2**24), (16, 1650000)]:
+            s = array([0.5, 0.5 + n * 2**-24])
+            packed = array([1, 4, u, n * 2**-24 / 1.5])
+            traj = ta.ParametrizeConstAccel(path, s, array([1, 2]), packed=packed)
+            with pytest.raises(ValueError, match="acceleration"):
+                cp.verify_between_nodes(path, traj, [V([2.01])])

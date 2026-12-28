@@ -90,12 +90,12 @@ def _rounding_interval(value, dtype):
     return center - Fraction(left) / 2, center + Fraction(right) / 2
 
 
-def _consistent_exports(spans, x, u, dtype):
-    if np.array_equal(u, (np.diff(x) / spans).astype(dtype)):
+def _consistent_exports(spans, x, u, x_dtype, u_dtype):
+    if np.array_equal(u, (np.diff(x) / spans).astype(u_dtype)):
         return True
     lo = hi = Fraction(x[0])
     for i, (span, accel) in enumerate(zip(spans, u)):
-        a, b = _rounding_interval(accel, dtype)
+        a, b = _rounding_interval(accel, u_dtype)
         lo += a * Fraction(span)
         hi += b * Fraction(span)
         if i + 2 == len(x) or x[i + 1] == 0:
@@ -103,22 +103,41 @@ def _consistent_exports(spans, x, u, dtype):
                 return False
             lo = hi = Fraction(x[i + 1])
         else:
-            left, right = _rounding_interval(x[i + 1], dtype)
+            left, right = _rounding_interval(x[i + 1], x_dtype)
             lo, hi = max(lo, left), min(hi, right)
             if lo >= hi:
                 return False
     return True
 
 
-def _device_acceleration(s, x, u):
+def _device_acceleration(s, x, u, total):
     nodes = s.astype(np.float32)
     lower = (s + np.nextafter(nodes, -inf).astype(float)) / 2
     upper = (s + np.nextafter(nodes, inf).astype(float)) / 2
     narrow = (2 * (lower[1:] - upper[:-1])).astype(np.float32)
     wide = (2 * (upper[1:] - lower[:-1])).astype(np.float32)
     delta = np.diff(x.astype(np.float32))
-    a, b = delta / narrow, delta / wide
-    return ((np.minimum(a, b) <= u) & (u <= np.maximum(a, b))).all()
+    moving = delta != 0
+    if (u[~moving] != 0).any():
+        return False
+    resolved = moving & (narrow > 0) & np.isfinite(wide)
+    direct = (np.diff(x) / (2 * np.diff(s))).astype(np.float32)
+    a = delta[resolved] / narrow[resolved]
+    b = delta[resolved] / wide[resolved]
+    speed = np.sqrt(x)
+    implied_dt = np.diff(speed)[resolved] / u[resolved]
+    dt = np.diff(s) / ((speed[:-1] + speed[1:]) * 0.5)
+    return (
+        (np.abs(implied_dt - dt[resolved]) <= _clock_tolerance(total, len(s))).all()
+        and np.array_equal(u[~resolved], direct[~resolved])
+        and np.isfinite(a).all()
+        and (np.minimum(a, b) <= u[resolved]).all()
+        and (u[resolved] <= np.maximum(a, b)).all()
+    )
+
+
+def _clock_tolerance(total, nodes):
+    return 2 * nodes * float(np.finfo(np.float32).eps) * total
 
 
 def _check_clock(s, x, total, value, single):
@@ -133,12 +152,13 @@ def _check_clock(s, x, total, value, single):
         raise ValueError("invalid stage duration")
     valid = total == ends[-1]
     if single:
-        valid = (
-            abs(total - ends[-1]) <= 2 * len(s) * np.finfo(np.float32).eps * ends[-1]
-        )
+        valid = abs(total - ends[-1]) <= _clock_tolerance(ends[-1], len(s))
     xp = _namespace(value.s)
-    if xp is np and (not hasattr(value, "times") or value.s.dtype == np.float64):
+    if xp is np and (
+        _host(value.s).dtype != np.float32 or not (single or hasattr(value, "times"))
+    ):
         prefix = ends
+        v = speed
     else:
         grid = value.s
         v = xp.sqrt(value.x if hasattr(value, "x") else value.packed[: len(s)])
@@ -158,6 +178,48 @@ def _check_clock(s, x, total, value, single):
             raise ValueError("inconsistent packed trajectory timing")
     if not valid:
         raise ValueError("inconsistent packed profile timing")
+    if single:
+        times = np.r_[0.0, prefix[:-1].astype(float), total]
+        if not (np.diff(times) > 0).all():
+            raise ValueError("invalid stage duration")
+        return _host(v).astype(float), times, prefix.dtype == np.float32
+
+
+def _clock_proof(poly, limits, clock, s, x, u):
+    v, times, single = clock
+    if poly is None or np.any(poly[1][:, :, 1:]) or np.any(np.diff(poly[1], axis=0)):
+        aligned = np.empty(len(u), dtype=bool)
+        for i, rate in enumerate(u):
+            dt = Fraction(times[i + 1]) - Fraction(times[i])
+            start = Fraction(v[i])
+            end = start + Fraction(rate) * dt
+            aligned[i] = (
+                start**2 == Fraction(x[i])
+                and end >= 0
+                and end**2 == Fraction(x[i + 1])
+                and (start + end) * dt == 2 * (Fraction(s[i + 1]) - Fraction(s[i]))
+            )
+        return aligned
+    dt = np.diff(times)
+    end = v[:-1] + u * dt
+    if single:
+        rounded = v[:-1].astype(np.float32) + u.astype(np.float32) * dt.astype(
+            np.float32
+        )
+        end = np.where(u >= 0, np.maximum(end, rounded), np.minimum(end, rounded))
+    low = np.minimum(v[:-1], end)
+    high = np.maximum(v[:-1], end)
+    if end[-1] <= 0:
+        low[-1] = 0
+        high[-1] = max(high[-1], float(v[-1]) - end[-1])
+    safe = (low >= 0) & np.isfinite(high)
+    if "vlim" in limits:
+        slope = poly[1][0, :, 0]
+        lower, upper = limits["vlim"].T
+        for speed in (low, high, v[1:]):
+            velocity = speed[:, None] * slope
+            safe &= ((lower <= velocity) & (velocity <= upper)).all(axis=1)
+    return safe
 
 
 def _profile(value):
@@ -190,7 +252,8 @@ def _profile(value):
         )
     source = _host(s)
     s = _mesh(source)
-    x = np.asarray(_host(x), dtype=float)
+    raw_x = _host(x)
+    x = np.asarray(raw_x, dtype=float)
     if (
         x.shape != s.shape
         or not np.isfinite(x).all()
@@ -212,34 +275,37 @@ def _profile(value):
             raise ValueError("invalid packed profile timing")
         total = float(total)
     single = False
+    clock = None
     if u is not None:
         raw = _host(u)
         u = np.asarray(raw, dtype=float)
         if u.shape != spans.shape or not np.isfinite(u).all():
             raise ValueError("invalid packed path acceleration")
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            single = raw.dtype == np.float32 or (
+            single = (
                 total is not None
+                and total == float(np.float32(total))
                 and np.array_equal(x, x.astype(np.float32))
                 and np.array_equal(u, u.astype(np.float32))
             )
-            dtype = np.float32 if raw.dtype == np.float32 else np.float64
-            consistent = _consistent_exports(spans, x, u, dtype)
-            if not consistent and single:
+            x_dtype = np.float32 if raw_x.dtype == np.float32 else np.float64
+            u_dtype = np.float32 if raw.dtype == np.float32 else np.float64
+            consistent = _consistent_exports(spans, x, u, x_dtype, u_dtype)
+            if single and np.any((np.diff(x) == 0) & (u != 0)):
+                consistent = False
+            elif not consistent and single:
                 if source.dtype == np.float32:
-                    consistent = _device_acceleration(s, x, u)
+                    consistent = _device_acceleration(s, x, u, total)
                 else:
                     consistent = np.array_equal(
                         u, (np.diff(x) / spans).astype(np.float32)
                     )
-        if not consistent:
-            raise ValueError("inconsistent packed path acceleration")
     if total is not None:
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            _check_clock(
-                s, x, total, value, single and total == float(np.float32(total))
-            )
-    return s, x, u
+            clock = _check_clock(s, x, total, value, single)
+    if u is not None and not consistent:
+        raise ValueError("inconsistent packed path acceleration")
+    return s, x, u, clock
 
 
 def _polynomial(path):
@@ -442,6 +508,7 @@ def _sample(path, poly, s, x, u, limits, samples):
                 left, right = map(Fraction, s[stage : stage + 2])
                 start, end = map(Fraction, x[stage : stage + 2])
                 ratio = (Fraction(grid[i]) - left) / (right - left)
+                ratio = min(max(ratio, Fraction(0)), Fraction(1))
                 squared_speed = start + ratio * (end - start)
                 if poly is not None:
                     slope, bend = _exact_jets(poly, grid[i], j)
@@ -523,7 +590,7 @@ def verify_between_nodes(
         or not 0 <= depth <= 12
     ):
         raise ValueError("expected sample or enclose, positive samples and depth 0..12")
-    s, x, u = _profile(traj_or_profile)
+    s, x, u, clock = _profile(traj_or_profile)
     limits = _constraints(constraints)
     poly = _polynomial(path)
     z, margin, dof = _sample(path, poly, s, x, u, limits, samples)
@@ -534,6 +601,13 @@ def verify_between_nodes(
             model, s.tolist(), x.tolist(), None if u is None else u.tolist(), depth
         ):
             evidence[i].append((v, w))
+    if model is not None and clock is not None:
+        with np.errstate(over="ignore", invalid="ignore"):
+            safe = _clock_proof(
+                poly if remainders is None else None, limits, clock, s, x, u
+            )
+        for i in np.flatnonzero(~safe):
+            evidence[i].append(("sampled", None))
     stages = []
     for i, checks in enumerate(evidence):
         j = margin[i].argmin()
