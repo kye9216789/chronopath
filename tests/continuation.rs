@@ -1,8 +1,9 @@
 use chronopath::{
-    barrier::{Failure, Options, Status, implicit::Error},
+    barrier::{Failure, Options, QuadraticCost, Status, implicit::Error},
     budget::Budget,
     grid::{Endpoint, Grid},
-    physical::{Bounds, Joint, rows},
+    interior::PhaseFailure,
+    physical::{Bounds, Joint, Row, rows},
 };
 
 fn path(n: usize, include_fixed_velocity: bool) -> Grid {
@@ -55,9 +56,12 @@ fn small_mu_preserves_time_and_reduces_stationarity_error() {
         previous = p.seconds;
     }
     assert!((previous - 1.3067178542714).abs() < 1e-5);
-    let (p, budget) = grid.barrier_budget(4e-7, 100).unwrap();
-    assert!(matches!(budget,Budget::Met(g) if g.total <= 4e-7));
-    assert!(matches!(grid.assess(&p,1e-7),Budget::BoundExceeded(g) if g.total > 1e-7));
+    assert!(previous <= 1.306718);
+    for target in [4e-7, 4.5e-7] {
+        let (p, budget) = grid.barrier_budget(target, 100).unwrap();
+        assert!(matches!(budget,Budget::Met(g) if g.total <= target));
+        assert!(matches!(grid.assess(&p,1e-7),Budget::BoundExceeded(g) if g.total > 1e-7));
+    }
 }
 
 #[test]
@@ -128,4 +132,144 @@ fn derivative_tolerance_is_explicit_and_preserves_domain_checks() {
         limited.linearize_with_tolerance(0.99),
         Err(Error::NotConverged(Status::IterationLimit))
     ));
+}
+
+fn bounded_grid(n: usize, spacing: f64, middle_stop: bool) -> Grid {
+    let nodes: Vec<_> = (0..=n).map(|i| i as f64 * spacing).collect();
+    let mut fixed = vec![None; n + 1];
+    fixed[0] = Some(0.);
+    fixed[n] = Some(0.);
+    if middle_stop {
+        fixed[n / 2] = Some(0.);
+    }
+    Grid::new(&nodes, &fixed).unwrap()
+}
+
+fn symmetric_row(a: f64, b: f64, width: f64) -> Row {
+    Row::new(a, b, Bounds::new(-width, width).unwrap()).unwrap()
+}
+
+#[test]
+fn narrow_acceleration_bounds_preserve_quadratic_convergence() {
+    for (n, width, time_weight, weight) in [(5, 1e-3, 0.5, 1.), (200, 1e-7, 0., 1e6)] {
+        let mut grid = bounded_grid(n, 0.5, false);
+        for i in 0..n {
+            let limit = if i == 0 || i + 1 == n { 1. } else { width };
+            grid.add(i, Endpoint::Left, symmetric_row(1., 0., limit))
+                .unwrap();
+        }
+        let cost = QuadraticCost {
+            time_weight,
+            stages: vec![[weight, 0.25, 2., 0., -0.4]; n],
+        };
+        let options = Options {
+            mu: 1e-8,
+            ..Options::default()
+        };
+        let solved = grid.prepare_with_cost(options, Some(cost)).unwrap();
+        let p = solved.solution();
+        assert_eq!(p.status, Status::Converged);
+        assert!(p.scaled_residual <= options.tolerance);
+        assert!(p.min_slack.unwrap() > 0.);
+    }
+}
+
+#[test]
+fn independent_speed_bounds_meet_short_iteration_budgets() {
+    for (n, exponent, target) in [
+        (2, -12, 1e-11),
+        (5, -12, 1e-8),
+        (200, -12, 1e-8),
+        (200, 0, 1e-5),
+    ] {
+        let mut grid = bounded_grid(n, 2f64.powi(exponent), n == 200);
+        for i in 1..n {
+            if n != 200 || i != n / 2 {
+                grid.add(i - 1, Endpoint::Right, symmetric_row(0., 1., 1.))
+                    .unwrap();
+            }
+        }
+        let (p, budget) = grid.barrier_budget(target, 30).unwrap();
+        assert!(p.iterations <= 30);
+        assert!(
+            matches!(budget,Budget::Met(g) if g.total<=target),
+            "{n} {exponent} {budget:?}"
+        );
+    }
+}
+
+#[test]
+fn derivative_tolerance_precedes_forward_and_status_errors() {
+    let options = Options::default();
+    let fixed = Grid::new(&[0., 1.], &[Some(1.), Some(1.)]).unwrap();
+    let saved = fixed.clone().prepare(options).unwrap();
+    assert_eq!(saved.solution().scaled_residual, 0.);
+    saved.linearize_with_tolerance(f64::MIN_POSITIVE).unwrap();
+    fixed
+        .linearize_with_tolerance(options, f64::MIN_POSITIVE)
+        .unwrap();
+    let unbounded = Grid::new(&[0., 1.], &[Some(1.), None]).unwrap();
+    assert_eq!(unbounded.barrier(options).unwrap_err(), Failure::Unbounded);
+    let mut infeasible = unbounded.clone();
+    infeasible
+        .add(0, Endpoint::Left, symmetric_row(0., 1., 0.5))
+        .unwrap();
+    assert_eq!(
+        infeasible.barrier(options).unwrap_err(),
+        Failure::Phase(PhaseFailure::Infeasible)
+    );
+    let limited = path(5, false)
+        .prepare(Options {
+            max_iterations: 0,
+            ..options
+        })
+        .unwrap();
+    assert_eq!(limited.solution().status, Status::IterationLimit);
+    for invalid in [
+        f64::from_bits(1),
+        f64::MIN_POSITIVE.next_down(),
+        f64::MIN_POSITIVE / 2.,
+        0.,
+        -1.,
+        1.,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        for grid in [&fixed, &unbounded, &infeasible] {
+            assert_eq!(
+                grid.linearize_with_tolerance(options, invalid).err(),
+                Some(Error::Forward(Failure::InvalidOptions))
+            );
+        }
+        for solved in [&saved, &limited] {
+            assert_eq!(
+                solved.linearize_with_tolerance(invalid).err(),
+                Some(Error::Forward(Failure::InvalidOptions))
+            );
+        }
+    }
+}
+
+#[test]
+fn target_stall_preserves_the_centered_quadratic_iterate() {
+    let spacing = 2f64.powi(32);
+    let mut grid = bounded_grid(5, spacing, false);
+    for i in 1..5 {
+        grid.add(i - 1, Endpoint::Right, symmetric_row(0., 1., 1.))
+            .unwrap();
+    }
+    let cost = QuadraticCost {
+        time_weight: 0.01,
+        stages: vec![[0.5 * spacing * spacing, 0.125 * spacing, 2., 0., -0.4]; 5],
+    };
+    let options = Options {
+        mu: 1e-6,
+        max_iterations: 30,
+        ..Options::default()
+    };
+    let solved = grid.prepare_with_cost(options, Some(cost)).unwrap();
+    let p = solved.solution();
+    assert!(p.scaled_residual < 0.05);
+    assert!(p.seconds <= (7. * spacing) * (1. + 1e-12));
 }

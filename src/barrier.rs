@@ -586,8 +586,21 @@ impl Grid {
         solver.cost = cost;
         let mut x = seed.x;
         let continuation = options.mu < 1e-3 && options.max_iterations > 0;
+        let minimum_time = cost.is_none_or(QuadraticCost::is_minimum_time);
+        let mut warm_retry = None;
         if continuation {
-            solver.mu = 0.02;
+            let coupled_bounds = solver.rows.iter().any(|row| {
+                let [left, right] = row.derivative;
+                left != 0. && right != 0.
+            });
+            solver.mu = if minimum_time && coupled_bounds {
+                0.02
+            } else {
+                (16384. * options.mu).min(0.02)
+            };
+            if !minimum_time && solver.mu < 0.02 {
+                warm_retry = Some((x.clone(), s.clone()));
+            }
         }
         let (mut max_condition, mut max_linear_residual) = (0f64, 0f64);
         let mut centered = None;
@@ -608,7 +621,7 @@ impl Grid {
                 Err(e) => return Err(e),
             };
             let (residual_inf, scaled_residual) = h.residual();
-            if continuation && cost.is_none_or(QuadraticCost::is_minimum_time) {
+            if continuation && minimum_time {
                 if iterations == options.max_iterations
                     && scaled_residual > options.tolerance
                     && h.seconds > best_time
@@ -637,28 +650,37 @@ impl Grid {
             } else if iterations == options.max_iterations {
                 Status::IterationLimit
             } else {
-                let step = match direction(&h) {
-                    Ok(step) => step,
-                    Err(_) if solver.mu > options.mu => {
-                        solver.backoff(options.mu, centered.take(), &mut x, &mut s);
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                max_condition = max_condition.max(step.condition);
-                max_linear_residual = max_linear_residual.max(step.residual);
-                if let Some((y, t)) =
+                let trial = direction(&h).map(|step| {
+                    max_condition = max_condition.max(step.condition);
+                    max_linear_residual = max_linear_residual.max(step.residual);
                     solver.line_search(&h, &x, &s, &step.direction, &mut backtracks)
-                {
+                });
+                if let Ok(Some((y, t))) = trial {
                     x = y;
                     s = t;
                     iterations += 1;
+                    continue;
+                }
+                let retry = match trial {
+                    Err(Failure::IllConditioned) => centered.is_none() || solver.mu == options.mu,
+                    Ok(None) => {
+                        centered.is_none()
+                            && solver.mu > options.mu
+                            && iterations <= options.max_iterations / 2
+                    }
+                    _ => false,
+                };
+                if retry && let Some(seed) = warm_retry.take() {
+                    (x, s) = seed;
+                    solver.mu = 0.02;
+                    centered = None;
                     continue;
                 }
                 if solver.mu > options.mu {
                     solver.backoff(options.mu, centered.take(), &mut x, &mut s);
                     continue;
                 }
+                trial?;
                 Status::Stalled
             };
             let objective = cost.map_or(h.seconds, |c| c.objective(&x, &self.spans, h.seconds));
@@ -668,7 +690,7 @@ impl Grid {
             return Ok((
                 Solution {
                     objective,
-                    custom: cost.is_some_and(|c| !c.is_minimum_time()),
+                    custom: !minimum_time,
                     x,
                     seconds: h.seconds,
                     mu: options.mu,

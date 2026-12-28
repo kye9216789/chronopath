@@ -126,6 +126,18 @@ pub struct Solved {
     factor: std::sync::OnceLock<Result<Equilibrated, Failure>>,
 }
 
+struct DerivativeTolerance(f64);
+
+impl DerivativeTolerance {
+    fn new(value: f64) -> Result<Self, Failure> {
+        if value.is_normal() && value > 0. && value < 1. {
+            Ok(Self(value))
+        } else {
+            Err(Failure::InvalidOptions)
+        }
+    }
+}
+
 impl Solved {
     pub fn assess(&self, target: f64) -> crate::budget::Budget {
         self.grid.assess(&self.solution, target)
@@ -139,6 +151,7 @@ impl Solved {
     }
 
     pub fn linearize_with_tolerance(&self, tolerance: f64) -> Result<OwnedLinearization, Error> {
+        let tolerance = DerivativeTolerance::new(tolerance)?;
         self.grid
             .linearize_solution(self.solution.clone(), self.cost.as_ref(), tolerance, || {
                 self.factor
@@ -176,6 +189,7 @@ impl Grid {
         options: Options,
         tolerance: f64,
     ) -> Result<Linearization<'_>, Error> {
+        let tolerance = DerivativeTolerance::new(tolerance)?;
         let (solution, system) = self.solve_system(options)?;
         self.linearize_solution(solution, None, tolerance, || Equilibrated::new(&system))
     }
@@ -184,12 +198,9 @@ impl Grid {
         &self,
         p: Solution,
         cost: Option<&QuadraticCost>,
-        tolerance: f64,
+        DerivativeTolerance(tolerance): DerivativeTolerance,
         factor: impl FnOnce() -> Result<Equilibrated, Failure>,
     ) -> Result<OwnedLinearization, Error> {
-        if !(0. < tolerance && tolerance < 1.) {
-            return Err(Failure::InvalidOptions.into());
-        }
         if p.scaled_residual > tolerance && p.status == Status::Converged {
             return Err(Error::InsufficientAccuracy);
         }
