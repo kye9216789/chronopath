@@ -411,3 +411,47 @@ def test_signed_cone_contraction(backend):
         np.testing.assert_array_equal(result.x, [.5]*3)
     assert clean.status == "Ok" and not clean.escalated
     np.testing.assert_array_equal(clean.x, [.5, .625, .5])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_constant_norm_successor(backend):
+    for a in (2.**-54, 2.**-25):
+        for at, b in (("left", -a), ("right", -a/2)):
+            for sign in (-1., 1.):
+                r = solve_cone_reachability(
+                    NODES[:3], [(1, "left", 1., 0., -8., 8.)],
+                    [(0, at, a, b, 1., [[0., 0., sign]])], .25, .25, backend=backend,
+                )
+                assert r.status == "Ok" and r.reachable[1] == [0., .5]
+                np.testing.assert_array_equal(r.x, [.25, .5, .25])
+                assert r.seconds == pytest.approx(2/(.5+np.sqrt(.5)), rel=1e-15)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_repeated_cone_backward_bound(backend):
+    p = [[.998046875, 0., 524288.]] * 4
+    r = solve_cone_reachability(
+        [0., .0625, .125], [(0, "left", 1., 0., -8., 8.)],
+        [(1, "left", -2., 0., 1048576., p)], .5, .5, backend=backend,
+    )
+    assert r.status == "Ok" and r.controllable[1] == [0., .5]
+    np.testing.assert_array_equal(r.x, [.5]*3)
+    assert r.seconds == pytest.approx(.125/np.sqrt(.5), rel=1e-15)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_cancelled_domain_and_linear_bounds(backend):
+    for b, r, e in ((5., 3., 50), (13., 5., 20)):
+        k = -r/b
+        a = (r+2.**-e)/k
+        c = (2.-np.sqrt(1.-k*k)-.5*2.**-e)/k
+        args = (NODES[:3], [(0, "left", 1., 0., -1., 1.)],
+                [(1, "left", r, 0., 2., [[b, a+b, c], [0., 0., 1.]])], .25, (0., 10.))
+        result = solve_cone_reachability(*args, backend=backend)
+        assert result.status == "Ok"
+        np.testing.assert_array_equal(result.x, solve_cone_reachability(*args).x)
+    linear = [(0, "left", .3*2.**-50, 1/3, -10., .1+.5*2.**-50),
+              (1, "left", 1., 0., -5., 5.)]
+    result = solve_cone_reachability([0., .15, .65], linear, [], .3, (0., 5.), backend=backend)
+    assert result.status == "Ok"
+    np.testing.assert_array_equal(result.x, [.3, .8166666666666667, 5.])

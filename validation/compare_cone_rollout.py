@@ -7,6 +7,28 @@ from chronopath.cone import solve_cone_reachability
 
 
 def cases():
+    for a in (2.0**-54, 2.0**-25):
+        for at, b in (("left", -a), ("right", -a / 2)):
+            for sign in (-1.0, 1.0):
+                yield (
+                    f"constant-{a:g}-{at}-{sign}",
+                    [0.0, 0.5, 1.0],
+                    [(1, "left", 1.0, 0.0, -8.0, 8.0)],
+                    [(0, at, a, b, 1.0, [[0.0, 0.0, sign]])],
+                    0.25,
+                )
+    yield (
+        "backward-repeated",
+        [0.0, 0.0625, 0.125],
+        [(0, "left", 1.0, 0.0, -8.0, 8.0)],
+        [(1, "left", -2.0, 0.0, 1048576.0, [[0.998046875, 0.0, 524288.0]] * 4)],
+        0.5,
+    )
+    for case in half_boundary_cases():
+        yield (*case, 0.5)
+
+
+def half_boundary_cases():
     den, d = 0.125, 2.0**-50
     for b in (2, 5):
         for scale in (2.0**-52, 1.0, 2.0**52):
@@ -64,9 +86,9 @@ def cases():
         yield f"robust7-{seed}", np.arange(9) * 0.125, [], cones
 
 
-def global_time(nodes, linear, cones):
+def global_time(nodes, linear, cones, boundary):
     x = cp.Variable(len(nodes), nonneg=True)
-    constraints = [x[0] == 0.5, x[-1] == 0.5]
+    constraints = [x[0] == boundary, x[-1] == boundary]
     spans = 2 * np.diff(nodes)
     u = cp.multiply(1 / spans, cp.diff(x))
     for i, at, a, b, lo, hi in linear:
@@ -74,6 +96,8 @@ def global_time(nodes, linear, cones):
         constraints.extend([lo <= v, v <= hi])
     for i, at, a, b, rhs, p in cones:
         z = x[i + (at == "right")]
+        if len(p) == 4 and np.all(np.asarray(p) == p[0]):
+            p = [2 * np.asarray(p[0])]
         if len(p) == 1:
             for sign in (1, -1):
                 c, e, f = map(F, p[0])
@@ -114,10 +138,10 @@ def duration(nodes, states):
     return sum(2 * np.diff(nodes) / (speeds[1:] + speeds[:-1]))
 
 
-def audit(name, nodes, linear, cones, result, cpu, eps):
-    assert result.status == "Ok" and result.x[0] == result.x[-1] == 0.5
+def audit(name, nodes, linear, cones, boundary, result, cpu, eps):
+    assert result.status == "Ok" and result.x[0] == result.x[-1] == boundary
     assert np.all(result.x >= 0) and np.isfinite(result.seconds)
-    if name.startswith(("signed-", "backward-")):
+    if name.startswith(("signed-", "backward-", "constant-")):
         exact_peak = result.x[1] == 0.5
     else:
         exact_peak = True
@@ -179,10 +203,10 @@ def main():
     )
     args = parser.parse_args()
     counts = {b: [0, 0, 0] for b in args.backends}
-    for name, nodes, linear, cones in cases():
-        problem = nodes, linear, cones, 0.5, 0.5
+    for name, nodes, linear, cones, boundary in cases():
+        problem = nodes, linear, cones, boundary, boundary
         cpu = solve_cone_reachability(*problem)
-        optimum = global_time(nodes, linear, cones)
+        optimum = global_time(nodes, linear, cones, boundary)
         print(
             name,
             f"greedy={cpu.seconds:.10g} ECOS={optimum:.10g} bias={cpu.seconds-optimum:.5g}",
@@ -197,7 +221,7 @@ def main():
             eps = np.finfo(np.float32 if backend == "cuda32" else float).eps
             count[0] += 1
             count[1] += int(r.escalated)
-            count[2] += int(not audit(name, nodes, linear, cones, r, cpu, eps))
+            count[2] += int(not audit(name, nodes, linear, cones, boundary, r, cpu, eps))
     print("total/escalated/divergent", counts)
     assert all(c[2] == 0 for c in counts.values())
 
