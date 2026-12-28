@@ -36,11 +36,27 @@ to differentiate travel time with respect to geometry, limits and costs.
 ## Installation
 
 From this checkout, use an active Python 3.12 virtual environment and a Rust
-toolchain with the 2024 edition. The following builds for Linux x86-64 with CUDA.
-For macOS arm64 use `--features metal`. Omit the features flag for CPU.
+toolchain that supports the 2024 edition. Install the Python dependencies first.
 
 ```sh
 python -m pip install "maturin>=1.10,<2" numpy scipy
+```
+
+On macOS arm64, choose Metal or CPU. For Metal, run
+
+```sh
+MACOSX_DEPLOYMENT_TARGET=15.0 CARGO_PROFILE_RELEASE_STRIP=none maturin develop --release --locked -m bindings/Cargo.toml --features metal
+```
+
+For CPU only on macOS arm64, run
+
+```sh
+MACOSX_DEPLOYMENT_TARGET=15.0 CARGO_PROFILE_RELEASE_STRIP=none maturin develop --release --locked -m bindings/Cargo.toml
+```
+
+On Linux x86-64, omit `--features cuda` for CPU only. For CUDA, run
+
+```sh
 maturin develop --release --locked -m bindings/Cargo.toml --features cuda
 ```
 
@@ -271,10 +287,10 @@ using `--dtypes float32,float64`, `--torch-python`, `--jax-python` and
 - Implicit gradients describe a converged stationary solution at fixed positive
   μ. Inspect failed lanes before reduction. Resident functions can return NaNs.
   Use CUDA FP64 or CPU FP64 for `mu <= 1e-5`, narrow feasible regions or
-  cancellation. FP32 can report `Unsupported` or fail to converge. In a separate sweep
-  with one linear joint, 58 of 256 CUDA FP32 spline solves returned
-  `Unsupported` at μ = 0.004. Extreme
-  scaling can exhaust even FP64 precision.
+  cancellation. FP32 can fail to converge or return `RetimeStatus.SolverFailure`
+  with `diagnostics.message == "Unsupported"`. In a separate sweep with one
+  linear joint, 58 of 256 CUDA FP32 spline solves reported this message at
+  μ = 0.004. Extreme scaling can exhaust even FP64 precision.
 - Robot models are fixed-base trees. Floating bases, closed loops and viscous
   friction proportional to the square root of squared speed are outside this
   model. Verify friction assumptions at joint reversals.

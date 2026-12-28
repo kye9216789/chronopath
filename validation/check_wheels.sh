@@ -65,7 +65,7 @@ assert has_metal() == ('$backend' == 'metal')
 assert has_cuda() == ('$backend' == 'cuda')"
     if [[ $accelerator == cuda ]]; then
         so=$("$python" -I -c 'import chronopath._native as n; print(n.__file__)')
-        ldd "$so" | tee /dev/stderr | awk '{sub(/^.*\//,"",$1)}
+        ldd "$so" | awk >&2 '{print; sub(/^.*\//,"",$1)}
             $1 !~ /^(linux-vdso\.so\.1|libgcc_s\.so\.1|libm\.so\.6|libc\.so\.6|ld-linux-x86-64\.so\.2)$/ || /not found/ {exit 1}
             END {if (!NR) exit 1}'
     fi
