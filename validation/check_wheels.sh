@@ -47,6 +47,21 @@ single_wheel() {
 }
 qualify() (
     local interpreter=$1 target=$2 core compat mode py
+    "$interpreter" -I -S - "$target" "$3" <<'PY'
+import itertools
+import re
+import sys
+from pathlib import Path
+
+seen = set()
+for folder in map(Path, sys.argv[1:]):
+    for wheel in folder.glob("*.whl"):
+        dist, version, *build, py, abi, plat = wheel.stem.lower().split("-")
+        tags = set(itertools.product([re.sub(r"[-_.]+", "-", dist)], py.split("."), abi.split("."), plat.split(".")))
+        if duplicate := seen & tags:
+            raise SystemExit(f"Duplicate wheel tag {min(duplicate)}")
+        seen.update(tags)
+PY
     core=$(single_wheel "$target")
     compat=$(single_wheel "$3")
     for mode in core dropin; do

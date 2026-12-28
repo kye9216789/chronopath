@@ -92,17 +92,17 @@ jobs:
         run: |
           mkdir dist
           python - <<'PY'
+          import itertools, re, shutil
           from pathlib import Path
-          from shutil import copyfile
-
           seen = set()
           for folder in Path("qualified").iterdir():
               wheel, = folder.rglob("*.whl")
-              tag = tuple(wheel.stem.split("-")[-3:])
-              if tag in seen:
-                  raise SystemExit(f"Duplicate wheel tag {tag}")
-              seen.add(tag)
-              copyfile(wheel, Path("dist", wheel.name))
+              dist, version, *build, py, abi, plat = wheel.stem.lower().split("-")
+              tags = set(itertools.product([re.sub(r"[-_.]+", "-", dist)], py.split("."), abi.split("."), plat.split(".")))
+              if duplicate := seen & tags:
+                  raise SystemExit(f"Duplicate wheel tag {min(duplicate)}")
+              seen.update(tags)
+              shutil.copyfile(wheel, Path("dist", wheel.name))
           PY
           cd dist
           sha256sum *.whl > SHA256SUMS
