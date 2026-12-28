@@ -548,7 +548,7 @@ __device__ Result newton(Chain c, double target, double *out) {
             if (retry) {
                 mu = retry;
                 retry = centered = 0;
-            } else if (!leading_step && target < 1e-3 && !c.minimum_time()) {
+            } else if (!leading_step && target < 1e-3 && (!c.minimum_time() || coupled_bounds(c))) {
                 leading_step = true;
             } else return failure;
             c.restore(c.seed);

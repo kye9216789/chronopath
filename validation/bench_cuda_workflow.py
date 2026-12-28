@@ -807,7 +807,7 @@ def serial7_case(b, n, reps, driver):
     with driver.trace() as events:
         step(True)
     trace = counters(events)
-    if any("HostFunc" in k or "Callback" in k for k in events):
+    if events is not None and any("HostFunc" in k or "Callback" in k for k in events):
         raise RuntimeError(events)
     torch.cuda.synchronize()
     samples = {"resident": [], "workflow": []}
@@ -856,7 +856,7 @@ def main():
     )
     args = parser.parse_args()
     if args.serial7:
-        driver = Driver("cu13/lib/libcupti.so.13")
+        driver = NoTrace() if args.no_cupti else Driver("cu13/lib/libcupti.so.13")
         try:
             for n in (64, 128):
                 for b in (64, 128, 256):
