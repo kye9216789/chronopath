@@ -365,3 +365,29 @@ def test_multi_row_cancelling_affine_bound(backend):
         np.testing.assert_array_equal(r.x, [.5] * 3)
         np.testing.assert_array_equal(r.u, [0.] * 2)
         np.testing.assert_allclose(r.seconds, np.sqrt(2.), rtol=1e-15)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_rounded_slice_gap(backend):
+    for start, end, d, c in (
+        (2., 2., 1.25 * 2.**-52, 3.),
+        (5., 5., 2.**-52, 6.),
+        (17., 1., 2.**-54, 2. + 2.**-51),
+        (8., 8., 1.5 * 2.**-52, 9.),
+    ):
+        for radius, p in (
+            (1., [[d, -1., c]]),
+            (1.25, [[d, -1., c], [0., 0., .75]]),
+            (1., [[d / 2, -.5, c / 2]] * 4),
+        ):
+            r = solve_cone_reachability(
+                [0., .5, 1.], [(1, "left", 1., 0., 0., 1.)],
+                [(0, "right", 0., 0., radius, p)], start, end, backend=backend,
+            )
+            assert r.status == "Ok"
+            assert r.x[0] == start and r.x[2] == end
+            y = Fraction(r.x[1])
+            assert 0 <= Fraction(end) - y <= 1
+            for u in (Fraction(r.u[0]), y - Fraction(start)):
+                assert sum((Fraction(a)*u + Fraction(b)*y + Fraction(k))**2
+                           for a, b, k in p) <= Fraction(radius)**2

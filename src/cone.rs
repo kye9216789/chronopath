@@ -327,6 +327,35 @@ impl Face {
         );
     }
 
+    fn support(&self, x: &BigRational, y: &BigRational) -> HalfSpace {
+        let d = x.denom().max(y.denom());
+        let point = [
+            x.numer() * (d / x.denom()),
+            y.numer() * (d / y.denom()),
+            d.clone(),
+        ];
+        let dot = |row: &[BigInt; 3]| row.iter().zip(&point).map(|(a, b)| a * b).sum::<BigInt>();
+        let t = dot(&self.t);
+        let g = self.gram.each_ref().map(dot);
+        let norm2 = &t * &t - dot(&g);
+        let normal = if norm2.is_zero() {
+            self.t.clone()
+        } else {
+            const SUPPORT_BITS: usize = 128;
+            let scaled = norm2 << (2 * SUPPORT_BITS);
+            let root = scaled.sqrt();
+            let upper = if &root * &root == scaled {
+                root
+            } else {
+                root + 1
+            };
+            let slack = upper - (t << SUPPORT_BITS);
+            std::array::from_fn(|i| (&g[i] << SUPPORT_BITS) + &slack * &self.t[i])
+        };
+        let [a, b, c] = normal.map(BigRational::from_integer);
+        HalfSpace([-a, -b, c])
+    }
+
     fn restrict_domain(&self, r: &mut Interval) {
         let g = &self.gram;
         let a = &g[1][1];
@@ -396,7 +425,113 @@ impl Stage {
         }
         r
     }
-    fn project(&self, mut domain: Interval, other: Interval) -> Option<Interval> {
+
+    fn separating_cut(
+        &self,
+        x: &BigRational,
+        y: &BigRational,
+        other: Interval,
+    ) -> Option<[BigRational; 2]> {
+        let bounds = [(other.lo, -1.), (other.hi, 1.)]
+            .into_iter()
+            .filter(|(v, _)| v.is_finite())
+            .map(|(v, sign)| HalfSpace([q(0.), q(sign), q(sign * v)]));
+        let supports = self.faces.iter().map(|f| f.support(x, y));
+        let mut active = [None, None];
+        for HalfSpace([a, b, c]) in bounds.chain(self.planes.iter().cloned()).chain(supports) {
+            if b.is_zero() {
+                if &a * x > c {
+                    return Some([a, c]);
+                }
+                continue;
+            }
+            let side = usize::from(b.is_positive());
+            let (a, c) = (a / b.abs(), c / b.abs());
+            let value = &c - &a * x;
+            if active[side].as_ref().is_none_or(|(v, _, _)| value < *v) {
+                active[side] = Some((value, a, c));
+            }
+        }
+        let [Some((l, a, c)), Some((h, b, d))] = active else {
+            return None;
+        };
+        (l + h < q(0.)).then(|| [a + b, c + d])
+    }
+
+    fn recover_witness(
+        &self,
+        domain: &mut Interval,
+        other: Interval,
+        hint: Option<f64>,
+    ) -> Result<f64, ConeStatus> {
+        let mut x = domain.lo;
+        let mut lo = q(0.);
+        let mut hi = None;
+        for _ in 0..64 {
+            let s = self.slice(x, other);
+            if x >= domain.lo
+                && x <= domain.hi
+                && s.lo <= s.hi
+                && s.lo < f64::INFINITY
+                && s.hi > f64::NEG_INFINITY
+            {
+                return Ok(x);
+            }
+            let y = s.lo.midpoint(s.hi).max(other.lo).min(other.hi);
+            if !y.is_finite() {
+                break;
+            }
+            let Some([a, c]) = self.separating_cut(&q(x), &q(y), other) else {
+                break;
+            };
+            if a.is_zero() {
+                return Err(ConeStatus::Infeasible);
+            }
+            let bound = c / &a;
+            if a.is_negative() {
+                lo = lo.max(bound.clone());
+            } else {
+                hi = Some(hi.map_or_else(|| bound.clone(), |v: BigRational| v.min(bound.clone())));
+            }
+            if hi.as_ref().is_some_and(|h| h < &lo) {
+                return Err(ConeStatus::Infeasible);
+            }
+            let mut next = bound.to_f64().unwrap();
+            if !next.is_finite() {
+                break;
+            }
+            if a.is_negative() {
+                domain.lo = domain.lo.max(next);
+                if q(next) < bound {
+                    next = next.next_up();
+                }
+            } else {
+                domain.hi = domain.hi.min(next);
+                if q(next) > bound {
+                    next = next.next_down();
+                }
+            }
+            if !next.is_finite() || x == next {
+                break;
+            }
+            x = next;
+        }
+        hint.filter(|&v| {
+            if !v.is_finite() || v < domain.lo || v > domain.hi {
+                return false;
+            }
+            let s = self.slice(v, other);
+            s.hi - s.lo >= 0.
+        })
+        .ok_or(ConeStatus::UnresolvedPredicate)
+    }
+
+    fn project(
+        &self,
+        mut domain: Interval,
+        other: Interval,
+        hint: Option<f64>,
+    ) -> Result<Interval, ConeStatus> {
         if other.lo == other.hi {
             for plane in &self.planes {
                 plane.restrict(1, other.lo, &mut domain);
@@ -405,7 +540,7 @@ impl Stage {
             for f in &self.faces {
                 f.restrict(1, &x, &mut domain);
             }
-            return intersect(domain, POS);
+            return intersect(domain, POS).ok_or(ConeStatus::Infeasible);
         }
         for plane in &self.planes {
             if plane.0[1].is_zero() {
@@ -416,7 +551,7 @@ impl Stage {
             f.restrict_domain(&mut domain);
         }
         if domain.lo > domain.hi || !domain.lo.is_finite() {
-            return None;
+            return Err(ConeStatus::Infeasible);
         }
         let gap = |x| {
             let s = self.slice(x, other);
@@ -432,7 +567,7 @@ impl Stage {
                 h *= 2.
             }
             if !h.is_finite() {
-                return None;
+                h = f64::MAX;
             }
         }
         let mut w = l;
@@ -463,7 +598,7 @@ impl Stage {
             }
         }
         if gap(w).is_nan() || gap(w) < 0. {
-            return None;
+            w = self.recover_witness(&mut domain, other, hint)?;
         }
         let edge = |mut a: f64, mut b: f64| {
             if gap(b) >= 0. {
@@ -504,7 +639,7 @@ impl Stage {
                 }
             }
         }
-        Some(Interval {
+        Ok(Interval {
             lo: edge(w, domain.lo),
             hi: if upper.is_infinite() {
                 upper
@@ -572,7 +707,7 @@ impl ConeGrid {
         Interval::new(end.lo, end.hi)?;
         let n = self.spans.len();
         let feasible: Vec<_> = (0..=n)
-            .map(|i| self.stage(i, false).project(POS, ALL))
+            .map(|i| self.stage(i, false).project(POS, ALL, None).ok())
             .collect();
         let mut k = vec![None; n + 1];
         let mut l = k.clone();
@@ -583,19 +718,23 @@ impl ConeGrid {
         for i in (0..n).rev() {
             let Some(next) = k[i + 1] else { break };
             let stage = self.stage(i, false);
-            k[i] = stage.project(POS, next);
+            let hint = (i == 0).then_some(start.lo);
+            let projected = stage.project(POS, next, hint);
+            unresolved |= matches!(projected, Err(ConeStatus::UnresolvedPredicate));
+            k[i] = projected.ok();
             if let (Some(range), Some(inner)) = (k[i], certified[i + 1]) {
                 let candidate = if inner.lo == next.lo && inner.hi == next.hi {
                     Some(range)
                 } else {
-                    stage.project(POS, inner)
+                    stage.project(POS, inner, hint).ok()
                 };
                 certified[i] = candidate.and_then(|r| self.controllable_range(i, &stage, inner, r));
                 unresolved |= certified[i].is_none();
             }
         }
         for i in 0..n {
-            l[i + 1] = l[i].and_then(|r| self.stage(i, true).project(feasible[i + 1]?, r))
+            l[i + 1] =
+                l[i].and_then(|r| self.stage(i, true).project(feasible[i + 1]?, r, None).ok())
         }
         let mut out = ConeReachability {
             feasible,
@@ -694,6 +833,81 @@ impl ConeGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_slice_gap() {
+        let fixed = |x| Interval { lo: x, hi: x };
+        for (start, end, d, c) in [
+            (2., 2., 1.25 * f64::EPSILON, 3.),
+            (5., 5., f64::EPSILON, 6.),
+            (17., 1., f64::EPSILON / 4., 2. + 2. * f64::EPSILON),
+            (8., 8., 1.5 * f64::EPSILON, 9.),
+        ] {
+            for (rhs, p) in [
+                (1., vec![[d, -1., c]]),
+                (1.25, vec![[d, -1., c], [0., 0., 0.75]]),
+                (1., vec![[d / 2., -0.5, c / 2.]; 4]),
+            ] {
+                let mut grid = ConeGrid::new(&[0., 0.5, 1.]).unwrap();
+                grid.add_linear(
+                    1,
+                    Endpoint::Left,
+                    Row {
+                        a: 1.,
+                        b: 0.,
+                        bounds: Bounds::new(0., 1.).unwrap(),
+                    },
+                )
+                .unwrap();
+                grid.add(
+                    0,
+                    Endpoint::Right,
+                    ConeRow {
+                        a: 0.,
+                        b: 0.,
+                        rhs,
+                        p,
+                    },
+                )
+                .unwrap();
+                let stage = grid.stage(0, false);
+                let next = Interval {
+                    lo: end - 1.,
+                    hi: end,
+                };
+                let range = stage.project(POS, next, None).unwrap();
+                assert!(range.lo <= start && start <= range.hi);
+                let result = grid.reachability(fixed(start), fixed(end)).unwrap();
+                assert_eq!(result.status, ConeStatus::Ok);
+                assert!(grid.certify(0, start, result.x[1], false));
+                assert!(grid.certify(1, result.x[1], end, false));
+            }
+        }
+    }
+
+    #[test]
+    fn constant_negative_gap() {
+        let stage = Stage {
+            planes: vec![HalfSpace([0., -1., -1.].map(q))],
+            faces: vec![],
+        };
+        assert!(matches!(
+            stage.project(POS, Interval { lo: 0., hi: 0.5 }, None),
+            Err(ConeStatus::Infeasible)
+        ));
+    }
+
+    #[test]
+    fn plateau_beyond_finite_range() {
+        let stage = Stage {
+            planes: vec![HalfSpace([-f64::from_bits(1), -1., -2.].map(q))],
+            faces: vec![],
+        };
+        assert!(matches!(
+            stage.project(POS, Interval { lo: 0., hi: 1. }, None),
+            Err(ConeStatus::UnresolvedPredicate)
+        ));
+    }
 
     #[test]
     fn cancelling_intercepts() {
