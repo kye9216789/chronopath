@@ -251,9 +251,22 @@ def test_braking_crosses_knot_before_stop(tensor):
     traj = ta.ParametrizeConstAccel(path, s, speed, packed=packed)
     query = array(3 - 2 * np.spacing(scalar(3)))
     assert _host(traj(query, 2)).item() == -30
-    for limit, expected in [(6, "sampled"), (31, "proven")]:
-        incoming, outgoing = cp.verify_between_nodes(path, traj, [A([limit])]).stages
-        assert incoming.verdict == expected
+    grid, _, rates, (v, times, _) = validation._profile(traj)
+    rate = Fraction(rates[0])
+    execution = validation._execution_bounds(
+        grid[:2], Fraction(v[0]), Fraction(v[1]), rate, times[:2], scalar, False
+    )
+    assert execution is not None and execution[0] >= knot
+    poly = validation._polynomial(validation._pieces(path))
+    for limit, bounded in [(6, False), (31, True)]:
+        constraints = [A([limit])]
+        limits = validation._constraints(constraints)
+        model = validation._model(poly, grid, limits, 1, None)
+        assert validation._clock_stage(
+            model, poly, limits, grid[0], rate, execution, False, 6
+        ) == bounded
+        incoming, outgoing = cp.verify_between_nodes(path, traj, constraints).stages
+        assert incoming.verdict == "sampled" and incoming.witness is None
         assert outgoing.verdict == "violated" and outgoing.witness == knot
 
 
@@ -325,10 +338,13 @@ def test_terminal_reverse_jump(parallel_scan):
             report = cp.verify_between_nodes(jump, back, constraints)
             assert report.verdict == "violated" and report.witness == s[-2]
             grid, x, rates, clock = validation._profile(back)
-            poly = validation._polynomial(validation._pieces(jump))
+            pieces = validation._pieces(jump)
+            poly = validation._polynomial(pieces)
             limits = validation._constraints(constraints)
             model = validation._model(poly, grid, limits, 1, None)
-            safe = validation._clock_proof(poly, limits, clock, grid, x, rates, model, 6)
+            safe = validation._clock_proof(
+                poly, limits, clock, grid, x, rates, model, 6, pieces=pieces
+            )
             assert not safe[-1]
 
 

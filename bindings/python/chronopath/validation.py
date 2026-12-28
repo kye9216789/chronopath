@@ -303,8 +303,6 @@ def _at_rest(poly, limits, left, right, rate):
 
 
 def _clock_stage(model, poly, limits, left, rate, execution, need_lower, depth):
-    if execution is None:
-        return False
     right, lower, upper = execution
     if right > model[0][-1] or not isfinite(2 * (right - left)):
         return False
@@ -329,7 +327,7 @@ def _clock_stage(model, poly, limits, left, rate, execution, need_lower, depth):
     return True
 
 
-def _clock_proof(poly, limits, clock, s, x, u, model, depth):
+def _clock_proof(poly, limits, clock, s, x, u, model, depth, *, pieces):
     v, times, single = clock
     dtype = np.float32 if single else np.float64
     tiny = float(np.finfo(dtype).tiny)
@@ -363,8 +361,19 @@ def _clock_proof(poly, limits, clock, s, x, u, model, depth):
             execution = _execution_bounds(
                 grid, start, stop, rate, times[i : i + 2], dtype, i == len(u) - 1
             )
+            if execution is None:
+                safe[i] = False
+                continue
+            right = execution[0]
+            if (
+                pieces is not None
+                and right > grid[1]
+                and any(_join_checks(pieces, (grid[1], right), None, limits))
+            ):
+                safe[i] = False
+                continue
             if constant:
-                safe[i] = execution is not None and execution[0] <= model[0][-1]
+                safe[i] = right <= model[0][-1]
                 continue
             safe[i] = _clock_stage(
                 model, poly, limits, grid[0], rate, execution, need_lower, depth
@@ -528,6 +537,18 @@ def _profile(value):
     return s, x, u, clock
 
 
+def _is_polynomial_path(path):
+    if isinstance(path, PiecewisePolynomial):
+        return True
+    if any(
+        cls.__module__.startswith("scipy.interpolate") for cls in type(path).__mro__
+    ):
+        from scipy.interpolate import PPoly
+
+        return isinstance(path, PPoly)
+    return False
+
+
 def _pieces(path):
     overrides = getattr(path, "__dict__", {})
     if (
@@ -536,16 +557,12 @@ def _pieces(path):
         or "__call__" in overrides
     ):
         return None
-    if isinstance(path, PiecewisePolynomial):
-        if type(path).__module__ != PiecewisePolynomial.__module__:
-            return None
-    else:
-        if not type(path).__module__.startswith("scipy.interpolate"):
-            return None
-        from scipy.interpolate import PPoly
-
-        if not isinstance(path, PPoly):
-            return None
+    module = type(path).__module__
+    if not _is_polynomial_path(path) or not (
+        module == PiecewisePolynomial.__module__
+        or module.startswith("scipy.interpolate")
+    ):
+        return None
     c = _host(path.c)
     if np.iscomplexobj(c):
         return None
@@ -590,9 +607,13 @@ def _join_checks(pieces, s, x, limits):
     The gamma_n estimate counts one multiply and add per coefficient in
     each Horner recurrence, with a normal-range floor for subnormal ulps.
     Validated affine squared speed is positive inside every stage because
-    consecutive stops are disallowed.
+    consecutive stops are disallowed. For clock excursions beyond the nominal
+    stage, x is absent and no stop can be assumed at an extra knot.
     """
     knots, c = pieces
+    first, end = np.searchsorted(knots[1:-1], [s[0], s[-1]], side="right") + 1
+    if first == end:
+        return
     rows = c.reshape(len(c), len(knots) - 1, -1).transpose(1, 2, 0)
     precision = np.finfo(c.dtype)
     unit = Fraction(float(precision.eps)) / 2
@@ -600,12 +621,11 @@ def _join_checks(pieces, s, x, limits):
     operations = 4 * len(c)
     rounding = operations * unit / (1 - operations * unit)
     second_order = "alim" in limits or "tau_lim" in limits
-    for k, knot in enumerate(knots[1:-1], 1):
-        if not s[0] < knot <= s[-1]:
-            continue
+    for k in range(first, end):
+        knot = knots[k]
         stage = int(np.searchsorted(s[1:-1], knot, side="right"))
         span = Fraction(knot) - Fraction(knots[k - 1])
-        moving = not (
+        moving = x is None or not (
             (knot == s[stage] and x[stage] == 0)
             or (knot == s[stage + 1] and x[stage + 1] == 0)
         )
@@ -881,7 +901,12 @@ def verify_between_nodes(
     z, margin, dof = _sample(path, poly, s, x, u, limits, samples)
     model = _model(poly, s, limits, dof, remainders) if method == "enclose" else None
     evidence = [[] for _ in s[:-1]]
-    if pieces is not None:
+    if pieces is None:
+        if model is not None and _is_polynomial_path(path):
+            model = None
+    else:
+        if s[0] < pieces[0][0] or s[-1] > pieces[0][-1]:
+            model = None
         for stage, check in _join_checks(pieces, s, x, limits):
             evidence[stage].append(check)
     if model is not None:
@@ -900,6 +925,7 @@ def verify_between_nodes(
                 u,
                 model,
                 depth,
+                pieces=pieces,
             )
         for i in np.flatnonzero(~safe):
             evidence[i].append(("sampled", None))

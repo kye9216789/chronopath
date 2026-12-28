@@ -182,3 +182,43 @@ def check_exports(array, backend):
             for value in (result.profile, result.trajectory):
                 report = cp.verify_between_nodes(path, value, [V([4]), A([6])])
                 assert_join(report, (nodes - 1) // 2, expected)
+
+
+@pytest.mark.parametrize("factory", ["scipy", "native"])
+@pytest.mark.parametrize("slope,position", [(1, 1), (2, 1), (-1, None), (1, None)])
+def test_clock_reaches_join_beyond_terminal_grid(factory, slope, position):
+    knot = np.nextafter(0.21, 1.0)
+    knots = [0, knot, 1]
+    c = [[1, slope], [0, knot if position is None else position]]
+    if factory == "scipy":
+        path = pytest.importorskip("scipy.interpolate").PPoly(c, knots)
+    else:
+        path = ta.PiecewisePolynomialPath(knots, c)
+    grid = np.array([0.0, 0.21])
+    pair, profile, default, packed = exports(path, grid, np.array([1.0, 0.0]))
+    limits = [A([6])] if slope == -1 else [V([2])]
+    assert cp.verify_between_nodes(path, pair, limits).verdict == "proven"
+    times = np.array([np.nextafter(0.42, 0), 0.42])
+    for trajectory in (default, packed):
+        positions = cp.clock.evaluate(grid, trajectory.packed, times)[0]
+        np.testing.assert_array_equal(positions, [knot, grid[-1]])
+        if position is not None:
+            assert abs(np.diff(path(positions))[0]) > 2 * np.diff(times)[0]
+    for value in (profile, default, packed):
+        expected = "proven" if position is None and slope == 1 else "sampled"
+        assert cp.verify_between_nodes(path, value, limits).verdict == expected
+
+
+@pytest.mark.parametrize("remainders", [None, {"tangent": [0, 0]}])
+def test_unsupported_polynomial_joins(remainders):
+    ppoly = pytest.importorskip("scipy.interpolate").PPoly
+    for path in (
+        ppoly([[0, 1, 1]], [0, 0.5, 0.5, 1]),
+        ppoly([[1, 0]], [1, 0.5, 0]),
+        ppoly([[0, 1]], KNOTS, extrapolate="periodic"),
+        ppoly([[0]], [0, 0.5], extrapolate=True),
+    ):
+        report = cp.verify_between_nodes(
+            path, ([0, 1], [1, 1]), [V([1])], remainders=remainders
+        )
+        assert report.verdict == "sampled"
