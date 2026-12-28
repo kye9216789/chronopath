@@ -91,19 +91,31 @@ D R restore(R w,R s0,R s1){
     if(isfinite(ratio)&&ratio>=binade(0))return w*ratio;
     return s0>s1?w/s1*s0:w*s0/s1;
 }
+D bool cancelled(R value,R scale){
+    return scale>0&&fabs(value)<=root(unit_eps)*scale;
+}
 struct Range{
     R lo,hi;
     D bool valid()const{return lo<=hi&&isfinite(lo);}
     D R gap()const{return hi-lo;}
-    D void clip(bool &ambiguous,R offset,R h,V c0,V v,R fixed=0,R l=0,V slope={}){
+    D void clip(bool &ambiguous,R offset,R h,V c0,V v,R fixed=0,R l=0,V slope={},bool exact_shift=false){
         R t=offset+l*fixed;
         V z=c0+slope*fixed;
         R d=v.norm(),n=z.norm();
         if(!(isfinite(t)&&isfinite(h)&&isfinite(d)&&isfinite(n))){lo=1;hi=-1;return;}
-        if(d==0&&fixed!=0&&slope.peak()!=0&&(l!=0||c0.peak()!=0))ambiguous=true;
-        if(d==0&&h==0){
-            if(t<n){lo=1;hi=-1;}
-            return;
+        if(d>0&&fabs(d-fabs(h))<=root(unit_eps)*d)ambiguous=true;
+        R affine=fmax(fabs(offset),fabs(l*fixed));
+        R scale=fmax(fmax(n,fabs(t)),fmax(affine,c0.peak()));
+        if(d==0){
+            if(fixed!=0&&slope.peak()!=0&&(l!=0||c0.peak()!=0))ambiguous=true;
+            if(h==0){
+                if(t<n){lo=1;hi=-1;}
+                return;
+            }
+            if(n==0&&exact_shift)t=fused(l,fixed,offset);
+            else if(cancelled(n-t,scale)||
+                (scale>0&&fabs(n-t)<=16*root(unit_eps)*scale&&
+                 fabs(h)*fabs(fixed)<=scale/4))ambiguous=true;
         }
         R s1=fmax(d,fabs(h)),s0=fmax(n,fabs(t));
         s1=binade(s1);s0=s0==0?s1:binade(s0);
@@ -112,7 +124,16 @@ struct Range{
             V constant=c0.perpendicular(v),linear=slope.perpendicular(v);
             V residual=constant+linear*fixed;
             if(constant.peak()>0&&residual.peak()<=8*unit_eps*constant.peak())ambiguous=true;
-            perp=residual.norm()/s0;
+            R distance=residual.norm();
+            if(distance>0&&distance<=8*unit_eps*fmax(n,c0.peak()))ambiguous=true;
+            if(distance>0&&cancelled(n-fabs(t),scale)){
+                bool single=(slope.a!=0)+(slope.b!=0)+(slope.c!=0)==1;
+                bool symmetric=h==0&&l==0&&c0.peak()==0&&single&&v.pivot(slope)==0;
+                if(!symmetric||slope.peak()>4*d)ambiguous=true;
+            }
+            if((cancelled(t,affine)||cancelled(n,c0.peak()))&&
+                (fabs(h)-d)*fabs(fixed)<=root(unit_eps)*scale)ambiguous=true;
+            perp=distance/s0;
         }
         if(d>0&&perp==0){
             R p=v.pivot(v),parallel=copysign(n/s0,z.pivot(v))*copysign(R(1),p);
@@ -193,8 +214,14 @@ struct Stage{
                 V slope=a.perpendicular(b),offset=f.c.perpendicular(b);
                 R t=offset.peak()==0?fused(-r,f.c.pivot(b)/p,f.t):fused(-k,f.c.projection(b,d),f.t);
                 R h=slope.peak()==0?fused(-r,a.pivot(b)/p,l):fused(-k,a.projection(b,d),l);
+                if(cancelled(h,fabs(l))||cancelled(t,fabs(f.t)))ambiguous=true;
                 y.clip(ambiguous,t,h,offset*s,slope*s);
-            }else y.clip(ambiguous,f.t,r,f.c,b,x,l,a);
+            }else{
+                const double *row=rows+13*j;
+                bool exact_shift=row[1]==0&&row[2]==f.t&&row[0]==R(row[0])&&
+                    p[0]==binade(R(p[0]))&&fabs(l)>=binade(0);
+                y.clip(ambiguous,f.t,r,f.c,b,x,l,a,exact_shift);
+            }
         }
         return y;
     }
@@ -298,6 +325,7 @@ D bool inward(R &edge,R limit,Predicate valid,bool reuse_limit=false){
         if(edge==limit)return false;
         edge=adjacent(edge,limit);
     }
+    R initial=edge;
     R witness=isfinite(limit)?edge+(limit-edge)/2:edge+fmax(R(1),edge);
     if(!valid(witness)){
         if(!reuse_limit||!isfinite(limit)||!valid(limit))return false;
@@ -309,7 +337,7 @@ D bool inward(R &edge,R limit,Predicate valid,bool reuse_limit=false){
         if(valid(mid))witness=mid;else edge=mid;
     }
     edge=witness;
-    return true;
+    return fabs(initial-edge)<=64*unit_eps*fmax(fabs(initial),fabs(edge));
 }
 extern "C" __global__ void cone_reach(const double *in,R *out,Layout dim){
     unsigned id=blockIdx.x*blockDim.x+threadIdx.x;

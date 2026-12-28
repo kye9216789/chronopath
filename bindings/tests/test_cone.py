@@ -345,6 +345,7 @@ def test_certified_lower_successor(backend):
     assert result.status == "Ok"
     x, y = map(Fraction, result.x[1:3])
     assert 9*x*x + y*y <= 16
+    assert not result.escalated
     assert float(x) == pytest.approx(4/3, rel=1e-6)
 
 
@@ -391,3 +392,118 @@ def test_rounded_slice_gap(backend):
             for u in (Fraction(r.u[0]), y - Fraction(start)):
                 assert sum((Fraction(a)*u + Fraction(b)*y + Fraction(k))**2
                            for a, b, k in p) <= Fraction(radius)**2
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_signed_cone_contraction(backend):
+    linear = [(1, "left", 1., 0., -1., 8.)]
+    lanes = []
+    for b in (2, 5):
+        for scale in (2.**-52, 1., 2.**52):
+            p = [[(-2.+2.**-48)*scale, b*scale, 0.]]
+            lanes.append((linear, [(0, "right", 2*scale, -b*scale, 0., p)], .5, .5))
+            reverse = [(1, "left", -2*scale, -b*scale, 0., [[-p[0][0], b*scale, 0.]])]
+            lanes.append(([(0, "left", 1., 0., -8., 8.)], reverse, .5, .5))
+    lanes.append((linear, [(0, "left", 0., 0., 1., [[1., 0., 0.]])], .5, .5))
+    *signed, clean = solve_cone_reachability_batch([0., .0625, .125], lanes, backend=backend)
+    for result in signed:
+        assert result.status == "Ok" and result.escalated == (backend != "cpu")
+        np.testing.assert_array_equal(result.x, [.5]*3)
+    assert clean.status == "Ok" and not clean.escalated
+    np.testing.assert_array_equal(clean.x, [.5, .625, .5])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_constant_norm_successor(backend):
+    for a in (2.**-54, 2.**-25):
+        for at, b in (("left", -a), ("right", -a/2)):
+            for sign in (-1., 1.):
+                r = solve_cone_reachability(
+                    NODES[:3], [(1, "left", 1., 0., -8., 8.)],
+                    [(0, at, a, b, 1., [[0., 0., sign]])], .25, .25, backend=backend,
+                )
+                assert r.status == "Ok" and r.reachable[1] == [0., .5]
+                np.testing.assert_array_equal(r.x, [.25, .5, .25])
+                assert r.seconds == pytest.approx(2/(.5+np.sqrt(.5)), rel=1e-15)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_repeated_cone_backward_bound(backend):
+    p = [[.998046875, 0., 524288.]] * 4
+    r = solve_cone_reachability(
+        [0., .0625, .125], [(0, "left", 1., 0., -8., 8.)],
+        [(1, "left", -2., 0., 1048576., p)], .5, .5, backend=backend,
+    )
+    assert r.status == "Ok" and r.controllable[1] == [0., .5]
+    np.testing.assert_array_equal(r.x, [.5]*3)
+    assert r.seconds == pytest.approx(.125/np.sqrt(.5), rel=1e-15)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_cancelled_domain_and_linear_bounds(backend):
+    for b, r, e in ((5., 3., 50), (13., 5., 20)):
+        k = -r/b
+        a = (r+2.**-e)/k
+        c = (2.-np.sqrt(1.-k*k)-.5*2.**-e)/k
+        args = (NODES[:3], [(0, "left", 1., 0., -1., 1.)],
+                [(1, "left", r, 0., 2., [[b, a+b, c], [0., 0., 1.]])], .25, (0., 10.))
+        result = solve_cone_reachability(*args, backend=backend)
+        assert result.status == "Ok"
+        np.testing.assert_array_equal(result.x, solve_cone_reachability(*args).x)
+    linear = [(0, "left", .3*2.**-50, 1/3, -10., .1+.5*2.**-50),
+              (1, "left", 1., 0., -5., 5.)]
+    result = solve_cone_reachability([0., .15, .65], linear, [], .3, (0., 5.), backend=backend)
+    assert result.status == "Ok"
+    np.testing.assert_array_equal(result.x, [.3, .8166666666666667, 5.])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("power,tail,slack,slope,backward", [
+    (32, 16, .5, 2.**-22, False),
+    (19, 10, 1., 2.**-6, False),
+    (19, 10, 1., 2.-2.**-8, True),
+])
+def test_nonparallel_small_root(backend, power, tail, slack, slope, backward):
+    i = int(backward)
+    nodes = NODES[:3] if not backward else [0., .0625, .125]
+    p = [[slope, 0., 2.**power], [0., 0., 2.**tail]]
+    args = (nodes, [(1-i, "left", 1., 0., -8., 8.)],
+            [(i, "left", -2.*i, 0., 2.**power+slack, p)], .5, .5)
+    result = solve_cone_reachability(*args, backend=backend)
+    bounds = result.controllable if backward else result.reachable
+    assert result.status == "Ok" and bounds[1][1] >= result.x[1] > .5
+    assert result.x[1] >= np.nextafter(bounds[1][1], 0.)
+    np.testing.assert_array_equal(result.x, solve_cone_reachability(*args).x)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_small_variable_norm(backend):
+    for a in (2.**-25, 2.**-54):
+        p = [[0., 0., 1.], [a/2, a/2, 0.]]
+        args = (NODES[:3], [(1, "left", 1., 0., -8., 8.)],
+                [(0, "left", a, -a, 1., p)], .25, .25)
+        r = solve_cone_reachability(*args, backend=backend)
+        assert r.status == "Ok" and .49 < r.x[1] <= r.reachable[1][1] <= .5
+        assert r.x[1] >= np.nextafter(r.reachable[1][1], 0.)
+        np.testing.assert_array_equal(r.x, solve_cone_reachability(*args).x)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_linear_near_stop(backend):
+    a = 2.**-9
+    linear = [(0, "left", a, 3.+a-3*2.**-22, -8., 1.125-2.**-22),
+              (1, "left", 1., 0., -8., 8.)]
+    r = solve_cone_reachability(NODES[:3], linear, [], .375, 2.**-30, backend=backend)
+    assert r.status == "Ok" and r.x[1] == 2.**-16
+    assert r.seconds == pytest.approx(1/(np.sqrt(.375)+2.**-8)+1/(2.**-8+2.**-15), rel=1e-14)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_projected_nonzero_slope(backend):
+    k, e = -8/17, 2.**-40
+    p = [[17., 17+(8+e)/k, (2-np.sqrt(1-k*k)-e/2)/k], [0., 0., 1.], [0., e/2, 0.]]
+    args = (NODES[:3], [(0, "left", 1., 0., -1., 1.)],
+            [(1, "left", 8., 0., 2., p)], .25, (0., 10.))
+    r = solve_cone_reachability(*args, backend=backend)
+    assert r.status == "Ok" and r.controllable[1][1] == r.x[1] > .49
+    np.testing.assert_array_equal(r.x, solve_cone_reachability(*args).x)
