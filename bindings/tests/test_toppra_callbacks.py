@@ -141,9 +141,11 @@ def test_reject_tensor_callbacks(framework, base):
 
         array = jnp.asarray
 
+    bounds = array([[0.0, 1.0]])
+
     class Override(base):
         def compute_constraint_params(self, path, gridpoints):
-            return (None,) * 6 + (array([[0.0, 1.0]]),)
+            return (None,) * 6 + (bounds,)
 
     row = Override([2])
     tensor_path = ta.PiecewisePolynomialPath(
@@ -154,10 +156,18 @@ def test_reject_tensor_callbacks(framework, base):
             NotImplementedError, match="canonical callbacks require host geometry"
         ):
             cp.retime(tensor_path, [row], gridpoints=GRID, mu=mu)
-    with pytest.raises(
-        NotImplementedError, match="canonical callbacks must return host arrays"
-    ):
-        cp.retime(PATH, [row], gridpoints=GRID)
+    cases = [bounds, [0.0, array(0.2)], ([array(0.0), 0.2],)]
+    if framework == "torch":
+
+        class TensorSubclass(torch.Tensor):
+            pass
+
+        cases.append(bounds.as_subclass(TensorSubclass))
+    for bounds in cases:
+        with pytest.raises(
+            NotImplementedError, match="canonical callbacks must return host arrays"
+        ):
+            cp.retime(PATH, [row], gridpoints=GRID)
 
 
 @pytest.mark.parametrize("mu", [0.0, 0.01])
@@ -200,3 +210,114 @@ def test_exported_interpolation_on_curved_path(base, args):
     stages = np.array(_node_rows(path, [row], grid))
     np.testing.assert_array_equal(stages[0, :, 0], [1, -1, 2.5, -2.5])
     np.testing.assert_array_equal(stages[1, :, 0], [1.5, -1.5, 6, -6])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("algorithm", [ta.algorithm.TOPPRA, ta.algorithm.TOPPRAsd])
+def test_bound_donor_and_forwarded_interpolation(algorithm, backend):
+    class Forward(c.LinearConstraint):
+        def compute_constraint_params(self, path, gridpoints):
+            return super().compute_constraint_params(path, gridpoints)
+
+    receiver = c.JointAccelerationConstraint([2.0], 0)
+    donor = c.JointAccelerationConstraint([0.2], 0)
+    receiver.compute_constraint_params = donor.compute_constraint_params
+    forwarded = Forward(
+        [1.0],
+        [0.0],
+        [0.0],
+        [[1.0], [-1.0]],
+        [[2.0, 2.0], [0.5, 2.0], [2.0, 2.0]],
+        discretization_scheme=1,
+    )
+    tol = 2e-6 if backend == "cuda32" else 1e-12
+    for row, peak in ((receiver, 0.2), (forwarded, 0.5)):
+        solver = algorithm([row], PATH, GRID, backend=backend)
+        if algorithm is ta.algorithm.TOPPRAsd:
+            solver.set_desired_duration(0.5)
+        u, sd, _ = solver.compute_parameterization(0, 0)
+        assert solver.problem_data.return_code == ta.ParameterizationReturnCode.Ok
+        np.testing.assert_allclose(u, [peak, -peak], atol=tol, rtol=0)
+        np.testing.assert_allclose(sd**2, [0, peak, 0], atol=tol, rtol=0)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(
+    "base", [c.JointVelocityConstraint, c.JointVelocityConstraintVarying]
+)
+@pytest.mark.parametrize(
+    "slope,limits,expected",
+    [
+        ([1.0, 1.0], [[1.0, 2.0], [0.0, 0.5]], [1.0, 0.25]),
+        ([-1.0], [[0.5, 2.0]], [np.inf, -np.inf]),
+    ],
+)
+def test_empty_velocity_intervals(backend, base, slope, limits, expected):
+    class Passthrough(base):
+        def compute_constraint_params(self, path, gridpoints):
+            return super().compute_constraint_params(path, gridpoints)
+
+    path = ta.SplineInterpolator(GRID, GRID[:, None] * slope)
+    row = Passthrough(limits if base is c.JointVelocityConstraint else lambda s: limits)
+    bounds = row.compute_constraint_params(path, GRID)[-1]
+    np.testing.assert_array_equal(bounds, np.tile(expected, (len(GRID), 1)))
+    rows = [row, c.JointAccelerationConstraint(np.ones(len(slope)))]
+    for mu in (0.0, 0.01):
+        result = cp.retime(path, rows, gridpoints=GRID, mu=mu, backend=backend)
+        assert result.status == "Infeasible"
+    for algorithm in (ta.algorithm.TOPPRA, ta.algorithm.TOPPRAsd):
+        solver = algorithm(rows, path, GRID, backend=backend)
+        if algorithm is ta.algorithm.TOPPRAsd:
+            solver.set_desired_duration(1.0)
+        assert solver.compute_trajectory() is None
+        assert (
+            solver.problem_data.return_code
+            == ta.ParameterizationReturnCode.FailUncontrollable
+        )
+        np.testing.assert_array_equal(
+            solver.compute_feasible_sets(), np.full((3, 2), np.nan)
+        )
+
+
+@pytest.mark.parametrize("key", ["ubound", "xbound"])
+@pytest.mark.parametrize("mu", [0.0, 0.01])
+def test_empty_and_invalid_interior_bounds(key, mu):
+    bounds = np.tile([-1.0, 1.0], (len(GRID), 1))
+    rows = [c.LinearConstraint(**{key: bounds}), c.JointAccelerationConstraint([2])]
+    for value in ([1.0, 0.25], [np.inf, np.inf], [-np.inf, -np.inf]):
+        bounds[1] = value
+        assert cp.retime(PATH, rows, gridpoints=GRID, mu=mu).status == "Infeasible"
+    bounds[1] = [np.nan, 0.25]
+    assert cp.retime(PATH, rows, gridpoints=GRID, mu=mu).status == "InvalidInput"
+
+
+def test_varying_velocity_uses_path_domain():
+    grid = GRID + 2
+    path = ta.SplineInterpolator(grid, grid[:, None])
+    calls = []
+
+    def limits(s):
+        calls.append(s)
+        if not 2 <= s <= 3:
+            raise ValueError("outside path")
+        return [1.0]
+
+    row = c.JointVelocityConstraintVarying(limits)
+    assert not calls
+    result = cp.retime(path, [row, c.JointAccelerationConstraint([2])], gridpoints=grid)
+    assert result.status == "Ok"
+    np.testing.assert_allclose(result.profile.x, [0, 1, 0])
+    assert row.get_dof() == 1
+    np.testing.assert_array_equal(calls, grid)
+    assert c.JointVelocityConstraintVarying(limits).get_dof() is None
+    assert c.JointVelocityConstraintVarying(lambda s: [1.0]).get_dof() == 1
+
+
+def test_variadic_scaling():
+    class Variadic(c.LinearConstraint):
+        def compute_constraint_params(self, path, gridpoints, *scaling):
+            assert not scaling
+            return (None,) * 5 + ([-0.2, 0.2], None)
+
+    result = cp.retime(PATH, [Variadic()], gridpoints=GRID)
+    np.testing.assert_allclose(result.profile.x, [0, 0.2, 0])

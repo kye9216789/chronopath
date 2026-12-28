@@ -49,7 +49,8 @@ def _canonical_params(callback, path, grid):
     if scaling is not None and scaling.default is scaling.empty:
         if scaling.kind is scaling.POSITIONAL_ONLY:
             return callback(path, grid, -1)
-        return callback(path, grid, scaling=-1)
+        if scaling.kind in (scaling.POSITIONAL_OR_KEYWORD, scaling.KEYWORD_ONLY):
+            return callback(path, grid, scaling=-1)
     return callback(path, grid)
 
 
