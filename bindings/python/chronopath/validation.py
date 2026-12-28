@@ -2,14 +2,15 @@
 
 from dataclasses import dataclass
 from fractions import Fraction
-from math import inf, isfinite, nextafter, ulp
+from math import inf, isfinite, nextafter
 
 import numpy as np
 
-from . import _native, clock
+from . import _native
+from .clock import _stage_data
 from .grid import _mesh
-from .paths import PiecewisePolynomial
-from .retime import Profile, _host
+from .paths import PiecewisePolynomial, _namespace
+from .retime import Profile, _host, _path_reference
 
 
 @dataclass(frozen=True)
@@ -77,20 +78,25 @@ class RefinementResult:
         return self.history[-1].budget if self.history else None
 
 
-def _rounding_interval(value):
-    center = Fraction(float(value))
+def _rounding_interval(value, dtype):
+    value = float(value)
+    center = Fraction(value)
     lower, upper = nextafter(value, -inf), nextafter(value, inf)
-    left = value - lower if isfinite(lower) else ulp(value)
-    right = upper - value if isfinite(upper) else ulp(value)
+    if dtype == np.float32:
+        lower, upper = map(
+            float, np.nextafter(np.float32(value), np.array([-inf, inf], np.float32))
+        )
+    left = value - lower if isfinite(lower) else upper - value
+    right = upper - value if isfinite(upper) else value - lower
     return center - Fraction(left) / 2, center + Fraction(right) / 2
 
 
-def _consistent_exports(s, x, u):
+def _consistent_exports(spans, x, u, x_dtype, u_dtype):
+    if np.array_equal(u, (np.diff(x) / spans).astype(u_dtype)):
+        return True
     lo = hi = Fraction(x[0])
-    for i, (span, accel) in enumerate(zip(2 * np.diff(s), u)):
-        if not np.isfinite(span):
-            return False
-        a, b = _rounding_interval(float(accel))
+    for i, (span, accel) in enumerate(zip(spans, u)):
+        a, b = _rounding_interval(accel, u_dtype)
         lo += a * Fraction(span)
         hi += b * Fraction(span)
         if i + 2 == len(x) or x[i + 1] == 0:
@@ -98,11 +104,334 @@ def _consistent_exports(s, x, u):
                 return False
             lo = hi = Fraction(x[i + 1])
         else:
-            left, right = _rounding_interval(x[i + 1])
+            left, right = _rounding_interval(x[i + 1], x_dtype)
             lo, hi = max(lo, left), min(hi, right)
             if lo >= hi:
                 return False
     return True
+
+
+def _device_acceleration(s, x, u, total):
+    nodes = s.astype(np.float32)
+    lower = (s + np.nextafter(nodes, -inf).astype(float)) / 2
+    upper = (s + np.nextafter(nodes, inf).astype(float)) / 2
+    narrow = (2 * (lower[1:] - upper[:-1])).astype(np.float32)
+    wide = (2 * (upper[1:] - lower[:-1])).astype(np.float32)
+    delta = np.diff(x.astype(np.float32))
+    moving = delta != 0
+    if (u[~moving] != 0).any():
+        return False
+    resolved = moving & (narrow > 0) & np.isfinite(wide)
+    direct = (np.diff(x) / (2 * np.diff(s))).astype(np.float32)
+    a = delta[resolved] / narrow[resolved]
+    b = delta[resolved] / wide[resolved]
+    speed = np.sqrt(x)
+    implied_dt = np.diff(speed)[resolved] / u[resolved]
+    dt = np.diff(s) / ((speed[:-1] + speed[1:]) * 0.5)
+    return (
+        (np.abs(implied_dt - dt[resolved]) <= _clock_tolerance(total, len(s))).all()
+        and np.array_equal(u[~resolved], direct[~resolved])
+        and np.isfinite(a).all()
+        and (np.minimum(a, b) <= u[resolved]).all()
+        and (u[resolved] <= np.maximum(a, b)).all()
+    )
+
+
+def _clock_tolerance(total, nodes):
+    return 2 * nodes * float(np.finfo(np.float32).eps) * total
+
+
+def _check_clock(s, x, total, value, single):
+    speed = np.sqrt(x)
+    dt = np.diff(s) / ((speed[:-1] + speed[1:]) * 0.5)
+    ends = np.cumsum(dt)
+    if (
+        not np.isfinite(ends).all()
+        or not (dt > 0).all()
+        or not (np.diff(ends) > 0).all()
+    ):
+        raise ValueError("invalid stage duration")
+    valid = total == ends[-1]
+    if single:
+        valid = abs(total - ends[-1]) <= _clock_tolerance(ends[-1], len(s))
+    xp = _namespace(value.s)
+    if xp is np and (
+        _host(value.s).dtype != np.float32 or not (single or hasattr(value, "times"))
+    ):
+        prefix = ends
+        v = speed
+    else:
+        grid = value.s
+        v = xp.sqrt(value.x if hasattr(value, "x") else value.packed[: len(s)])
+        durations = (grid[1:] - grid[:-1]) / ((v[:-1] + v[1:]) * 0.5)
+        prefix = _host(xp.cumsum(durations, -1))
+        if xp.__name__ == "jax.numpy" and not single:
+            valid |= total == prefix[-1]
+    if hasattr(value, "times"):
+        times = _host(value.times)
+        if (
+            times.shape != s.shape
+            or times[0] != 0
+            or times[-1] != total
+            or not (times[1:] > times[:-1]).all()
+            or not np.array_equal(times[1:-1], prefix[:-1])
+        ):
+            raise ValueError("inconsistent packed trajectory timing")
+    if not valid:
+        raise ValueError("inconsistent packed profile timing")
+    times = np.r_[0.0, prefix[:-1].astype(float), total]
+    if not (np.diff(times) > 0).all():
+        raise ValueError("invalid stage duration")
+    return _host(v).astype(float), times, prefix.dtype == np.float32
+
+
+def _outward(value, direction):
+    rounded = float(value)
+    if (direction > 0 and rounded < value) or (direction < 0 and rounded > value):
+        return nextafter(rounded, direction)
+    return rounded
+
+
+def _clock_errors(origin, speed, rate, elapsed, dtype):
+    """Propagate round-to-nearest errors at the same representable offset.
+
+    Bound each operation by unit roundoff times its input magnitude plus
+    the smallest normal, using rational arithmetic throughout. Keep the
+    displacement error separate for checking the final addition's bin.
+    """
+    info = np.finfo(dtype)
+    unit = Fraction(float(info.eps)) / 2
+    tiny = Fraction(float(info.tiny))
+
+    def rounded(magnitude, error=0):
+        if magnitude + error > float(info.max):
+            raise OverflowError
+        return error + unit * (magnitude + error) + tiny
+
+    change = rate * elapsed
+    dw = rounded(max(speed, abs(speed + change)), rounded(abs(change)))
+    half_error = tiny if abs(rate) < 2 * tiny else 0
+    product = rounded(abs(change) / 2, half_error * elapsed)
+    mean = rounded(max(speed, speed + change / 2), product)
+    if rate < 0 and speed + change / 2 < mean:
+        return None
+    peak = min(elapsed, speed / -rate) if rate < 0 else elapsed
+    distance = (speed + rate * peak / 2) * peak
+    displacement = rounded(distance, mean * elapsed)
+    ds = rounded(abs(origin) + distance, displacement)
+    if rate >= 0:
+        intermediates = rate / 2, change / 2, speed + change / 2, distance
+        if all(float(dtype(float(x))) == x for x in intermediates):
+            displacement = 0
+    return distance + displacement, ds, dw
+
+
+def _execution_bounds(grid, start, stop, rate, times, dtype, final):
+    """Enclose position and the error in w² - 2u(s - s0) for a whole stage.
+
+    The forward displacement is nonnegative once the rounded mean speed
+    is bounded below by zero. At a terminal stop, the reverse displacement
+    must stay inside this same stage, or the proof is withheld. The terminal
+    time itself uses the knot directly, so forward offsets exclude it.
+    """
+    left, knot = map(Fraction, grid)
+    dt = Fraction(times[1]) - Fraction(times[0])
+    last = times[1] if dtype == np.float32 else nextafter(times[1], times[0])
+    if final and dtype == np.float32 and float(dtype(times[1])) == times[1]:
+        last = np.nextafter(dtype(times[1]), dtype(times[0]))
+    elapsed = Fraction(float(dtype(last) - dtype(times[0])))
+    errors = _clock_errors(left, start, rate, elapsed, dtype)
+    if errors is None:
+        return None
+    distance, ds, dw = errors
+    end = start + rate * elapsed
+    maximum = max(start, abs(end), stop)
+    rounded_end = dtype(float(start)) + dtype(float(rate)) * dtype(float(elapsed))
+    if rate < 0 and min(end, float(rounded_end)) <= dw:
+        if final:
+            if stop:
+                return None
+            info = np.finfo(dtype)
+            time_error = Fraction(float(info.eps)) * dt + Fraction(float(info.tiny))
+            earliest = (start - dw) / -rate
+            reverse = max(0, dt - earliest + 2 * time_error)
+            _, back_s, back_w = _clock_errors(knot, stop, -rate, reverse, dtype)
+            if knot + rate * reverse**2 / 2 - back_s < left:
+                return None
+            ds, dw = max(ds, back_s), max(dw, back_w)
+            maximum = max(maximum, -rate * reverse)
+        elif end < 0 or rounded_end < 0:
+            return None
+    error = 2 * abs(rate) * ds + (2 * maximum + dw) * dw
+    reached = left + distance
+    if reached > float(np.finfo(dtype).max):
+        return None
+    right = dtype(float(reached))
+    if float(right) < reached:
+        _, midpoint = _rounding_interval(right, dtype)
+        if reached >= midpoint:
+            right = np.nextafter(right, dtype(inf))
+    if -np.finfo(dtype).tiny < right < 0:
+        right = 0
+    origins = start**2, stop**2 - 2 * rate * (knot - left)
+    return max(float(right), grid[1]), min(origins) - error, max(origins) + error
+
+
+def _at_rest(poly, limits, left, right, rate):
+    """Bound acceleration at zero speed by the cubic tangent's Bernstein hull."""
+    if poly is None:
+        return False
+    if "vlim" in limits:
+        lo, hi = limits["vlim"].T
+        if (lo > 0).any() or (hi < 0).any():
+            return False
+    if "alim" not in limits:
+        return True
+    knots, coefficients = poly
+    for i, row in enumerate(coefficients):
+        if knots[i] > right or knots[i + 1] <= left:
+            continue
+        a = Fraction(max(left, knots[i])) - Fraction(knots[i])
+        b = Fraction(min(right, knots[i + 1])) - Fraction(knots[i])
+        for coeff, (lo, hi) in zip(row, limits["alim"]):
+            for t, h in ((a, b - a), (b, a - b)):
+                tangent, curvature = _segment_jets(coeff, t)
+                for value in (tangent, tangent + h * curvature / 3):
+                    if not float(lo) <= rate * value <= float(hi):
+                        return False
+    return True
+
+
+def _clock_stage(model, poly, limits, left, rate, execution, need_lower, depth):
+    if execution is None:
+        return False
+    right, lower, upper = execution
+    if right > model[0][-1] or not isfinite(2 * (right - left)):
+        return False
+    delta = 2 * rate * (Fraction(right) - Fraction(left))
+    for origin, direction in ((upper, inf), (lower, -inf)):
+        if direction < 0 and not need_lower:
+            continue
+        endpoint = origin + delta
+        if direction < 0 and min(origin, endpoint) <= 0:
+            return _at_rest(poly, limits, left, right, rate)
+        states = (origin, max(0, endpoint))
+        if max(states) > np.finfo(float).max:
+            return False
+        bounds = [_outward(state, direction) for state in states]
+        if not any(bounds):
+            return False
+        checks = _native.check_stages(
+            model, [left, right], bounds, [float(rate)], depth
+        )
+        if any(verdict != "proven" for _, verdict, _ in checks):
+            return False
+    return True
+
+
+def _clock_proof(poly, limits, clock, s, x, u, model, depth):
+    v, times, single = clock
+    dtype = np.float32 if single else np.float64
+    tiny = float(np.finfo(dtype).tiny)
+    if any(0 < abs(knot) < tiny for knots in (s, model[0]) for knot in knots):
+        return np.zeros(len(u), dtype=bool)
+    curved = poly is not None and np.any(poly[1][:, :, 1:])
+    constant = poly is not None and not curved and not np.any(np.diff(poly[1], axis=0))
+    bounds = limits.get("vlim")
+    need_lower = (
+        (bounds is not None and ((bounds[:, 0] > 0) | (bounds[:, 1] < 0)).any())
+        or ("alim" in limits and (curved or poly is None))
+        or "tau_lim" in limits
+    )
+    safe = np.empty(len(u), dtype=bool)
+    for i, rate in enumerate(u):
+        start, stop = Fraction(v[i]), Fraction(v[i + 1])
+        rate = Fraction(rate)
+        if not constant and (poly is None or single):
+            dt = Fraction(times[i + 1]) - Fraction(times[i])
+            end = start + rate * dt
+            safe[i] = (
+                start**2 == Fraction(x[i])
+                and end == stop
+                and end**2 == Fraction(x[i + 1])
+                and (start + end) * dt == 2 * (Fraction(s[i + 1]) - Fraction(s[i]))
+            )
+            if not safe[i]:
+                continue
+        try:
+            grid = s[i : i + 2]
+            execution = _execution_bounds(
+                grid, start, stop, rate, times[i : i + 2], dtype, i == len(u) - 1
+            )
+            if constant:
+                safe[i] = execution is not None and execution[0] <= model[0][-1]
+                continue
+            safe[i] = _clock_stage(
+                model, poly, limits, grid[0], rate, execution, need_lower, depth
+            )
+        except OverflowError:
+            safe[i] = False
+    if not constant:
+        return safe
+    return safe & _constant_speed_proof(poly, limits, v, times, u, single)
+
+
+def _fused_bound(speed, rate, start, stop, dtype):
+    """Round the fused speed outward in the direction of the speed change."""
+    elapsed = Fraction(float(dtype(stop) - dtype(start)))
+    exact = Fraction(speed) + Fraction(rate) * elapsed
+    direction = inf if rate >= 0 else -inf
+    if dtype == np.float64:
+        return _outward(exact, direction)
+    rounded = dtype(float(exact))
+    if (rate >= 0 and float(rounded) < exact) or (rate < 0 and float(rounded) > exact):
+        rounded = np.nextafter(rounded, dtype(direction))
+    return float(rounded)
+
+
+def _constant_speed_proof(poly, limits, v, times, u, single):
+    dtype = np.float32 if single else np.float64
+    last = times[1:] if single else np.nextafter(times[1:], times[:-1])
+    dt = last - times[:-1]
+    end = v[:-1] + u * dt
+    if single:
+        rounded = v[:-1].astype(np.float32) + u.astype(np.float32) * dt.astype(
+            np.float32
+        )
+        end = np.where(u >= 0, np.maximum(end, rounded), np.minimum(end, rounded))
+    low = np.minimum(v[:-1], end)
+    high = np.maximum(v[:-1], end)
+    if u[-1] < 0 and end[-1] <= 0:
+        low[-1] = 0
+        width = times[-1] - times[-2]
+        reverse = v[-1] - u[-1] * width
+        if single:
+            reverse = max(
+                reverse, np.float32(v[-1]) - np.float32(u[-1]) * np.float32(width)
+            )
+        high[-1] = max(high[-1], reverse)
+    safe = (low >= 0) & np.isfinite(high)
+    if "vlim" in limits:
+        minimum, maximum = 0, inf
+        for slope, (lo, hi) in zip(poly[1][0, :, 0], limits["vlim"]):
+            if slope == 0:
+                continue
+            a = Fraction(float(lo)) / Fraction(slope)
+            b = Fraction(float(hi)) / Fraction(slope)
+            minimum, maximum = max(minimum, min(a, b)), min(maximum, max(a, b))
+        for i in np.flatnonzero(safe):
+            width = Fraction(last[i]) - Fraction(times[i])
+            exact = Fraction(v[i]) + Fraction(u[i]) * width
+            speeds = [Fraction(low[i]), Fraction(high[i]), Fraction(v[i + 1])]
+            fused = _fused_bound(v[i], u[i], times[i], last[i], dtype)
+            if i == len(u) - 1 and u[i] < 0 and min(exact, end[i], fused) <= 0:
+                speeds.append(_fused_bound(v[-1], -u[i], times[i], times[-1], dtype))
+                full = Fraction(times[-1]) - Fraction(times[-2])
+                speeds.extend((0, Fraction(v[-1]) - Fraction(u[i]) * full))
+            else:
+                speeds.extend((exact, fused))
+            safe[i] = minimum <= min(speeds) and max(speeds) <= maximum
+    return safe
 
 
 def _profile(value):
@@ -113,25 +442,30 @@ def _profile(value):
     if isinstance(value, ParametrizeSpline):
         raise ValueError("verification requires constant acceleration")
     u = None
-    packed = False
+    total = None
     if isinstance(value, ParametrizeConstAccel):
         s = value.s
         p = _host(value.packed)
+        if p.shape not in ((len(s),), (2 * len(s),)):
+            raise ValueError("expected a single packed trajectory")
         x = p[: len(s)]
         if len(p) == 2 * len(s):
-            packed = True
+            total = p[-1]
             u = p[len(s) : -1]
     elif hasattr(value, "s") and hasattr(value, "x"):
         s, x = value.s, value.x
         u = getattr(value, "u", None)
+        total = getattr(value, "T", None)
     elif isinstance(value, tuple) and len(value) == 2:
         s, x = value
     else:
         raise ValueError(
             "expected a trajectory, profile or (gridpoints, squared speeds)"
         )
-    s = _mesh(_host(s))
-    x = np.asarray(_host(x), dtype=float)
+    source = _host(s)
+    s = _mesh(source)
+    raw_x = _host(x)
+    x = np.asarray(raw_x, dtype=float)
     if (
         x.shape != s.shape
         or not np.isfinite(x).all()
@@ -141,28 +475,57 @@ def _profile(value):
         raise ValueError(
             "expected finite nonnegative squared speeds and no adjacent stops"
         )
-    expected = np.diff(x) / (2 * np.diff(s))
-    if packed:
-        speed = np.sqrt(x)
-        dt = np.diff(s) / ((speed[:-1] + speed[1:]) * 0.5)
-        prefix = clock.evaluate(value.s, value.packed, value.s[:1] * 0).prefix
-        if p[-1] != np.cumsum(dt)[-1] or not np.array_equal(
-            _host(value.times), _host(prefix)
-        ):
+    with np.errstate(over="ignore"):
+        spans = 2 * np.diff(s)
+    if not np.isfinite(spans).all():
+        raise ValueError("nonfinite doubled span")
+    if isinstance(value, ParametrizeConstAccel) and u is None:
+        xp = _namespace(value.s)
+        ok, speed, prefix, rates = _stage_data(xp, value.s, value.packed)
+        times = _host(prefix)
+        if not bool(ok) or not np.array_equal(times, _host(value.times)):
             raise ValueError("inconsistent packed trajectory timing")
-        if not np.isfinite(u).all() or (
-            not np.array_equal(u, expected) and not _consistent_exports(s, x, u)
-        ):
-            raise ValueError("inconsistent packed path acceleration")
-    elif u is not None:
-        u = np.asarray(_host(u), dtype=float)
-        if (
-            u.shape != expected.shape
-            or not np.isfinite(u).all()
-            or not np.allclose(u, expected, rtol=1e-12, atol=0)
-        ):
-            raise ValueError("inconsistent path acceleration")
-    return s, x, u
+        clock = _host(speed).astype(float), times.astype(float), times.dtype == np.float32
+        return s, x, _host(rates).astype(float), clock
+    if isinstance(value, Profile) and (u is None or total is None):
+        raise ValueError("missing profile acceleration or timing")
+    if total is not None:
+        total = _host(total)
+        if total.shape != () or not np.isfinite(total) or total <= 0:
+            raise ValueError("invalid packed profile timing")
+        total = float(total)
+    single = False
+    clock = None
+    if u is not None:
+        raw = _host(u)
+        u = np.asarray(raw, dtype=float)
+        if u.shape != spans.shape or not np.isfinite(u).all():
+            raise ValueError("invalid packed path acceleration")
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            single = (
+                total is not None
+                and total == float(np.float32(total))
+                and np.array_equal(x, x.astype(np.float32))
+                and np.array_equal(u, u.astype(np.float32))
+            )
+            x_dtype = np.float32 if raw_x.dtype == np.float32 else np.float64
+            u_dtype = np.float32 if raw.dtype == np.float32 else np.float64
+            consistent = _consistent_exports(spans, x, u, x_dtype, u_dtype)
+            if single and np.any((np.diff(x) == 0) & (u != 0)):
+                consistent = False
+            elif not consistent and single:
+                if source.dtype == np.float32:
+                    consistent = _device_acceleration(s, x, u, total)
+                else:
+                    consistent = np.array_equal(
+                        u, (np.diff(x) / spans).astype(np.float32)
+                    )
+    if total is not None:
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            clock = _check_clock(s, x, total, value, single)
+    if u is not None and not consistent:
+        raise ValueError("inconsistent packed path acceleration")
+    return s, x, u, clock
 
 
 def _polynomial(path):
@@ -200,8 +563,8 @@ def _polynomial(path):
 def _constraints(values):
     from .toppra.constraint import (
         JointAccelerationConstraint,
-        JointVelocityConstraint,
         JointTorqueConstraint,
+        JointVelocityConstraint,
         JointVelocityConstraintVarying,
     )
 
@@ -295,13 +658,19 @@ def _exact_jets(poly, point, axis):
     knots, coefficients = poly
     segment = np.searchsorted(knots[1:-1], point, side="right")
     t = Fraction(point) - Fraction(knots[segment])
-    a, b, c, d = map(Fraction, coefficients[segment, axis])
+    return _segment_jets(coefficients[segment, axis], t)
+
+
+def _segment_jets(coeff, t):
+    a, b, c, d = map(Fraction, coeff)
     tangent = a + t * (2 * b + t * (3 * c + t * 4 * d))
     curvature = 2 * b + t * (6 * c + t * 12 * d)
     return tangent, curvature
 
 
 def _sample(path, poly, s, x, u, limits, samples):
+    from .toppra.constraint import _like
+
     if (
         poly is not None
         and isinstance(path, PiecewisePolynomial)
@@ -310,9 +679,21 @@ def _sample(path, poly, s, x, u, limits, samples):
         path = PiecewisePolynomial(
             poly[0], _host(path.c).astype(float, copy=False), axis=path.axis
         )
-    z = np.linspace(s[:-1], s[1:], samples + 2, axis=1)
-    z[:-1] = np.minimum(z[:-1], np.nextafter(s[1:-1], s[:-2])[:, None])
-    fraction = (z - s[:-1, None]) / np.diff(s)[:, None]
+    ref = _path_reference(path, s)
+    if ref is s and hasattr(path, "path_interval"):
+        start = path.path_interval[0]
+        if _namespace(start) is not np:
+            ref = start
+    if _namespace(ref) is not np:
+        nodes = _host(_like(s, ref))
+        if not (nodes[1:] > nodes[:-1]).all():
+            raise ValueError("grid collapsed in path precision")
+    else:
+        nodes = s
+    z = np.linspace(nodes[:-1], nodes[1:], samples + 2, axis=1)
+    z[:-1] = np.minimum(z[:-1], np.nextafter(nodes[1:-1], nodes[:-2])[:, None])
+    z = z.astype(float, copy=False)
+    fraction = np.clip((z - s[:-1, None]) / np.diff(s)[:, None], 0, 1)
     state = (1 - fraction) * x[:-1, None] + fraction * x[1:, None]
     grid = z.ravel()
     speed = np.sqrt(state.reshape(-1, 1))
@@ -320,8 +701,10 @@ def _sample(path, poly, s, x, u, limits, samples):
         :, None
     ]
 
+    query = _like(grid, ref) if _namespace(ref) is not np else grid
+
     def jet(order):
-        values = _host(path(grid, order))
+        values = _host(path(query, order))
         if isinstance(path, PiecewisePolynomial) or type(path).__module__.startswith(
             "scipy.interpolate"
         ):
@@ -349,6 +732,7 @@ def _sample(path, poly, s, x, u, limits, samples):
                 left, right = map(Fraction, s[stage : stage + 2])
                 start, end = map(Fraction, x[stage : stage + 2])
                 ratio = (Fraction(grid[i]) - left) / (right - left)
+                ratio = min(max(ratio, Fraction(0)), Fraction(1))
                 squared_speed = start + ratio * (end - start)
                 if poly is not None:
                     slope, bend = _exact_jets(poly, grid[i], j)
@@ -388,7 +772,7 @@ def _sample(path, poly, s, x, u, limits, samples):
         def normalized(points, order):
             if points is grid:
                 return jets[order]
-            return _host(path(points, order)).reshape(-1)
+            return _host(path(_like(points, query), order)).reshape(-1)
 
         a, b, bias, *_ = c._raw_params(normalized, grid)
         compare(a * accel + b * state.reshape(-1, 1) + bias, c.tau_lim)
@@ -409,6 +793,9 @@ def verify_between_nodes(
 ):
     """Check a trajectory, Profile or (s,x) pair, with samples interior points per stage.
 
+    Verification is offline for one profile. Interior times replay the native
+    scan. T uses serial FP64 or the JAX scan, with the native GPU audit bound
+    of 2 * nodes * eps32 relative for FP32 exports, including widened results.
     Certified remainders are absolute additive intervals broadcast to
     (stages,dof,2) under tangent and curvature. Optional coefficients are
     ascending local tangent powers (stages,dof,4), default zero. Curvature
@@ -416,6 +803,9 @@ def verify_between_nodes(
     For torque, effort encloses errors in a,b,c with shape (stages,dof,3,2)
     around effort_coefficients (stages,dof,3,3), ascending powers, default zero.
     The caller guarantees these intervals over each stage, including its one-sided limits.
+    Trajectory and profile clocks also require coverage of rounded positions and speeds.
+    A reachable switch is checked with the active acceleration. Uncovered
+    clock ranges leave the stage sampled.
     """
     if (
         method not in ("sample", "enclose")
@@ -427,7 +817,7 @@ def verify_between_nodes(
         or not 0 <= depth <= 12
     ):
         raise ValueError("expected sample or enclose, positive samples and depth 0..12")
-    s, x, u = _profile(traj_or_profile)
+    s, x, u, clock = _profile(traj_or_profile)
     limits = _constraints(constraints)
     poly = _polynomial(path)
     z, margin, dof = _sample(path, poly, s, x, u, limits, samples)
@@ -438,6 +828,20 @@ def verify_between_nodes(
             model, s.tolist(), x.tolist(), None if u is None else u.tolist(), depth
         ):
             evidence[i].append((v, w))
+    if model is not None and clock is not None:
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            safe = _clock_proof(
+                poly if remainders is None else None,
+                limits,
+                clock,
+                s,
+                x,
+                u,
+                model,
+                depth,
+            )
+        for i in np.flatnonzero(~safe):
+            evidence[i].append(("sampled", None))
     stages = []
     for i, checks in enumerate(evidence):
         j = margin[i].argmin()

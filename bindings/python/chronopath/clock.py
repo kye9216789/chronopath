@@ -100,6 +100,25 @@ def _valid_profiles(xp, s, profile):
     )
 
 
+def _stage_data(xp, s, profile):
+    k = s.shape[-1]
+    ok = _valid_profiles(xp, s, profile)
+    s = xp.where(ok[..., None], s, 0.0)
+    profile = xp.where(ok[..., None], profile, 0.0)
+    x = profile[..., :k]
+    x = xp.where(x > 0, x, 0.0)
+    v = _speeds(xp, x)
+    ds = s[..., 1:] - s[..., :-1]
+    speed = (v[..., :-1] + v[..., 1:]) * 0.5
+    dt = ds / xp.where(ok[..., None], speed, 1.0)
+    prefix = _prefix(xp, dt, profile)
+    if profile.shape[-1] == k:
+        u = (x[..., 1:] - x[..., :-1]) / xp.where(ok[..., None], ds, 1.0) * 0.5
+    else:
+        u = profile[..., k:-1]
+    return ok, v, prefix, u
+
+
 def evaluate(s, profile, t):
     """s[..., K], profile[..., K] = x or profile[..., 2K] = [x, u, T], t[..., Q] or scalar.
     Packed T defines the final knot. Packed u and T must be solver-consistent.
@@ -125,20 +144,7 @@ def evaluate(s, profile, t):
     batch = np.broadcast_shapes(s.shape[:-1], profile.shape[:-1], t.shape[:-1])
     s, profile, t = (xp.broadcast_to(a, batch + a.shape[-1:]) for a in (s, profile, t))
 
-    ok = _valid_profiles(xp, s, profile)
-    s = xp.where(ok[..., None], s, 0.0)
-    profile = xp.where(ok[..., None], profile, 0.0)
-    x = profile[..., :k]
-    x = xp.where(x > 0, x, 0.0)
-    v = _speeds(xp, x)
-    ds = s[..., 1:] - s[..., :-1]
-    speed = (v[..., :-1] + v[..., 1:]) * 0.5
-    dt = ds / xp.where(ok[..., None], speed, 1.0)
-    prefix = _prefix(xp, dt, profile)
-    if profile.shape[-1] == k:
-        u = (x[..., 1:] - x[..., :-1]) / xp.where(ok[..., None], ds, 1.0) * 0.5
-    else:
-        u = profile[..., k:-1]
+    ok, v, prefix, u = _stage_data(xp, s, profile)
     total = prefix[..., -1]
     valid = ok[..., None] & xp.isfinite(t) & (t >= 0) & (t <= total[..., None])
     t = xp.where(valid, t, 0.0)
@@ -152,7 +158,7 @@ def evaluate(s, profile, t):
     r = t - gather(prefix)
     a = gather(u)
     velocity = gather(v)
-    final_stop = (i == k - 2) & (r > 0) & (velocity + a * r <= 0)
+    final_stop = (i == k - 2) & (a < 0) & (r > 0) & (velocity + a * r <= 0)
     terminal = valid & ((t == total[..., None]) | final_stop)
     offset = xp.where(terminal, t - total[..., None], r)
     velocity = xp.where(terminal, v[..., -1:], velocity)
