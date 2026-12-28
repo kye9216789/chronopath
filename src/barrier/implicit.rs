@@ -135,8 +135,12 @@ impl Solved {
     }
 
     pub fn linearize(&self) -> Result<OwnedLinearization, Error> {
+        self.linearize_with_tolerance(Options::default().tolerance)
+    }
+
+    pub fn linearize_with_tolerance(&self, tolerance: f64) -> Result<OwnedLinearization, Error> {
         self.grid
-            .linearize_solution(self.solution.clone(), self.cost.as_ref(), || {
+            .linearize_solution(self.solution.clone(), self.cost.as_ref(), tolerance, || {
                 self.factor
                     .get_or_init(|| Equilibrated::new(&self.system))
                     .clone()
@@ -164,17 +168,29 @@ impl Grid {
     }
 
     pub fn linearize(&self, options: Options) -> Result<Linearization<'_>, Error> {
+        self.linearize_with_tolerance(options, Options::default().tolerance)
+    }
+
+    pub fn linearize_with_tolerance(
+        &self,
+        options: Options,
+        tolerance: f64,
+    ) -> Result<Linearization<'_>, Error> {
         let (solution, system) = self.solve_system(options)?;
-        self.linearize_solution(solution, None, || Equilibrated::new(&system))
+        self.linearize_solution(solution, None, tolerance, || Equilibrated::new(&system))
     }
 
     fn linearize_solution(
         &self,
         p: Solution,
         cost: Option<&QuadraticCost>,
+        tolerance: f64,
         factor: impl FnOnce() -> Result<Equilibrated, Failure>,
     ) -> Result<OwnedLinearization, Error> {
-        if p.scaled_residual > Options::default().tolerance && p.status == Status::Converged {
+        if !(0. < tolerance && tolerance < 1.) {
+            return Err(Failure::InvalidOptions.into());
+        }
+        if p.scaled_residual > tolerance && p.status == Status::Converged {
             return Err(Error::InsufficientAccuracy);
         }
         if p.status != Status::Converged {
@@ -277,7 +293,7 @@ fn guarded_sum(a: f64, b: f64) -> Option<f64> {
 const MAX_RELATIVE_SLACK_ERROR: f64 = 128. * f64::EPSILON;
 
 #[derive(Clone, Copy)]
-struct Compensated {
+pub(super) struct Compensated {
     hi: f64,
     lo: f64,
     error: f64,
@@ -292,7 +308,7 @@ impl Compensated {
         }
     }
 
-    fn sum(a: f64, b: f64) -> (f64, f64) {
+    pub(super) fn sum(a: f64, b: f64) -> (f64, f64) {
         let hi = a + b;
         let z = hi - a;
         (hi, (a - (hi - z)) + (b - z))
