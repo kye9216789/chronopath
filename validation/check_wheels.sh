@@ -169,7 +169,7 @@ assert has_cuda() == ('$backend' == 'cuda')"
         set -- --ignore="$root/bindings/tests/test_cuda.py"
     fi
     if [[ $name == jax ]]; then
-        local host_tests=("$root"/bindings/tests/test_{jax,cpu_endpoints,prepared}.py)
+        local host_tests=("$root"/bindings/tests/test_{jax,cpu_endpoints,prepared,validation}.py)
         JAX_PLATFORMS=cpu "$python" -I -m pytest -q -rs "${host_tests[@]}"
         for file in "${host_tests[@]}"; do set -- "$@" --ignore="$file"; done
     fi
@@ -191,10 +191,10 @@ else
         uv pip install --python "$jax_python" "jax[cuda12]==0.12.2"
     fi
     if [[ $torch_python ]]; then
-        check_install cuda torch "$torch_python" 13 'import torch; assert torch.cuda.is_available()' jax
+        check_install cuda torch "$torch_python" 13 'import torch; assert torch.cuda.is_available()' jax scipy
     fi
     if [[ $jax_python ]]; then
-        check_install cuda jax "$jax_python" 12 'import jax; assert jax.devices("gpu")' torch
+        check_install cuda jax "$jax_python" 12 'import jax; assert jax.devices("gpu")' torch scipy
     fi
 fi
 py="$d/cpu-dropin/bin/python"
