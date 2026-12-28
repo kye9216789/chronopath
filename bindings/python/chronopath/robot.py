@@ -79,7 +79,7 @@ class Link:
         if not np.array_equal(matrix, matrix.T):
             raise ValueError("expected symmetric inertia")
         if matrix.any() and (not mass or not _physical_inertia(matrix)):
-            raise ValueError("nonphysical principal moments of inertia")
+            raise ValueError("nonphysical principal moments of inertia in local frame")
         object.__setattr__(self, "mass", mass)
         object.__setattr__(self, "com", _array(self.com, (3,), "COM"))
         object.__setattr__(self, "inertia", matrix)
@@ -225,11 +225,12 @@ class RobotModel:
             _check(tensor, keys)
             com, R = _origin(inertial)
             links.append(
-                Link(
+                _inertial_link(
                     name,
                     _required(mass, "value"),
                     com,
-                    _tensor([float(_required(tensor, k)) for k in keys.split()], R),
+                    [float(_required(tensor, k)) for k in keys.split()],
+                    R,
                 )
             )
         return cls(links, joints, gravity)
@@ -270,18 +271,22 @@ class RobotModel:
             if "fullinertia" in inertial.attrib:
                 if {"quat", "diaginertia"} & inertial.attrib.keys():
                     raise ValueError("fullinertia requires body axes")
-                inertia = _tensor(_vec(inertial, "fullinertia", size=6), np.eye(3))
+                values = _vec(inertial, "fullinertia", size=6)
                 moments = None
             else:
                 moments = _vec(inertial, "diaginertia")
-                inertia = _tensor([*moments, 0, 0, 0], _quat(inertial))
-            link = Link(
-                name, _required(inertial, "mass"), _vec(inertial, "pos"), inertia
+                values = [*moments, 0, 0, 0]
+            link = _inertial_link(
+                name,
+                _required(inertial, "mass"),
+                _vec(inertial, "pos"),
+                values,
+                _quat(inertial),
             )
             if moving and (
                 link.mass <= MJ_MINVAL
                 or (moments is not None and moments.min() <= MJ_MINVAL)
-                or not _above_mj_minval(inertia)
+                or not _above_mj_minval(link.inertia)
             ):
                 raise ValueError(
                     f"moving body {name} requires mass and principal moments above {MJ_MINVAL}"
@@ -392,15 +397,15 @@ def _quat(node):
     )
 
 
-def _tensor(values, R):
+def _inertial_link(name, mass, com, values, R):
     a, b, c, d, e, f = values
     source = np.array([[a, d, e], [d, b, f], [e, f, c]])
-    if np.array_equal(R, np.eye(3)):
-        return source
-    if not np.isfinite(source).all() or not _physical_inertia(source):
-        raise ValueError("nonphysical inertia in local frame")
-    matrix = R @ source @ R.T
-    return np.triu(matrix) + np.triu(matrix, 1).T
+    link = Link(name, mass, com, source)
+    if not np.array_equal(R, np.eye(3)):
+        matrix = R @ link.inertia @ R.T
+        symmetric = np.triu(matrix) + np.triu(matrix, 1).T
+        object.__setattr__(link, "inertia", _array(symmetric, (3, 3), "inertia"))
+    return link
 
 
 def example_urdf(model):

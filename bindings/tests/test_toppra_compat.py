@@ -809,3 +809,40 @@ def test_upstream_plot_without_show(monkeypatch):
     trajectory.plot_parametrization(show=False)
     pyplot.plot.assert_called_once()
     pyplot.show.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("irrational", [False, True])
+def test_parallel_terminal_supports(backend, irrational):
+    grid = GRID[::2]
+    for rhs in (-1, 1):
+        if irrational:
+            constraints = ray_constraints(2)
+            constraints[-1] = c.RobustLinearConstraint(
+                terminal_limit(0, -3, rhs), [2, 1, 0], 0
+            )
+        else:
+            constraints = [
+                terminal_limit(-1, 1, 0),
+                c.RobustLinearConstraint(terminal_limit(0, -5, rhs), [3, 4, 0], 0),
+            ]
+        solver = TOPPRA(constraints, PATH, grid, backend=backend)
+        interval = solver.compute_feasible_sets()[-1]
+        if rhs < 0:
+            assert np.isnan(interval).all()
+            assert np.isnan(solver.compute_controllable_sets(0, 2)[-1]).all()
+            assert np.isnan(solver.compute_reachable_sets(0, 0)[-1]).all()
+        else:
+            np.testing.assert_array_equal(interval, [0, np.inf])
+        result = cp.retime(PATH, constraints, gridpoints=grid, backend=backend)
+        assert result.status == ("Infeasible" if rhs < 0 else "Ok")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_parabolic_terminal_projection(backend):
+    row = (-1, 0, 1, [[1, 0, 0], [0, 2, 0], [-1, 0, 0]])
+    for constraints, upper in (([], np.inf), ([ACC], 1.0)):
+        solver = TOPPRA(
+            [TerminalRows([row]), *constraints], PATH, GRID, backend=backend
+        )
+        np.testing.assert_array_equal(solver.compute_feasible_sets()[-1], [0, upper])

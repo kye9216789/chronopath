@@ -4,7 +4,7 @@ import numpy as np
 
 from . import clock
 from .nurbs import DynamicNurbsPath
-from .paths import PiecewisePolynomial
+from .paths import AbstractGeometricPath, PiecewisePolynomial
 
 
 class Trajectory(NamedTuple):
@@ -42,16 +42,22 @@ def solve_with_status(spec, params):
     return y, xp.isfinite(y).all(-1)
 
 
-def _order_value(path, query, order):
-    value = path(query, order)
+def _query_dtype(value, query):
     if isinstance(query, np.ndarray) and isinstance(value, (np.ndarray, np.generic)):
         return np.asarray(value, dtype=query.dtype)
     return value
 
 
+def _order_value(path, query, order):
+    return _query_dtype(path(query, order), query)
+
+
 def _path_jets(path, query):
     if hasattr(path, "jets"):
-        return path.jets(query, 2)
+        jets = path.jets(query, 2)
+        if isinstance(path, AbstractGeometricPath) and isinstance(query, np.ndarray):
+            return tuple(_query_dtype(value, query) for value in jets)
+        return jets
     if not hasattr(path, "path_interval"):
         return path(query)
     from inspect import signature

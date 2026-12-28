@@ -1,6 +1,7 @@
+from fractions import Fraction
+
 import numpy as np
 import pytest
-
 from chronopath import has_cuda
 from chronopath.cone import (
     solve_cone_barrier,
@@ -306,16 +307,87 @@ def test_irrational_deceleration(backend):
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_interior_multistage_cones(backend):
-    rng = np.random.default_rng(0)
-    for _ in range(50):
+@pytest.mark.parametrize("seed,scale,trials", [(0, .1, 50), (81, 1., 100)])
+def test_interior_multistage_cones(backend, seed, scale, trials):
+    rng = np.random.default_rng(seed)
+    for _ in range(trials):
         cones = []
         for i in range(10):
             p = rng.normal(size=(2, 3))
-            p[:, 1:] *= .1
+            p[:, 1:] *= scale
             radius = 1.1+np.linalg.norm(p[:, 1]*.5+p[:, 2])
             cones.append((i, "left", 0., 0., radius, p))
         r = solve_cone_reachability(np.arange(11)*.5, [], cones, .5, .5, backend=backend)
         assert r.status == "Ok" and r.x[0] == r.x[-1] == .5
         for i, _, _, _, radius, p in cones:
             assert np.linalg.norm(p @ [r.u[i], r.x[i], 1.]) <= radius+4*np.spacing(radius)
+            x = Fraction(r.x[i])
+            for u in (Fraction(r.u[i]), Fraction(r.x[i+1])-x):
+                square = sum((Fraction(a)*u + Fraction(b)*x + Fraction(c))**2 for a, b, c in p)
+                assert square <= Fraction(radius)**2
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_common_state_affine_bound(backend):
+    cones = [(0, "left", 1., -2., 1., [[-1.+2.**-52, 2., 1.]])]
+    for h in (1., .25):
+        rows = [(1, "left", 1., 0., -1., h)]
+        r = solve_cone_reachability(NODES[:3], rows, cones, .5, .5, backend=backend)
+        assert r.status == "Ok"
+        assert r.reachable[1] == [0., .5]
+        np.testing.assert_array_equal(r.x, [.5]*3)
+        assert r.seconds == pytest.approx(np.sqrt(2.), rel=1e-15)
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_certified_lower_successor(backend):
+    cones = [(1, "left", 0., 0., 4., [[0., 3., 0.], [1., 1., 0.]])]
+    result = solve_cone_reachability(NODES, [], cones, .5, .5, backend=backend)
+    assert result.status == "Ok"
+    x, y = map(Fraction, result.x[1:3])
+    assert 9*x*x + y*y <= 16
+    assert float(x) == pytest.approx(4/3, rel=1e-6)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_multi_row_cancelling_affine_bound(backend):
+    p = [-1. + 2.**-52, 2., 1.]
+    cases = [
+        (1., [[v / 2 for v in p]] * 4),
+        (1., [p, [0., 1., -.5]]),
+        (5., [[-3. + 2.**-50, 6., 3.], [-4. + 2.**-50, 8., 4.]]),
+        (5., [[-3. * (1. - 2.**-51), 6., 3.], [-4. * (1. - 2.**-51), 8., 4.]]),
+    ]
+    rows = [(1, "left", 1., 0., -1., .25)]
+    for a, matrix in cases:
+        cones = [(0, "left", a, -2*a, a, matrix)]
+        r = solve_cone_reachability(NODES[:3], rows, cones, .5, .5, backend=backend)
+        assert r.status == "Ok"
+        np.testing.assert_array_equal(r.x, [.5] * 3)
+        np.testing.assert_array_equal(r.u, [0.] * 2)
+        np.testing.assert_allclose(r.seconds, np.sqrt(2.), rtol=1e-15)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_rounded_slice_gap(backend):
+    for start, end, d, c in (
+        (2., 2., 1.25 * 2.**-52, 3.),
+        (5., 5., 2.**-52, 6.),
+        (17., 1., 2.**-54, 2. + 2.**-51),
+        (8., 8., 1.5 * 2.**-52, 9.),
+    ):
+        for radius, p in (
+            (1., [[d, -1., c]]),
+            (1.25, [[d, -1., c], [0., 0., .75]]),
+            (1., [[d / 2, -.5, c / 2]] * 4),
+        ):
+            r = solve_cone_reachability(
+                [0., .5, 1.], [(1, "left", 1., 0., 0., 1.)],
+                [(0, "right", 0., 0., radius, p)], start, end, backend=backend,
+            )
+            assert r.status == "Ok"
+            assert r.x[0] == start and r.x[2] == end
+            y = Fraction(r.x[1])
+            assert 0 <= Fraction(end) - y <= 1
+            for u in (Fraction(r.u[0]), y - Fraction(start)):
+                assert sum((Fraction(a)*u + Fraction(b)*y + Fraction(k))**2
+                           for a, b, k in p) <= Fraction(radius)**2

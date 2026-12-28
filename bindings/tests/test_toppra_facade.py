@@ -597,3 +597,55 @@ def test_tensor_terminal_and_traced_grid(framework):
                 for span in (0.9, 1.1):
                     gradient, valid = differentiate(1.0, span)
                     assert not valid and gradient == 0
+
+
+class CubicPath(ta.AbstractGeometricPath):
+    path_interval = (0.0, 1.0)
+    dof = 1
+
+    def __init__(self, name, dtype):
+        setattr(self, name, np.array([1, 10], dtype=dtype))
+        self.dtype = np.float32 if dtype == np.float32 else float
+
+    def __call__(self, s, order=0):
+        return np.asarray(
+            (s + 10 * s**3, 1 + 30 * s**2, 60 * s)[order], dtype=self.dtype
+        )[..., None]
+
+
+@pytest.mark.parametrize("name", ["c", "ctrlpts"])
+def test_integer_grid_metadata(name):
+    grid = ta.propose_gridpoints(CubicPath(name, np.int64), max_err_threshold=1e-5)
+    expected = ta.propose_gridpoints(CubicPath(name, float), max_err_threshold=1e-5)
+    np.testing.assert_array_equal(grid, expected)
+    assert np.max(15 * (grid[1:] + grid[:-1]) * np.diff(grid) ** 2) <= 1e-5
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_custom_path_metadata(backend):
+    class ScalarMetadata:
+        path_interval = (0.0, 1.0)
+        ctrlpts = 1.0
+        __call__ = CubicPath.__call__
+        dtype = float
+
+    grid = np.linspace(0, 1, 9)
+    for path in (
+        ScalarMetadata(),
+        CubicPath("ctrlpts", np.int64),
+        CubicPath("c", np.float32),
+    ):
+        parametrized = ta.ParametrizeConstAccel(path, grid, np.ones_like(grid))
+        assert parametrized.dof == 1
+        assert parametrized(grid).dtype == np.float64
+        limits = [
+            pc.JointVelocityConstraint([40]),
+            pc.JointAccelerationConstraint([100]),
+        ]
+        result = cp.retime(path, limits, gridpoints=grid, backend=backend)
+        assert result.status == "Ok"
+        for algorithm in (ta.algorithm.TOPPRA, ta.algorithm.TOPPRAsd):
+            solver = algorithm(limits, path, grid, backend=backend)
+            if algorithm is ta.algorithm.TOPPRAsd:
+                solver.set_desired_duration(2 * result.trajectory.duration)
+            assert solver.compute_trajectory().dof == 1

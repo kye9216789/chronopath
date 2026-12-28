@@ -292,14 +292,17 @@ D bool has_successor(Stage stage,R x,Range next){
     return certified(stage.p,stage.rows,x,mid,false)||certified(stage.p,stage.rows,x,hi,false)||certified(stage.p,stage.rows,x,lo,false);
 }
 template<class Predicate>
-D bool inward(R &edge,R limit,Predicate valid){
+D bool inward(R &edge,R limit,Predicate valid,bool reuse_limit=false){
     for(int j=0;j<16;++j){
         if(valid(edge))return true;
         if(edge==limit)return false;
         edge=adjacent(edge,limit);
     }
     R witness=isfinite(limit)?edge+(limit-edge)/2:edge+fmax(R(1),edge);
-    if(!valid(witness))return false;
+    if(!valid(witness)){
+        if(!reuse_limit||!isfinite(limit)||!valid(limit))return false;
+        witness=limit;
+    }
     for(;;){
         R mid=edge+(witness-edge)/2;
         if(mid==edge||mid==witness)break;
@@ -354,7 +357,7 @@ extern "C" __global__ void cone_reach(const double *in,R *out,Layout dim){
         auto valid=[&](R y){
             return certified(stage.p,rows,x[i],y,false)&&(i+2>=n||has_successor(future,y,k[i+2]));
         };
-        if(!inward(x[i+1],fmin(r.lo,r.hi),valid)||ambiguous)return;
+        if(!inward(x[i+1],fmin(r.lo,r.hi),valid,true)||ambiguous)return;
         R sum=root(x[i])+root(x[i+1]);
         if(!(sum>0))return;
         out[1]+=R(p[4*i])/sum;

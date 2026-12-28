@@ -84,7 +84,10 @@ def _path_reference(path, fallback):
     for name in ("ctrlpts", "c"):
         value = getattr(path, name, None)
         xp = _namespace(value)
-        if isinstance(value, xp.Tensor if xp.__name__ == "torch" else xp.ndarray):
+        if xp.__name__ == "torch":
+            if isinstance(value, xp.Tensor) and value.is_floating_point():
+                return value
+        elif isinstance(value, xp.ndarray) and xp.issubdtype(value.dtype, xp.floating):
             return value
     return fallback
 

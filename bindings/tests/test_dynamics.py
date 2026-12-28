@@ -491,3 +491,42 @@ def test_doubled_span_overflow(nodes):
     rows = np.tile([[1.0, 0, -10, 10], [0, 0, 0, np.inf]], (3, 1, 1))
     with pytest.raises(ValueError, match="finite doubled grid spans"):
         torque_problem(nodes, rows)
+
+
+def planar_inertias(angle, moment):
+    yield (
+        RobotModel.from_urdf_string,
+        f"""
+    <robot name="plate"><link name="base"/><link name="body"><inertial>
+    <origin rpy="{angle} 0 0"/><mass value="1"/>
+    <inertia ixx="1" iyy="1" izz="{moment}" ixy="0" ixz="0" iyz="0"/>
+    </inertial></link><joint name="axis" type="revolute">
+    <parent link="base"/><child link="body"/><axis xyz="0 0 1"/>
+    <limit effort="10" velocity="10"/></joint></robot>""",
+    )
+    yield (
+        RobotModel.from_mjcf_string,
+        f"""
+    <mujoco><worldbody><body name="body"><joint name="axis"/>
+    <inertial mass="1" pos="0 0 0" diaginertia="1 1 {moment}"
+    quat="{np.cos(angle / 2)} {np.sin(angle / 2)} 0 0"/>
+    </body></worldbody></mujoco>""",
+    )
+
+
+@pytest.mark.parametrize("moment", [2.0, np.nextafter(2.0, 0.0)])
+def test_rotated_planar_inertia(moment):
+    for angle in np.r_[np.pi / 2, np.linspace(-np.pi, np.pi, 100)]:
+        for load, xml in planar_inertias(angle, moment):
+            torque = rnea(load(xml), [0.3], [0.7], [2.0])
+            expected = 2 * (np.sin(angle) ** 2 + moment * np.cos(angle) ** 2)
+            np.testing.assert_allclose(torque, [expected], rtol=3e-15)
+
+
+@pytest.mark.parametrize("moment", [-1.0, np.nextafter(2.0, np.inf)])
+def test_nonphysical_planar_source(moment):
+    with pytest.raises(ValueError):
+        Link("body", 1, [0] * 3, np.diag([1, 1, moment]))
+    for load, xml in planar_inertias(np.pi / 2, moment):
+        with pytest.raises(ValueError):
+            load(xml)
