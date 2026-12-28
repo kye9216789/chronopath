@@ -109,10 +109,17 @@ impl PiecewisePath {
             if w[1] > self.knots[k + 1] {
                 return Err(Error::InvalidInput);
             }
-            let span = self.span(k);
-            for (n, side) in [(i, Endpoint::Left), (i + 1, Endpoint::Right)] {
+            let terminal =
+                i + 2 == nodes.len() && w[1] == self.knots[k + 1] && k + 1 < self.segments.len();
+            let endpoints = [(i, Endpoint::Left, k), (i + 1, Endpoint::Right, k)];
+            for (n, side, piece) in
+                endpoints
+                    .into_iter()
+                    .chain(terminal.then_some((i + 1, Endpoint::Right, k + 1)))
+            {
+                let span = self.span(piece);
                 let s = q(nodes[n]);
-                let collocated = n == i || scheme == Scheme::Interpolation;
+                let collocated = n == i || piece != k || scheme == Scheme::Interpolation;
                 let mut rows = vec![];
                 for (j, a) in span.segment.axes.iter().enumerate() {
                     let [t, c] = span.jets(a, &s);
@@ -234,7 +241,7 @@ impl PiecewisePath {
                 Ok(p) => p,
                 Err(e) => break Termination::Solver(e),
             };
-            if op.max_iterations == 0 && solution.status == Status::IterationLimit {
+            if !matches!(solution.status, Status::Converged | Status::Stalled) {
                 break Termination::Nonconverged(solution.status);
             }
             let budget = settings.budget.map(|b| grid.assess(&solution, b));

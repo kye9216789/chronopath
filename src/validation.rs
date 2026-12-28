@@ -243,6 +243,29 @@ impl<F: Fn(&Q) -> [Q; 2], X: Fn(&Q) -> Q> Curve<F, X> {
         let x = (self.x)(t);
         less(&hi, &x, &q(self.bounds.lower)) || less(&-lo, &x, &-q(self.bounds.upper))
     }
+    fn observe(&self, method: Method, open_end: bool, left: &Q, width: &Q) -> (Verdict, Option<Q>) {
+        let verdict = self.visit(0., 1., method);
+        let Verdict::Violated(t) = verdict else {
+            return (verdict, None);
+        };
+        let mut point = q(t);
+        if open_end && t == 1. {
+            point = q(0.5);
+            while !self.outside(&point) {
+                point = (point + q(1.)) / q(2.);
+            }
+        }
+        let z = left + &point * width;
+        let rounded = q(z.to_f64().unwrap());
+        if rounded != z
+            && rounded > *left
+            && rounded < left + width
+            && self.outside(&((&rounded - left) / width))
+        {
+            return (verdict, Some(rounded));
+        }
+        (verdict, Some(z))
+    }
     fn visit(&self, a: f64, b: f64, method: Method) -> Verdict {
         let l = q(a);
         let r = q(b);
@@ -407,7 +430,11 @@ impl PiecewisePath {
             }
             let h = q(w[1]) - q(w[0]);
             let dx = q(x[i + 1]) - q(x[i]);
-            let acc = u.map_or_else(|| &dx / q(2. * (w[1] - w[0])), |a| q(a[i]));
+            let acc = match u {
+                Some(a) => q(a[i]),
+                None if piecewise => &dx / q(2. * (w[1] - w[0])),
+                None => &dx / (q(2.) * &h),
+            };
             let start = self.knots.partition_point(|s| *s <= w[0]) - 1;
             for k in start..self.segments.len() {
                 if self.knots[k] > w[1] || (self.knots[k] == w[1] && i + 2 < nodes.len()) {
@@ -419,12 +446,12 @@ impl PiecewisePath {
                 let s = |t: &Q| &left + t * &width;
                 let state = |t: &Q| q(x[i]) + (s(t) - q(w[0])) * &dx / &h;
                 let one = |_: &Q| q(1.);
-                let mut push = |quantity, mut verdict| {
-                    let mut witness = None;
-                    if let Verdict::Violated(t) = verdict {
-                        let z = s(&q(t));
-                        verdict = Verdict::Violated(((&z - q(w[0])) / &h).to_f64().unwrap());
-                        witness = Some(z);
+                let open_end = w[1] > self.knots[k + 1]
+                    || (w[1] == self.knots[k + 1] && k + 1 < self.segments.len())
+                    || i + 2 < nodes.len();
+                let mut push = |quantity, (mut verdict, witness): (Verdict, Option<Q>)| {
+                    if let Some(z) = &witness {
+                        verdict = Verdict::Violated(((z - q(w[0])) / &h).to_f64().unwrap());
                     } else if piecewise && verdict == Verdict::Unresolved {
                         verdict = Verdict::Sampled
                     }
@@ -450,7 +477,7 @@ impl PiecewisePath {
                                 bounds,
                                 exact: rt == ZERO,
                             }
-                            .visit(0., 1., method),
+                            .observe(method, open_end, &left, &width),
                         );
                     }
                     if let Some(bounds) = a.acceleration {
@@ -468,7 +495,7 @@ impl PiecewisePath {
                                 bounds,
                                 exact: a.remainder == [ZERO; 2],
                             }
-                            .visit(0., 1., method),
+                            .observe(method, open_end, &left, &width),
                         );
                     }
                 }
@@ -488,7 +515,7 @@ impl PiecewisePath {
                             bounds: e.model.limits,
                             exact: e.remainder == [ZERO; 3],
                         }
-                        .visit(0., 1., method),
+                        .observe(method, open_end, &left, &width),
                     );
                 }
             }

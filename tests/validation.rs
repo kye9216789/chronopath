@@ -193,3 +193,30 @@ fn effort_and_rounded_grid_span() {
     p.segments[0].efforts[0].remainder[2] = Bounds::new(0.01, 0.02).unwrap();
     assert_eq!(check(&p), Verdict::Violated(0.));
 }
+
+#[test]
+fn legacy_acceleration_uses_exact_span() {
+    let mut p = path();
+    p.axes[0].tangent = [1., 0., 0., 0.];
+    p.axes[0].acceleration = b(0.5);
+    let checks = p
+        .check(&[2f64.powi(-55), 1.], &[0., 1.], Method::Enclose(1))
+        .unwrap();
+    assert_eq!(checks[1].verdict, Verdict::Violated(0.));
+}
+
+#[test]
+fn excluded_knot_has_interior_witness() {
+    let p = PiecewisePath {
+        knots: vec![0., 0.5, 1.],
+        segments: vec![segment([0., 2., 0., 0.], 1.5), segment([0.; 4], 1.5)],
+    };
+    for nodes in [vec![0., 1.], vec![0., 0.5, 1.]] {
+        let r = p
+            .observe(&nodes, &vec![1.; nodes.len()], None, Method::Enclose(1))
+            .unwrap();
+        let z = r[0].witness.as_ref().unwrap();
+        assert!(z > &num_rational::BigRational::from_float(0.375).unwrap());
+        assert!(z < &num_rational::BigRational::from_float(0.5).unwrap());
+    }
+}

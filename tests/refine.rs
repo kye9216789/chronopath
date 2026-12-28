@@ -203,3 +203,31 @@ fn warm_parity_and_precision_stop() {
     assert_eq!(r.termination, Termination::Precision);
     assert_eq!(r.history.len(), 1);
 }
+
+#[test]
+fn partial_iterations_are_not_certified() {
+    let mut p = model();
+    p.efforts.clear();
+    let nodes: Vec<_> = (0..=8).map(|i| i as f64 / 8.).collect();
+    let mut fixed = [None; 9];
+    fixed[0] = Some(0.);
+    fixed[8] = Some(0.);
+    for max_iterations in [1, 2] {
+        let r = p
+            .refine(
+                &nodes,
+                &fixed,
+                Options {
+                    max_iterations,
+                    ..op()
+                },
+                LIMITS,
+            )
+            .unwrap();
+        assert_eq!(
+            r.termination,
+            Termination::Nonconverged(Status::IterationLimit)
+        );
+        assert!(r.last.is_none());
+    }
+}

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from fractions import Fraction
+from math import inf, isfinite, nextafter, ulp
 
 import numpy as np
 
@@ -76,6 +77,34 @@ class RefinementResult:
         return self.history[-1].budget if self.history else None
 
 
+def _rounding_interval(value):
+    center = Fraction(float(value))
+    lower, upper = nextafter(value, -inf), nextafter(value, inf)
+    left = value - lower if isfinite(lower) else ulp(value)
+    right = upper - value if isfinite(upper) else ulp(value)
+    return center - Fraction(left) / 2, center + Fraction(right) / 2
+
+
+def _consistent_exports(s, x, u):
+    lo = hi = Fraction(x[0])
+    for i, (span, accel) in enumerate(zip(2 * np.diff(s), u)):
+        if not np.isfinite(span):
+            return False
+        a, b = _rounding_interval(float(accel))
+        lo += a * Fraction(span)
+        hi += b * Fraction(span)
+        if i + 2 == len(x) or x[i + 1] == 0:
+            if not lo < Fraction(x[i + 1]) < hi:
+                return False
+            lo = hi = Fraction(x[i + 1])
+        else:
+            left, right = _rounding_interval(x[i + 1])
+            lo, hi = max(lo, left), min(hi, right)
+            if lo >= hi:
+                return False
+    return True
+
+
 def _profile(value):
     from .toppra.parametrizer import ParametrizeConstAccel, ParametrizeSpline
 
@@ -84,11 +113,13 @@ def _profile(value):
     if isinstance(value, ParametrizeSpline):
         raise ValueError("verification requires constant acceleration")
     u = None
+    packed = False
     if isinstance(value, ParametrizeConstAccel):
         s = value.s
         p = _host(value.packed)
         x = p[: len(s)]
         if len(p) == 2 * len(s):
+            packed = True
             u = p[len(s) : -1]
     elif hasattr(value, "s") and hasattr(value, "x"):
         s, x = value.s, value.x
@@ -111,7 +142,17 @@ def _profile(value):
             "expected finite nonnegative squared speeds and no adjacent stops"
         )
     expected = np.diff(x) / (2 * np.diff(s))
-    if u is not None:
+    if packed:
+        speed = np.sqrt(x)
+        dt = np.diff(s) / ((speed[:-1] + speed[1:]) * 0.5)
+        times = np.r_[0.0, np.cumsum(dt)]
+        if p[-1] != times[-1] or not np.array_equal(_host(value.times), times):
+            raise ValueError("inconsistent packed trajectory timing")
+        if not np.isfinite(u).all() or (
+            not np.array_equal(u, expected) and not _consistent_exports(s, x, u)
+        ):
+            raise ValueError("inconsistent packed path acceleration")
+    elif u is not None:
         u = np.asarray(_host(u), dtype=float)
         if (
             u.shape != expected.shape
@@ -123,6 +164,13 @@ def _profile(value):
 
 
 def _polynomial(path):
+    overrides = getattr(path, "__dict__", {})
+    if (
+        getattr(path, "extrapolate", None) == "periodic"
+        or "jets" in overrides
+        or "__call__" in overrides
+    ):
+        return None
     if isinstance(path, PiecewisePolynomial):
         if type(path).__module__ != PiecewisePolynomial.__module__:
             return None
@@ -136,7 +184,10 @@ def _polynomial(path):
     c = _host(path.c)
     if len(c) > 5 or np.iscomplexobj(c):
         return None
-    knots = _mesh(_host(path.x))
+    knots = _host(path.x)
+    if len(knots) < 2 or not (np.diff(knots) > 0).all():
+        return None
+    knots = _mesh(knots)
     p = np.zeros((len(knots) - 1, int(np.prod(c.shape[2:])), 4))
     p[:, :, : len(c) - 1] = (
         c[:-1][::-1].reshape(len(c) - 1, len(knots) - 1, p.shape[1]).transpose(1, 2, 0)
@@ -186,6 +237,8 @@ def _model(path, s, limits, dof, rem):
     }:
         raise ValueError("unknown remainder field")
     knots, p = poly if poly is not None else (s, None)
+    if s[0] < knots[0] or s[-1] > knots[-1]:
+        return None
     shape = (len(knots) - 1, dof)
 
     def field(key, tail, default=None):
@@ -236,12 +289,13 @@ def _model(path, s, limits, dof, rem):
 
 
 def _sample(path, s, x, u, limits, samples):
-    t = np.linspace(0, 1, samples + 2)
-    z = np.linspace(s[:-1], s[1:], len(t), axis=1)
-    state = np.linspace(x[:-1], x[1:], len(t), axis=1)
+    z = np.linspace(s[:-1], s[1:], samples + 2, axis=1)
+    z[:-1] = np.minimum(z[:-1], np.nextafter(s[1:-1], s[:-2])[:, None])
+    fraction = (z - s[:-1, None]) / np.diff(s)[:, None]
+    state = (1 - fraction) * x[:-1, None] + fraction * x[1:, None]
     grid = z.ravel()
     speed = np.sqrt(state.reshape(-1, 1))
-    accel = np.repeat(np.diff(x) / (2 * np.diff(s)) if u is None else u, len(t))[
+    accel = np.repeat(np.diff(x) / (2 * np.diff(s)) if u is None else u, z.shape[1])[
         :, None
     ]
 
@@ -256,23 +310,44 @@ def _sample(path, s, x, u, limits, samples):
     tangent = jet(1)
     margin = np.full(len(grid), np.inf)
 
-    def compare(y, b):
+    def compare(y, b, *, velocity=False):
         if b.shape[-2:] != (tangent.shape[1], 2):
             raise ValueError("joint limit dimension mismatch")
-        margin[:] = np.minimum(
-            margin, np.minimum(y - b[..., 0], b[..., 1] - y).min(axis=1)
-        )
+        gaps = np.minimum(y - b[..., 0], b[..., 1] - y)
+        if velocity:
+            bounds = np.broadcast_to(b, y.shape + (2,))
+            near = (gaps < 0) & (-gaps <= 4 * np.abs(np.spacing(y)))
+            for i, j in zip(*np.nonzero(near)):
+                lo, hi = map(Fraction, bounds[i, j])
+                slope = Fraction(float(tangent[i, j]))
+                stage = i // z.shape[1]
+                left, right = map(Fraction, s[stage : stage + 2])
+                start, end = map(Fraction, x[stage : stage + 2])
+                ratio = (Fraction(grid[i]) - left) / (right - left)
+                signed_square = slope * abs(slope) * (start + ratio * (end - start))
+                if lo * abs(lo) <= signed_square <= hi * abs(hi):
+                    gaps[i, j] = 0
+        margin[:] = np.minimum(margin, gaps.min(axis=1))
 
     if "vlim" in limits:
-        compare(tangent * speed, limits["vlim"])
+        compare(tangent * speed, limits["vlim"], velocity=True)
     if "varying" in limits:
         _, lo, hi = limits["varying"].limits(grid, tangent)
-        compare(tangent * speed, np.stack([lo, hi], -1))
+        compare(tangent * speed, np.stack([lo, hi], -1), velocity=True)
+    if "alim" in limits or "tau_lim" in limits:
+        curvature = jet(2)
     if "alim" in limits:
-        compare(tangent * accel + jet(2) * state.reshape(-1, 1), limits["alim"])
+        compare(tangent * accel + curvature * state.reshape(-1, 1), limits["alim"])
     if "tau_lim" in limits:
         c = limits["tau_lim"]
-        a, b, bias, *_ = c._raw_params(path, grid)
+        jets = (jet(0), tangent, curvature)
+
+        def normalized(points, order):
+            if points is grid:
+                return jets[order]
+            return _host(path(points, order)).reshape(-1)
+
+        a, b, bias, *_ = c._raw_params(normalized, grid)
         compare(a * accel + b * state.reshape(-1, 1) + bias, c.tau_lim)
     if not np.isfinite(margin).all():
         raise ValueError("nonfinite physical sample")
@@ -297,11 +372,14 @@ def verify_between_nodes(
     is their derivative divided by the span plus its own remainder.
     For torque, effort encloses errors in a,b,c with shape (stages,dof,3,2)
     around effort_coefficients (stages,dof,3,3), ascending powers, default zero.
-    The caller guarantees these intervals over each entire closed stage.
+    The caller guarantees these intervals over each stage, including its one-sided limits.
     """
     if (
         method not in ("sample", "enclose")
+        or isinstance(samples, bool)
         or not isinstance(samples, int)
+        or isinstance(depth, bool)
+        or not isinstance(depth, int)
         or samples < 1
         or not 0 <= depth <= 12
     ):
@@ -323,11 +401,12 @@ def verify_between_nodes(
         exact = next((Fraction(w) for _, w in checks if w is not None), None)
         witness = None
         if exact is not None:
-            verdict, witness = "violated", float(exact)
-        elif remainders is not None and worst < 0:
-            verdict, witness = "violated", float(z[i, j])
+            verdict = "violated"
+            if float(exact) == exact:
+                witness = float(exact)
         elif checks and all(v == "proven" for v, _ in checks):
             verdict = "proven"
+            worst = max(0.0, worst)
         elif worst < 0:
             verdict, witness = "violated", float(z[i, j])
         else:
@@ -353,6 +432,8 @@ def refine_grid(
     v_end=0.0,
 ):
     """Refine a polynomial path with fixed endpoint speeds. max_rounds counts additional solves."""
+    if isinstance(depth, bool) or not isinstance(depth, int) or not 0 <= depth <= 12:
+        raise ValueError("expected integer depth 0..12")
     poly = _polynomial(path)
     if poly is None or scheme not in ("collocation", "interpolation"):
         raise ValueError(
@@ -364,6 +445,8 @@ def refine_grid(
         if gridpoints is None
         else _mesh(gridpoints)
     )
+    if s[0] < knots[0] or s[-1] > knots[-1]:
+        raise ValueError("gridpoints must lie within the polynomial domain")
     constraints = tuple(constraints)
     limits = _constraints(constraints)
     if any(

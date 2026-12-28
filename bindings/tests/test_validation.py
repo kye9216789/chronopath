@@ -161,3 +161,167 @@ def test_terminal_knot_includes_right_hand_value():
     assert r.verdict == "violated" and r.witness == 1.0
     refined = cp.refine_grid(p, [V([3.0]), A([10.0])], gridpoints=[0.0, 2.0])
     assert refined.gridpoints.tolist() == [0.0, 1.0, 2.0]
+
+
+def test_periodic_terminal_is_sampled():
+    si = pytest.importorskip("scipy.interpolate")
+    knots = [0, 0.5, 1]
+    for path, limit in (
+        (si.PPoly([[3, 0], [0, 0]], knots, extrapolate="periodic"), 2),
+        (si.CubicSpline(knots, [0, 1, 0.5], extrapolate="periodic"), 3),
+    ):
+        grid = knots[1:]
+        r = cp.verify_between_nodes(path, (grid, [1, 1]), [V([limit])])
+        assert r.verdict == "violated" and r.witness == 1
+        assert r.stages[0].exact_witness is None
+        with pytest.raises(ValueError, match="polynomial"):
+            cp.refine_grid(path, [V([limit])], gridpoints=grid)
+
+
+def test_unsupported_polynomial_domains():
+    si = pytest.importorskip("scipy.interpolate")
+    for path in (
+        si.PPoly([[2], [0]], [0, 0.5], extrapolate=True),
+        si.PPoly([[1], [0]], [1, 0]),
+        ta.SplineInterpolator([0], [1]),
+    ):
+        assert cp.verify_between_nodes(path, PROFILE, [V([3])]).verdict == "sampled"
+        with pytest.raises(ValueError, match="polynomial"):
+            cp.refine_grid(path, [V([3])], gridpoints=PROFILE[0])
+
+
+@pytest.mark.parametrize("attr", ["jets", "__call__"])
+def test_instance_override(attr):
+    p = ta.PolynomialPath([0, 1])
+    setattr(p, attr, getattr(p, attr))
+    assert cp.verify_between_nodes(p, PROFILE, [V([2])]).verdict == "sampled"
+    with pytest.raises(ValueError):
+        cp.refine_grid(p, [V([2])])
+
+
+@pytest.mark.parametrize("key", ["samples", "depth"])
+@pytest.mark.parametrize("value", [True, False, 1.5])
+def test_integer_options(key, value):
+    with pytest.raises(ValueError):
+        cp.verify_between_nodes(
+            ta.PolynomialPath([0, 1]), PROFILE, [V([2])], **{key: value}
+        )
+
+
+def test_witness_at_left_limit_and_between_floats():
+    si = pytest.importorskip("scipy.interpolate")
+    path = si.PPoly([[2, 0], [0, 0], [0, 0.5]], [0, 0.5, 1])
+    r = cp.verify_between_nodes(path, PROFILE, [V([1.5])], samples=1)
+    assert 0.375 < r.witness < 0.5 and path(r.witness, 1) > 1.5
+    h = 2.0**-52
+    path = si.PPoly([[-2 / h**2], [3 / h], [0], [0]], [1, 1 + h])
+    r = cp.verify_between_nodes(path, (path.x, [1, 1]), [V([1])], samples=1)
+    assert r.verdict == "violated" and r.witness is None
+    assert r.stages[0].exact_witness == 1 + Fraction(1, 2**53)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_rounded_speed_cannot_overrule_exact_sign(sign):
+    a = sign * 657 / 128
+    p = ta.PolynomialPath([0, a])
+    limit = 7.258893050618152
+    assert Fraction(limit) ** 2 > 2 * Fraction(a) ** 2
+    for kwargs in (
+        {},
+        {"method": "sample"},
+        {"remainders": {"tangent": [a, a]}},
+        {"remainders": {"coefficients": [a, 0, 0, 0], "tangent": [0, 0]}},
+    ):
+        r = cp.verify_between_nodes(p, ([0, 1], [2, 2]), [V([limit])], **kwargs)
+        assert r.verdict == ("sampled" if "method" in kwargs else "proven")
+        assert r.worst_sampled_margin >= 0
+        lower = np.nextafter(limit, 0)
+        assert (
+            cp.verify_between_nodes(p, ([0, 1], [2, 2]), [V([lower])], **kwargs).verdict
+            == "violated"
+        )
+
+
+def test_torque_axis_one():
+    path = ta.PiecewisePolynomialPath(
+        [0.0, 1.0], np.array([[[1.0, 4.0]], [[0.0, 0.0]]]), axis=1
+    )
+    for limits, expected in (([2, 5], "sampled"), ([2, 3], "violated")):
+        torque = Torque(lambda q, v, a: a, limits)
+        r = cp.verify_between_nodes(path, ([0, 1], [1, 3]), [torque], samples=1)
+        assert r.verdict == expected
+
+
+def test_acceleration_switch_is_half_open():
+    grid = [0.0, 1.0, 2.0]
+    path = ta.PiecewisePolynomialPath(grid, [[0.0, 2.0], [0.0, 0.0]])
+    constraint = A(
+        [[-1.5, 0.5]],
+        discretization_scheme=ta.constraint.DiscretizationType.Collocation,
+    )
+    rem = {
+        "coefficients": [[[0, 0, 0, 0]], [[2, 0, 0, 0]]],
+        "tangent": [0, 0],
+        "curvature": [0, 0],
+    }
+    for kwargs in ({}, {"method": "sample"}, {"remainders": rem}):
+        r = cp.verify_between_nodes(path, (grid, [0, 1, 0]), [constraint], **kwargs)
+        assert r.verdict == ("sampled" if "method" in kwargs else "proven")
+        assert r.worst_sampled_margin == 0.5
+    r = cp.retime(path, [V([3]), constraint], gridpoints=grid, certify="sample")
+    assert r.diagnostics.internode.verdict == "sampled"
+
+
+@pytest.mark.parametrize("scheme", ["collocation", "interpolation"])
+def test_refine_terminal_jump(scheme):
+    p = ta.PiecewisePolynomialPath([0.0, 1.0, 2.0], [[1.0, 100.0], [0.0, 1.0]])
+    r = cp.refine_grid(p, [V([10]), A([10])], gridpoints=[0, 0.5, 1], scheme=scheme)
+    assert r.termination == "Proven" and len(r.history) == 1
+    assert abs(100 * r.profile.u[-1]) <= 10
+
+
+@pytest.mark.parametrize("iterations", [1, 2])
+def test_iteration_limit(iterations):
+    r = cp.refine_grid(
+        ta.PolynomialPath([0, 1]),
+        [V([2]), A([3])],
+        gridpoints=np.linspace(0, 1, 9),
+        max_iterations=iterations,
+    )
+    assert r.termination == "Nonconverged(IterationLimit)"
+
+
+def test_packed_trajectory_clock():
+    path = ta.PolynomialPath([0, 1], 0, 4)
+    duration = 2 / (1 + np.sqrt(3))
+
+    def trajectory(u, total):
+        return ta.ParametrizeConstAccel(
+            path, [0, 1], np.sqrt([1.0, 3.0]), packed=np.array([1.0, 3.0, u, total])
+        )
+
+    for traj in (
+        trajectory(1, 1.1),
+        trajectory(1 + 5e-13, duration),
+        trajectory(np.nextafter(1.0, 2.0), duration),
+        trajectory(1, np.nextafter(duration, 1)),
+    ):
+        with pytest.raises(ValueError, match="packed"):
+            cp.verify_between_nodes(path, traj, [V([2])])
+    traj = trajectory(1, duration)
+    assert cp.verify_between_nodes(path, traj, [V([2])]).verdict == "proven"
+    traj.times[0] = 0.1
+    with pytest.raises(ValueError, match="timing"):
+        cp.verify_between_nodes(path, traj, [V([2])])
+
+
+def test_independently_rounded_solver_exports():
+    paths = [ta.PolynomialPath([0, slope]) for slope in (1, 1.5)]
+    limits = [V([2]), A([3])]
+    batch = cp.retime(paths, limits, gridpoints=np.linspace(0, 1, 5), certify="enclose")
+    assert all(r.diagnostics.internode.verdict == "proven" for r in batch)
+    for count in (30, 100):
+        r = cp.retime(
+            paths[0], limits, gridpoints=np.linspace(0, 1, count), certify="enclose"
+        )
+        assert r.diagnostics.internode.verdict == "proven"
