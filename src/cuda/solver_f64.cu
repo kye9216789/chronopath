@@ -479,6 +479,8 @@ __device__ Result newton(Chain c, double target, double *out) {
     if (!(target >= minimum && isfinite(target))) return Unsupported;
     c.restore(c.seed);
     double *center = c.rows+5*c.capacity;
+    double *stalled = center+c.n;
+    double stalled_residual = 0;
     double centered = 0, intermediate = 0, retry = 0;
     double mu = target < 1e-3 ? fmin(.02,target*16384) : target;
     if (mu > target && mu < .02) {
@@ -494,6 +496,11 @@ __device__ Result newton(Chain c, double target, double *out) {
         double time, residual;
         Result failure = Numerical;
         if (assemble(c,mu,time,residual,failure,leading_step)) {
+            if (iter == 100 && stalled_residual && residual > stalled_residual) {
+                c.restore(stalled);
+                stalled_residual = 0;
+                continue;
+            }
             if (mu > target && residual <= .05) {
                 if (intermediate) {
                     retry = intermediate;
@@ -527,6 +534,10 @@ __device__ Result newton(Chain c, double target, double *out) {
                         out[2] = residual;
                         out[3] = iter;
                         return Success;
+                    }
+                    if (mu == target && retry && c.minimum_time()) {
+                        stalled_residual = residual;
+                        for (Index i=0; i<c.n; ++i) stalled[i] = c.v[i].x;
                     }
                     failure = PrecisionLimit;
                 }
