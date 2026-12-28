@@ -6,7 +6,7 @@ import pytest
 import chronopath as cp
 import chronopath.toppra as ta
 from chronopath.nurbs import DynamicNurbsPath
-from chronopath.retime import _host
+from chronopath.retime import Profile, _host
 from chronopath.toppra.constraint import (
     JointAccelerationConstraint as A,
     JointVelocityConstraint as V,
@@ -27,7 +27,10 @@ def devices():
 
 @pytest.fixture(params=list(devices()), ids=lambda spec: "-".join(spec))
 def tensor(request):
-    name, device, dtype = request.param
+    yield from _tensor(*request.param)
+
+
+def _tensor(name, device, dtype):
     if name == "torch":
         import torch
 
@@ -198,3 +201,40 @@ def test_tensor_executed_speed(tensor):
             traj = ta.ParametrizeConstAccel(path, s, array([1, 2]), packed=packed)
             with pytest.raises(ValueError, match="acceleration"):
                 cp.verify_between_nodes(path, traj, [V([2.01])])
+
+
+@pytest.fixture(
+    params=[spec for spec in devices() if spec[2] == "float64"],
+    ids=lambda spec: "-".join(spec),
+)
+def tensor64(request):
+    yield from _tensor(*request.param)
+
+
+def test_native_prefix_serial_total(tensor64):
+    array, device, _ = tensor64
+    step = (3 if device == "cuda" else 1) * 2.0**-53
+    nodes = 0.5 + np.arange(32) * step
+    s = np.r_[0.0, nodes, nodes[-1] + 4 * 2.0**-53]
+    x = np.full_like(s, 1.5625)
+    x[-1] = 4
+    speed = np.sqrt(x)
+    u = np.diff(x) / (2 * np.diff(s))
+    dt = 2 * np.diff(s) / (speed[:-1] + speed[1:])
+    totals = [np.cumsum(dt)[-1]]
+    path = ta.PiecewisePolynomialPath(array([0.0, 2.0]), array([[[1.0]], [[0.0]]]))
+    if path._xp.__name__ == "jax.numpy":
+        totals.append(float(path._xp.cumsum(array(dt))[-1]))
+    for total in totals:
+        packed = array(np.r_[x, u, total])
+        traj = ta.ParametrizeConstAccel(path, array(s), array(speed), packed=packed)
+        profile = Profile(
+            traj.s, array(x), array(u), packed[-1], array(speed), array(u)
+        )
+        query = np.nextafter(total, 0)
+        observed = _host(traj(array(query), 1)).item()
+        assert observed == 1.25 + u[-1] * (query - float(traj.times[-2]))
+        expected = "sampled" if observed > 2.01 else "proven"
+        for value in (profile, traj):
+            assert cp.verify_between_nodes(path, value, [V([2.01])]).verdict == expected
+            assert cp.verify_between_nodes(path, value, [V([4])]).verdict == "proven"

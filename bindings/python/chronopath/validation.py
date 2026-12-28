@@ -178,29 +178,80 @@ def _check_clock(s, x, total, value, single):
             raise ValueError("inconsistent packed trajectory timing")
     if not valid:
         raise ValueError("inconsistent packed profile timing")
-    if single:
-        times = np.r_[0.0, prefix[:-1].astype(float), total]
-        if not (np.diff(times) > 0).all():
-            raise ValueError("invalid stage duration")
-        return _host(v).astype(float), times, prefix.dtype == np.float32
+    times = np.r_[0.0, prefix[:-1].astype(float), total]
+    if not (np.diff(times) > 0).all():
+        raise ValueError("invalid stage duration")
+    return _host(v).astype(float), times, prefix.dtype == np.float32
 
 
-def _clock_proof(poly, limits, clock, s, x, u):
+def _outward(value, direction):
+    rounded = float(value)
+    if (direction > 0 and rounded < value) or (direction < 0 and rounded > value):
+        return nextafter(rounded, direction)
+    return rounded
+
+
+def _clock_stage(model, grid, start, stop, rate, dt, need_lower, depth):
+    left, knot = map(Fraction, grid)
+    end = start + rate * dt
+    if end < 0:
+        return False
+    elapsed = float(dt)
+    rounded = grid[0] + (float(start) + 0.5 * float(rate) * elapsed) * elapsed
+    reached = max(left + (start + end) * dt / 2, rounded)
+    if not isfinite(rounded) or reached > model[0][-1]:
+        return False
+    right = _outward(max(reached, knot), inf)
+    if not isfinite(2 * (right - grid[0])):
+        return False
+    delta = 2 * rate * (Fraction(right) - left)
+    origins = start**2, stop**2 - 2 * rate * (knot - left)
+    for origin, direction in ((max(origins), inf), (min(origins), -inf)):
+        if direction < 0 and not need_lower:
+            continue
+        endpoint = origin + delta
+        states = (origin, max(0, endpoint) if direction > 0 else endpoint)
+        if min(states) < 0 or max(states) > np.finfo(float).max:
+            return False
+        bounds = [_outward(state, direction) for state in states]
+        if not any(bounds):
+            return False
+        checks = _native.check_stages(
+            model, [grid[0], right], bounds, [float(rate)], depth
+        )
+        if any(verdict != "proven" for _, verdict, _ in checks):
+            return False
+    return True
+
+
+def _clock_proof(poly, limits, clock, s, x, u, model, depth):
     v, times, single = clock
-    if poly is None or np.any(poly[1][:, :, 1:]) or np.any(np.diff(poly[1], axis=0)):
-        aligned = np.empty(len(u), dtype=bool)
+    last = times[1:] if single or poly is None else np.nextafter(times[1:], times[:-1])
+    curved = poly is not None and np.any(poly[1][:, :, 1:])
+    if poly is None or curved or np.any(np.diff(poly[1], axis=0)):
+        bounds = limits.get("vlim")
+        need_lower = (
+            bounds is not None and ((bounds[:, 0] > 0) | (bounds[:, 1] < 0)).any()
+        ) or ("alim" in limits and curved)
+        safe = np.empty(len(u), dtype=bool)
         for i, rate in enumerate(u):
-            dt = Fraction(times[i + 1]) - Fraction(times[i])
-            start = Fraction(v[i])
-            end = start + Fraction(rate) * dt
-            aligned[i] = (
-                start**2 == Fraction(x[i])
-                and end >= 0
-                and end**2 == Fraction(x[i + 1])
-                and (start + end) * dt == 2 * (Fraction(s[i + 1]) - Fraction(s[i]))
-            )
-        return aligned
-    dt = np.diff(times)
+            dt = Fraction(last[i]) - Fraction(times[i])
+            start, stop = Fraction(v[i]), Fraction(v[i + 1])
+            rate = Fraction(rate)
+            if poly is None or single:
+                end = start + rate * dt
+                safe[i] = (
+                    start**2 == Fraction(x[i])
+                    and end == stop
+                    and end**2 == Fraction(x[i + 1])
+                    and (start + end) * dt == 2 * (Fraction(s[i + 1]) - Fraction(s[i]))
+                )
+            if poly is not None and (not single or safe[i]):
+                safe[i] = _clock_stage(
+                    model, s[i : i + 2], start, stop, rate, dt, need_lower, depth
+                )
+        return safe
+    dt = last - times[:-1]
     end = v[:-1] + u * dt
     if single:
         rounded = v[:-1].astype(np.float32) + u.astype(np.float32) * dt.astype(
@@ -211,14 +262,32 @@ def _clock_proof(poly, limits, clock, s, x, u):
     high = np.maximum(v[:-1], end)
     if end[-1] <= 0:
         low[-1] = 0
-        high[-1] = max(high[-1], float(v[-1]) - end[-1])
+        width = times[-1] - times[-2]
+        reverse = v[-1] - u[-1] * width
+        if single:
+            reverse = max(
+                reverse, np.float32(v[-1]) - np.float32(u[-1]) * np.float32(width)
+            )
+        high[-1] = max(high[-1], reverse)
     safe = (low >= 0) & np.isfinite(high)
     if "vlim" in limits:
-        slope = poly[1][0, :, 0]
-        lower, upper = limits["vlim"].T
-        for speed in (low, high, v[1:]):
-            velocity = speed[:, None] * slope
-            safe &= ((lower <= velocity) & (velocity <= upper)).all(axis=1)
+        minimum, maximum = 0, inf
+        for slope, (lo, hi) in zip(poly[1][0, :, 0], limits["vlim"]):
+            if slope == 0:
+                continue
+            a = Fraction(float(lo)) / Fraction(slope)
+            b = Fraction(float(hi)) / Fraction(slope)
+            minimum, maximum = max(minimum, min(a, b)), min(maximum, max(a, b))
+        for i in np.flatnonzero(safe):
+            width = Fraction(last[i]) - Fraction(times[i])
+            exact = Fraction(v[i]) + Fraction(u[i]) * width
+            speeds = [Fraction(low[i]), Fraction(high[i]), Fraction(v[i + 1])]
+            if i == len(u) - 1 and u[i] < 0 and (exact <= 0 or end[i] <= 0):
+                full = Fraction(times[-1]) - Fraction(times[-2])
+                speeds.extend((0, Fraction(v[-1]) - Fraction(u[i]) * full))
+            else:
+                speeds.append(exact)
+            safe[i] = minimum <= min(speeds) and max(speeds) <= maximum
     return safe
 
 
@@ -602,9 +671,16 @@ def verify_between_nodes(
         ):
             evidence[i].append((v, w))
     if model is not None and clock is not None:
-        with np.errstate(over="ignore", invalid="ignore"):
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
             safe = _clock_proof(
-                poly if remainders is None else None, limits, clock, s, x, u
+                poly if remainders is None else None,
+                limits,
+                clock,
+                s,
+                x,
+                u,
+                model,
+                depth,
             )
         for i in np.flatnonzero(~safe):
             evidence[i].append(("sampled", None))

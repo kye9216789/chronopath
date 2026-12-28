@@ -166,6 +166,8 @@ def test_widened_clock_requires_lossless_total():
     p = Profile(s, x, u, total, np.sqrt(x), u)
     with pytest.raises(ValueError, match="acceleration"):
         cp.verify_between_nodes(LINE, p, LIMITS)
+    raw = p._replace(u=u.astype(np.float32))
+    assert cp.verify_between_nodes(LINE, raw, LIMITS).verdict == "proven"
     widened = p._replace(T=float(np.float32(total)))
     assert cp.verify_between_nodes(LINE, widened, LIMITS).verdict == "proven"
 
@@ -195,3 +197,39 @@ def test_rounded_clock_curvature():
     assert cp.verify_between_nodes(path, p, LIMITS).verdict == "proven"
     rounded = p._replace(T=float(np.nextafter(np.float32(1), np.float32(2))))
     assert cp.verify_between_nodes(path, rounded, [V([1])]).verdict == "sampled"
+
+
+@pytest.mark.parametrize("dtype,index", [(np.float32, 149), (np.float64, 528)])
+def test_interior_clock_speed(dtype, index):
+    s = np.array([0, 0.001, index / 10001, 1], dtype)
+    speed = np.array([0.125, 0.125, 1.5, 1.5], dtype)
+    x = speed**2
+    u = np.diff(x) / (2 * np.diff(s))
+    times = np.cumsum(2 * np.diff(s) / (speed[:-1] + speed[1:]))
+    profile = Profile(s, x, u, times[-1], speed, u)
+    t = np.nextafter(times[1], dtype(0))
+    assert cp.clock.evaluate(s, np.r_[x, u, times[-1]], t).w > 1.5
+    report = cp.verify_between_nodes(LINE, profile, [V([1.5])])
+    assert report.stages[1].verdict == "sampled"
+    assert cp.verify_between_nodes(LINE, profile, [V([1.51])]).verdict == "proven"
+
+
+def test_clock_reaches_acceleration_switch_early():
+    s = np.array([0.0, 0.27, 1.0])
+    path = ta.PiecewisePolynomialPath(s, [[1.0, 10.0], [0.0, 0.27]])
+    speed = np.array([0.25, 0.5, 0.5])
+    x = speed**2
+    u = np.diff(x) / (2 * np.diff(s))
+    total = np.cumsum(2 * np.diff(s) / (speed[:-1] + speed[1:]))[-1]
+    traj = ta.ParametrizeConstAccel(path, s, speed, packed=np.r_[x, u, total])
+    assert traj(np.nextafter(traj.times[1], 0), 2) > 3
+    assert cp.verify_between_nodes(path, traj, [A([1])]).verdict == "sampled"
+    assert cp.verify_between_nodes(path, traj, [A([4])]).verdict == "proven"
+
+
+def test_exact_clock_remainder_alignment():
+    traj = ta.ParametrizeConstAccel(
+        LINE, [0, 1], np.ones(2), packed=np.array([1.0, 1.0, 0.0, 1.0])
+    )
+    report = cp.verify_between_nodes(LINE, traj, LIMITS, remainders={"tangent": [1, 1]})
+    assert report.verdict == "proven"
