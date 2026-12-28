@@ -43,6 +43,7 @@ jobs:
       - run: python -m pip install maturin==1.17.0 ruff
       - run: ruff check --select E4,E7,E9,F bindings/python validation/bench_cuda_workflow.py validation/compare_toppra.py validation/trajectory_oracle.py
       - run: ruff check --select E4,E7,E9,F bindings/tests --per-file-ignores bindings/tests/test_torch.py:E402
+      - run: ruff check --select E4,E7,E9,F,I001 compat/tests/test_installed_spline.py
       - name: Replay pinned TOPPRA profiles and trajectories
         run: |
           python -m pip install uv==0.8.22
@@ -108,13 +109,10 @@ jobs:
           .cpu/bin/python -I -c 'import chronopath, chronopath._native'
           .cpu/bin/python -I -c 'from importlib.util import find_spec; assert find_spec("toppra") is None'
           .cpu/bin/python -I -m pytest -q bindings/tests
-      - name: Test isolated import toppra with both wheels
+      - name: Qualify isolated core and drop-in installs including installed splines
         run: |
           uv build --wheel compat --out-dir compat-dist
-          python -m venv .dropin
-          .dropin/bin/python -m pip install dist/*.whl compat-dist/*.whl pytest
-          .dropin/bin/python -I -c 'import toppra; assert toppra.__chronopath_compat__'
-          .dropin/bin/python -I -m pytest -q compat/tests
+          validation/check_wheels.sh --qualify "$(command -v python)" dist compat-dist
       - name: Test PyTorch on CPU
         run: |
           python -m venv .torch

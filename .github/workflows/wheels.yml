@@ -1,0 +1,145 @@
+name: Release wheels
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the qualified version tag to PyPI with owner approval
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: |
+          python - <<'PY'
+          import os, pathlib, tomllib
+          versions = {tomllib.loads(pathlib.Path(folder, "pyproject.toml").read_text())["project"]["version"]
+                      for folder in ("bindings", "compat")}
+          version, = versions
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              assert os.environ["GITHUB_REF_NAME"] == f"v{version}"
+          PY
+          python -m pip install uv
+          uv build --wheel compat --out-dir compat-dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-compat
+          path: compat-dist/*.whl
+          if-no-files-found: error
+
+  qualify:
+    needs: compat
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-compat
+          path: compat-dist
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build one accelerator-enabled wheel per platform and interpreter
+        run: |
+          python -m pip install maturin==1.17.0
+          if [[ $RUNNER_OS == macOS ]]; then
+            test "$(uname -m)" = arm64
+            export MACOSX_DEPLOYMENT_TARGET=15.0 CARGO_PROFILE_RELEASE_STRIP=none
+            backend=metal
+          else
+            backend=cuda
+          fi
+          maturin build --release --locked --features "$backend" -m bindings/Cargo.toml -i python -o dist
+      - name: Verify dependencies, namespace, native identity and installed splines
+        run: |
+          python -m pip install uv
+          validation/check_wheels.sh --qualify "$(command -v python)" dist compat-dist 2>&1 | tee qualification.log
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.python }}
+          path: |
+            dist/*.whl
+            qualification.log
+          if-no-files-found: error
+
+  archive:
+    needs: qualify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: qualified
+      - name: Reject duplicate tags before combining artifacts
+        run: |
+          mkdir dist
+          python - <<'PY'
+          import itertools, re, shutil
+          from pathlib import Path
+
+          def wheel_tags(wheel):
+              parts = wheel.stem.lower().split("-")
+              if (not wheel.name.endswith(".whl") or len(parts) not in (5, 6)
+                      or not parts[0] or not parts[1]
+                      or (len(parts) == 6 and not re.match(r"[0-9]", parts[2]))
+                      or any(not all(field.split(".")) for field in parts[-3:])):
+                  raise SystemExit(f"Invalid wheel filename: {wheel.name}")
+              dist = re.sub(r"[-_.]+", "-", parts[0])
+              py, abi, plat = parts[-3:]
+              return set(itertools.product([dist], py.split("."), abi.split("."), plat.split(".")))
+
+          wheels = {}
+          for folder in Path("qualified").iterdir():
+              wheel, = folder.rglob("*.whl")
+              wheels[wheel] = wheel_tags(wheel)
+          seen = set()
+          for tags in wheels.values():
+              if duplicate := seen & tags:
+                  raise SystemExit(f"Duplicate wheel tag {min(duplicate)}")
+              seen.update(tags)
+          for wheel in wheels:
+              shutil.copyfile(wheel, Path("dist", wheel.name))
+          PY
+          cd dist
+          sha256sum *.whl > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: archive
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.actor == github.repository_owner && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - run: |
+          cd dist
+          sha256sum --check SHA256SUMS
+          mv SHA256SUMS ..
+      - uses: pypa/gh-action-pypi-publish@release/v1
