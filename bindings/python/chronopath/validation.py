@@ -123,7 +123,10 @@ def _profile(value):
 
 
 def _polynomial(path):
-    if not isinstance(path, PiecewisePolynomial):
+    if isinstance(path, PiecewisePolynomial):
+        if type(path).__module__ != PiecewisePolynomial.__module__:
+            return None
+    else:
         if not type(path).__module__.startswith("scipy.interpolate"):
             return None
         from scipy.interpolate import PPoly
@@ -321,6 +324,8 @@ def verify_between_nodes(
         witness = None
         if exact is not None:
             verdict, witness = "violated", float(exact)
+        elif remainders is not None and worst < 0:
+            verdict, witness = "violated", float(z[i, j])
         elif checks and all(v == "proven" for v, _ in checks):
             verdict = "proven"
         elif worst < 0:
@@ -359,7 +364,6 @@ def refine_grid(
         if gridpoints is None
         else _mesh(gridpoints)
     )
-    s = np.union1d(s, knots[(knots > s[0]) & (knots < s[-1])])
     constraints = tuple(constraints)
     limits = _constraints(constraints)
     if any(
@@ -377,6 +381,8 @@ def refine_grid(
         raise ValueError(
             "expected constant joint limits, nonnegative endpoint speeds and positive mu and budget"
         )
+    if any(v > 0 and float(v) ** 2 == 0 for v in (v_start, v_end)):
+        raise ValueError("squared endpoint speed underflow")
     fixed = [float(v_start) ** 2] + [None] * (len(s) - 2) + [float(v_end) ** 2]
     config = (
         scheme == "interpolation",

@@ -143,3 +143,21 @@ def test_rational_path_and_invalid_profiles():
     for x in ([0, 0], [np.nan, 1], [-1, 1]):
         with pytest.raises(ValueError):
             cp.verify_between_nodes(p, ([0, 1], x), c)
+
+
+def test_override_is_not_certified_as_base_polynomial():
+    class OtherPath(ta.PolynomialPath):
+        def __call__(self, s, order=0):
+            return 3 * np.sin(s) if order == 0 else 3 * np.cos(s)
+
+    p = OtherPath([0.0, 1.0])
+    assert cp.verify_between_nodes(p, PROFILE, [V([2])]).verdict == "violated"
+    assert cp.verify_between_nodes(p, PROFILE, [V([4])]).verdict == "sampled"
+
+
+def test_terminal_knot_includes_right_hand_value():
+    p = ta.PiecewisePolynomialPath([0.0, 1.0, 2.0], [[1.0, 3.0], [0.0, 1.0]])
+    r = cp.verify_between_nodes(p, PROFILE, [V([2])])
+    assert r.verdict == "violated" and r.witness == 1.0
+    refined = cp.refine_grid(p, [V([3.0]), A([10.0])], gridpoints=[0.0, 2.0])
+    assert refined.gridpoints.tolist() == [0.0, 1.0, 2.0]

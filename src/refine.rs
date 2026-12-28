@@ -192,14 +192,32 @@ impl PiecewisePath {
         piecewise: bool,
     ) -> Result<Report, Error> {
         self.validate(nodes)?;
-        Grid::new(nodes, fixed)?;
-        if limits.depth > 12 || limits.max_nodes < nodes.len() {
+        if nodes.len() != fixed.len() || limits.depth > 12 || limits.max_nodes < nodes.len() {
             return Err(Error::InvalidInput);
         }
         let mut history = vec![];
         let mut last = None;
-        let mut nodes = nodes.to_vec();
-        let mut fixed = fixed.to_vec();
+        let mut mesh = Vec::with_capacity(nodes.len());
+        let mut prescribed = Vec::with_capacity(nodes.len());
+        let mut k = self.knots.partition_point(|s| *s <= nodes[0]);
+        for (&node, &value) in nodes.iter().zip(fixed) {
+            while self.knots[k] < node {
+                mesh.push(self.knots[k]);
+                prescribed.push(None);
+                k += 1;
+            }
+            if self.knots[k] == node {
+                k += 1
+            }
+            mesh.push(node);
+            prescribed.push(value);
+        }
+        if mesh.len() > limits.max_nodes {
+            return Err(Error::InvalidInput);
+        }
+        let mut nodes = mesh;
+        let mut fixed = prescribed;
+        Grid::new(&nodes, &fixed)?;
         let mut warm = None;
         let termination = loop {
             let grid = match self.grid(&nodes, &fixed, settings.scheme) {

@@ -596,11 +596,20 @@ impl Grid {
                     }
                 }
             }
-            if !bounded.into_iter().all(|b| b) {
-                return None;
-            }
             let solver = Newton::from_grid(self, options.mu).ok()?;
             let s = solver.slacks(x)?;
+            if !bounded.into_iter().all(|b| b) {
+                let problem = Problem::new(self).ok()?;
+                let left = problem.ranges(0).ok()?.0;
+                let right = problem.ranges(1).ok()?.0;
+                if left
+                    .iter()
+                    .zip(right)
+                    .any(|(l, r)| l.hi.is_none() && r.hi.is_none())
+                {
+                    return None;
+                }
+            }
             Some((
                 crate::interior::Interior {
                     x: x.to_vec(),

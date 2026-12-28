@@ -410,7 +410,7 @@ impl PiecewisePath {
             let acc = u.map_or_else(|| &dx / q(2. * (w[1] - w[0])), |a| q(a[i]));
             let start = self.knots.partition_point(|s| *s <= w[0]) - 1;
             for k in start..self.segments.len() {
-                if self.knots[k] >= w[1] {
+                if self.knots[k] > w[1] || (self.knots[k] == w[1] && i + 2 < nodes.len()) {
                     break;
                 }
                 let span = self.span(k);
