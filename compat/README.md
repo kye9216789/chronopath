@@ -1,14 +1,16 @@
 ChronoPath compatibility for toppra
 ===================================
 
-Install the ChronoPath wheel and this optional Python wheel in a fresh environment
-without upstream `toppra`. Both distributions of the `toppra` namespace would
-overwrite each other's files. The ChronoPath wheel alone uses `chronopath.toppra`.
+Install `chronopath-toppra-compat` in a fresh environment without upstream
+`toppra` because both packages write to the same namespace. Installation
+requires `chronopath==0.1.0` and pulls in SciPy for spline interpolation.
+The core wheel alone requires only NumPy and exposes `chronopath.toppra`.
+Its torch and jax extras are optional.
 
 Use `import toppra` with the default solver or `solver_wrapper="chronopath"`.
 Explicit requests for other solvers raise `SolverNotFound`. The cvxpy and ecos
-extras install those libraries for client code only. Install SciPy for spline
-interpolation and the matplotlib extra for plotting.
+extras install those libraries for client code only. Use the matplotlib
+extra for plotting.
 
 This targets the 0.6.11 Python API. It provides no C++ or Cython ABI, OpenRAVE
 integration, independent stage optimizer, auxiliary variables or conic duration
