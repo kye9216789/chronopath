@@ -637,13 +637,14 @@ def _join_checks(pieces, s, x, limits):
                     yield stage, ("sampled", None)
 
 
-def _constraints(values):
+def _physical_constraints(values):
     from .toppra.constraint import (
         JointAccelerationConstraint,
         JointTorqueConstraint,
         JointVelocityConstraint,
         JointVelocityConstraintVarying,
     )
+    from .toppra.constraint.linear_constraint import _canonical_override
 
     limits = {}
     for c in values:
@@ -653,12 +654,19 @@ def _constraints(values):
             JointTorqueConstraint: "tau_lim",
             JointVelocityConstraintVarying: "varying",
         }.get(type(c))
-        if kind is None or kind in limits:
+        if kind is None or _canonical_override(c) is not None or kind in limits:
             raise ValueError("expected one constraint per joint limit type")
-        limits[kind] = c if kind in ("tau_lim", "varying") else _host(getattr(c, kind))
+        limits[kind] = c
     if not limits:
         raise ValueError("expected physical constraints")
     return limits
+
+
+def _constraints(values):
+    return {
+        kind: c if kind in ("tau_lim", "varying") else _host(getattr(c, kind))
+        for kind, c in _physical_constraints(values).items()
+    }
 
 
 def _model(poly, s, limits, dof, rem):
