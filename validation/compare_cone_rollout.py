@@ -28,6 +28,48 @@ def cases():
         yield (*case, 0.5)
 
 
+def cancellation_cases():
+    nodes = [0.0, 0.5, 1.0]
+    tail = (1, "left", 1.0, 0.0, -8.0, 8.0)
+    for power, height, slack, slope in (
+        (32, 16, 0.5, 2.0**-22),
+        (19, 10, 1.0, 2.0**-6),
+    ):
+        p = [[slope, 0.0, 2.0**power], [0.0, 0.0, 2.0**height]]
+        cone = (0, "left", 0.0, 0.0, 2.0**power + slack, p)
+        yield f"ball-{power}", nodes, [tail], [cone], 0.5, 0.5
+    p = [[2 - 2.0**-8, 0.0, 2.0**19], [0.0, 0.0, 2.0**10]]
+    yield (
+        "hyperbola",
+        [0.0, 0.0625, 0.125],
+        [(0, "left", 1.0, 0.0, -8.0, 8.0)],
+        [(1, "left", -2.0, 0.0, 2.0**19 + 1, p)],
+        0.5,
+        0.5,
+    )
+    for a in (2.0**-25, 2.0**-54):
+        p = [[0.0, 0.0, 1.0], [a / 2, a / 2, 0.0]]
+        cone = (0, "left", a, -a, 1.0, p)
+        yield f"variable-{a:g}", nodes, [tail], [cone], 0.25, 0.25
+    a = 2.0**-9
+    face = (0, "left", a, 3 + a - 3 * 2.0**-22, -8.0, 1.125 - 2.0**-22)
+    yield "near-stop", nodes, [face, tail], [], 0.375, 2.0**-30
+    k, e = -8 / 17, 2.0**-40
+    p = [
+        [17, 17 + (8 + e) / k, (2 - np.sqrt(1 - k * k) - e / 2) / k],
+        [0, 0, 1],
+        [0, e / 2, 0],
+    ]
+    yield (
+        "projected",
+        nodes,
+        [(0, "left", 1.0, 0.0, -1.0, 1.0)],
+        [(1, "left", 8.0, 0.0, 2.0, p)],
+        0.25,
+        (0.0, 10.0),
+    )
+
+
 def half_boundary_cases():
     den, d = 0.125, 2.0**-50
     for b in (2, 5):
@@ -133,6 +175,21 @@ def residual(x, y, span, rows, faces, control=None):
     return max(errors, default=F(0))
 
 
+def steps(nodes, linear, cones, result):
+    for i, span in enumerate(2 * np.diff(nodes)):
+        rows = [r for r in linear if r[0] == i]
+        faces = [r for r in cones if r[0] == i]
+        x, y = map(F, result.x[i : i + 2])
+        yield i, F(span), rows, faces, x, y
+
+
+def check_residuals(step, control):
+    i, span, rows, faces, x, y = step
+    worst = max(residual(x, y, span, rows, faces, u) for u in (None, F(control)))
+    assert worst <= 0, (i, worst)
+    return max(F(0), worst)
+
+
 def duration(nodes, states):
     speeds = np.sqrt(states)
     return sum(2 * np.diff(nodes) / (speeds[1:] + speeds[:-1]))
@@ -146,16 +203,11 @@ def audit(name, nodes, linear, cones, boundary, result, cpu, eps):
     else:
         exact_peak = True
         assert not result.escalated, name
-    worst = F(0)
     gaps = []
-    for i, span in enumerate(2 * np.diff(nodes)):
-        rows = [r for r in linear if r[0] == i]
-        faces = [r for r in cones if r[0] == i]
-        x, y = map(F, result.x[i : i + 2])
-        for control in (None, F(result.u[i])):
-            error = residual(x, y, F(span), rows, faces, control)
-            assert error <= 0, (i, error)
-            worst = max(worst, error)
+    worst = F(0)
+    for step in steps(nodes, linear, cones, result):
+        i, span, rows, faces, x, y = step
+        worst = max(worst, check_residuals(step, result.u[i]))
         cap = cpu.controllable[i + 1][1]
         if not np.isfinite(cap):
             assert name == "ellipse" and i == 1
@@ -221,7 +273,33 @@ def main():
             eps = np.finfo(np.float32 if backend == "cuda32" else float).eps
             count[0] += 1
             count[1] += int(r.escalated)
-            count[2] += int(not audit(name, nodes, linear, cones, boundary, r, cpu, eps))
+            count[2] += int(
+                not audit(name, nodes, linear, cones, boundary, r, cpu, eps)
+            )
+    for name, *problem in cancellation_cases():
+        nodes, linear, cones, start, end = problem
+        cpu = solve_cone_reachability(*problem)
+        assert cpu.status == "Ok" and cpu.x[1] > 0
+        for backend, count in counts.items():
+            r = solve_cone_reachability(*problem, backend=backend)
+            assert r.status == "Ok" and r.x[0] == start
+            assert r.x[-1] == end if np.isscalar(end) else end[0] <= r.x[-1] <= end[1]
+            for step in steps(nodes, linear, cones, r):
+                check_residuals(step, r.u[step[0]])
+            same = (
+                np.array_equal(r.x, cpu.x)
+                and r.seconds == cpu.seconds
+                and r.controllable[1] == cpu.controllable[1]
+                and r.reachable[1] == cpu.reachable[1]
+            )
+            print(
+                name,
+                backend,
+                f"x1={r.x[1]:.17g} dt={r.seconds-cpu.seconds:g} escalated={r.escalated}",
+            )
+            count[0] += 1
+            count[1] += int(r.escalated)
+            count[2] += int(not same)
     print("total/escalated/divergent", counts)
     assert all(c[2] == 0 for c in counts.values())
 

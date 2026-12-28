@@ -91,25 +91,29 @@ D R restore(R w,R s0,R s1){
     if(isfinite(ratio)&&ratio>=binade(0))return w*ratio;
     return s0>s1?w/s1*s0:w*s0/s1;
 }
+D bool cancelled(R value,R scale){
+    return scale>0&&fabs(value)<=root(unit_eps)*scale;
+}
 struct Range{
     R lo,hi;
     D bool valid()const{return lo<=hi&&isfinite(lo);}
     D R gap()const{return hi-lo;}
-    D void clip(bool &ambiguous,R offset,R h,V c0,V v,R fixed=0,R l=0,V slope={}){
+    D void clip(bool &ambiguous,R offset,R h,V c0,V v,R fixed=0,R l=0,V slope={},bool exact_shift=false){
         R t=offset+l*fixed;
         V z=c0+slope*fixed;
         R d=v.norm(),n=z.norm();
         if(!(isfinite(t)&&isfinite(h)&&isfinite(d)&&isfinite(n))){lo=1;hi=-1;return;}
         if(d>0&&fabs(d-fabs(h))<=root(unit_eps)*d)ambiguous=true;
+        R affine=fmax(fabs(offset),fabs(l*fixed));
+        R scale=fmax(fmax(n,fabs(t)),fmax(affine,c0.peak()));
         if(d==0){
             if(fixed!=0&&slope.peak()!=0&&(l!=0||c0.peak()!=0))ambiguous=true;
             if(h==0){
                 if(t<n){lo=1;hi=-1;}
                 return;
             }
-            R scale=fmax(n,fmax(fabs(offset),fabs(l*fixed)));
-            R tol=root(unit_eps)*scale;
-            if(scale>0&&fabs(n-t)<=tol&&(n>0||fabs(h)<=tol))ambiguous=true;
+            if(n==0&&exact_shift)t=fused(l,fixed,offset);
+            else if(scale>0&&fabs(n-t)<=16*root(unit_eps)*scale)ambiguous=true;
         }
         R s1=fmax(d,fabs(h)),s0=fmax(n,fabs(t));
         s1=binade(s1);s0=s0==0?s1:binade(s0);
@@ -120,6 +124,13 @@ struct Range{
             if(constant.peak()>0&&residual.peak()<=8*unit_eps*constant.peak())ambiguous=true;
             R distance=residual.norm();
             if(distance>0&&distance<=8*unit_eps*fmax(n,c0.peak()))ambiguous=true;
+            if(distance>0&&cancelled(n-fabs(t),scale)){
+                bool single=(slope.a!=0)+(slope.b!=0)+(slope.c!=0)==1;
+                bool symmetric=h==0&&l==0&&c0.peak()==0&&single&&v.pivot(slope)==0;
+                if(!symmetric||slope.peak()>4*d)ambiguous=true;
+            }
+            if((cancelled(t,affine)||cancelled(n,c0.peak()))&&
+                (fabs(h)-d)*fabs(fixed)<=root(unit_eps)*scale)ambiguous=true;
             perp=distance/s0;
         }
         if(d>0&&perp==0){
@@ -201,10 +212,14 @@ struct Stage{
                 V slope=a.perpendicular(b),offset=f.c.perpendicular(b);
                 R t=offset.peak()==0?fused(-r,f.c.pivot(b)/p,f.t):fused(-k,f.c.projection(b,d),f.t);
                 R h=slope.peak()==0?fused(-r,a.pivot(b)/p,l):fused(-k,a.projection(b,d),l);
-                if(slope.peak()==0&&((l!=0&&fabs(h)<=root(unit_eps)*fabs(l))||
-                    (f.t!=0&&fabs(t)<=root(unit_eps)*fabs(f.t))))ambiguous=true;
+                if(cancelled(h,fabs(l))||cancelled(t,fabs(f.t)))ambiguous=true;
                 y.clip(ambiguous,t,h,offset*s,slope*s);
-            }else y.clip(ambiguous,f.t,r,f.c,b,x,l,a);
+            }else{
+                const double *row=rows+13*j;
+                bool exact_shift=row[1]==0&&row[2]==f.t&&row[0]==R(row[0])&&
+                    p[0]==binade(R(p[0]))&&fabs(l)>=binade(0);
+                y.clip(ambiguous,f.t,r,f.c,b,x,l,a,exact_shift);
+            }
         }
         return y;
     }

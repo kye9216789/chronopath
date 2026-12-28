@@ -455,3 +455,55 @@ def test_cancelled_domain_and_linear_bounds(backend):
     result = solve_cone_reachability([0., .15, .65], linear, [], .3, (0., 5.), backend=backend)
     assert result.status == "Ok"
     np.testing.assert_array_equal(result.x, [.3, .8166666666666667, 5.])
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("power,tail,slack,slope,backward", [
+    (32, 16, .5, 2.**-22, False),
+    (19, 10, 1., 2.**-6, False),
+    (19, 10, 1., 2.-2.**-8, True),
+])
+def test_nonparallel_small_root(backend, power, tail, slack, slope, backward):
+    i = int(backward)
+    nodes = NODES[:3] if not backward else [0., .0625, .125]
+    p = [[slope, 0., 2.**power], [0., 0., 2.**tail]]
+    args = (nodes, [(1-i, "left", 1., 0., -8., 8.)],
+            [(i, "left", -2.*i, 0., 2.**power+slack, p)], .5, .5)
+    result = solve_cone_reachability(*args, backend=backend)
+    bounds = result.controllable if backward else result.reachable
+    assert result.status == "Ok" and bounds[1][1] >= result.x[1] > .5
+    assert result.x[1] >= np.nextafter(bounds[1][1], 0.)
+    np.testing.assert_array_equal(result.x, solve_cone_reachability(*args).x)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_small_variable_norm(backend):
+    for a in (2.**-25, 2.**-54):
+        p = [[0., 0., 1.], [a/2, a/2, 0.]]
+        args = (NODES[:3], [(1, "left", 1., 0., -8., 8.)],
+                [(0, "left", a, -a, 1., p)], .25, .25)
+        r = solve_cone_reachability(*args, backend=backend)
+        assert r.status == "Ok" and .49 < r.x[1] <= r.reachable[1][1] <= .5
+        assert r.x[1] >= np.nextafter(r.reachable[1][1], 0.)
+        np.testing.assert_array_equal(r.x, solve_cone_reachability(*args).x)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_linear_near_stop(backend):
+    a = 2.**-9
+    linear = [(0, "left", a, 3.+a-3*2.**-22, -8., 1.125-2.**-22),
+              (1, "left", 1., 0., -8., 8.)]
+    r = solve_cone_reachability(NODES[:3], linear, [], .375, 2.**-30, backend=backend)
+    assert r.status == "Ok" and r.x[1] == 2.**-16
+    assert r.seconds == pytest.approx(1/(np.sqrt(.375)+2.**-8)+1/(2.**-8+2.**-15), rel=1e-14)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_projected_nonzero_slope(backend):
+    k, e = -8/17, 2.**-40
+    p = [[17., 17+(8+e)/k, (2-np.sqrt(1-k*k)-e/2)/k], [0., 0., 1.], [0., e/2, 0.]]
+    args = (NODES[:3], [(0, "left", 1., 0., -1., 1.)],
+            [(1, "left", 8., 0., 2., p)], .25, (0., 10.))
+    r = solve_cone_reachability(*args, backend=backend)
+    assert r.status == "Ok" and r.controllable[1][1] == r.x[1] > .49
+    np.testing.assert_array_equal(r.x, solve_cone_reachability(*args).x)
