@@ -1,0 +1,402 @@
+"""Physical checks for profiles with piecewise constant path acceleration."""
+
+from dataclasses import dataclass
+from fractions import Fraction
+
+import numpy as np
+
+from . import _native
+from .grid import _mesh
+from .paths import PiecewisePolynomial
+from .retime import Profile, _host
+
+
+@dataclass(frozen=True)
+class StageReport:
+    stage: int
+    verdict: str
+    sampled_margin: float
+    witness: float | None
+    exact_witness: Fraction | None
+
+
+@dataclass(frozen=True)
+class InterNodeReport:
+    stages: tuple[StageReport, ...]
+
+    @property
+    def verdict(self):
+        return (
+            "violated"
+            if self.violated_stages
+            else "sampled"
+            if self.sampled_stages
+            else "proven"
+        )
+
+    @property
+    def witness(self):
+        return next((r.witness for r in self.stages if r.witness is not None), None)
+
+    @property
+    def worst_sampled_margin(self):
+        return min(r.sampled_margin for r in self.stages)
+
+    def _count(self, verdict):
+        return sum(r.verdict == verdict for r in self.stages)
+
+    proven_stages = property(lambda self: self._count("proven"))
+    sampled_stages = property(lambda self: self._count("sampled"))
+    violated_stages = property(lambda self: self._count("violated"))
+
+
+@dataclass(frozen=True)
+class RefinementRound:
+    nodes: int
+    inequalities: int
+    mu: float
+    warm: bool
+    status: str
+    budget: str
+    gap: dict
+    violations: int
+    unresolved: int
+
+
+@dataclass(frozen=True)
+class RefinementResult:
+    termination: str
+    history: tuple[RefinementRound, ...]
+    gridpoints: np.ndarray | None
+    profile: Profile | None
+    report: InterNodeReport | None
+
+    @property
+    def budget(self):
+        return self.history[-1].budget if self.history else None
+
+
+def _profile(value):
+    from .toppra.parametrizer import ParametrizeConstAccel, ParametrizeSpline
+
+    if hasattr(value, "trajectory"):
+        value = value.trajectory
+    if isinstance(value, ParametrizeSpline):
+        raise ValueError("verification requires constant acceleration")
+    u = None
+    if isinstance(value, ParametrizeConstAccel):
+        s = value.s
+        p = _host(value.packed)
+        x = p[: len(s)]
+        if len(p) == 2 * len(s):
+            u = p[len(s) : -1]
+    elif hasattr(value, "s") and hasattr(value, "x"):
+        s, x = value.s, value.x
+        u = getattr(value, "u", None)
+    elif isinstance(value, tuple) and len(value) == 2:
+        s, x = value
+    else:
+        raise ValueError(
+            "expected a trajectory, profile or (gridpoints, squared speeds)"
+        )
+    s = _mesh(_host(s))
+    x = np.asarray(_host(x), dtype=float)
+    if (
+        x.shape != s.shape
+        or not np.isfinite(x).all()
+        or (x < 0).any()
+        or ((x[:-1] == 0) & (x[1:] == 0)).any()
+    ):
+        raise ValueError(
+            "expected finite nonnegative squared speeds and no adjacent stops"
+        )
+    expected = np.diff(x) / (2 * np.diff(s))
+    if u is not None:
+        u = np.asarray(_host(u), dtype=float)
+        if (
+            u.shape != expected.shape
+            or not np.isfinite(u).all()
+            or not np.allclose(u, expected, rtol=1e-12, atol=0)
+        ):
+            raise ValueError("inconsistent path acceleration")
+    return s, x, u
+
+
+def _polynomial(path):
+    if not isinstance(path, PiecewisePolynomial):
+        if not type(path).__module__.startswith("scipy.interpolate"):
+            return None
+        from scipy.interpolate import PPoly
+
+        if not isinstance(path, PPoly):
+            return None
+    c = _host(path.c)
+    if len(c) > 5 or np.iscomplexobj(c):
+        return None
+    knots = _mesh(_host(path.x))
+    p = np.zeros((len(knots) - 1, int(np.prod(c.shape[2:])), 4))
+    p[:, :, : len(c) - 1] = (
+        c[:-1][::-1].reshape(len(c) - 1, len(knots) - 1, p.shape[1]).transpose(1, 2, 0)
+    )
+    return knots, p
+
+
+def _constraints(values):
+    from .toppra.constraint import (
+        JointAccelerationConstraint,
+        JointVelocityConstraint,
+        JointTorqueConstraint,
+        JointVelocityConstraintVarying,
+    )
+
+    limits = {}
+    for c in values:
+        kind = {
+            JointAccelerationConstraint: "alim",
+            JointVelocityConstraint: "vlim",
+            JointTorqueConstraint: "tau_lim",
+            JointVelocityConstraintVarying: "varying",
+        }.get(type(c))
+        if kind is None or kind in limits:
+            raise ValueError("expected one constraint per joint limit type")
+        limits[kind] = c if kind in ("tau_lim", "varying") else _host(getattr(c, kind))
+    if not limits:
+        raise ValueError("expected physical constraints")
+    return limits
+
+
+def _model(path, s, limits, dof, rem):
+    if "varying" in limits:
+        return None
+    v, a, torque = (limits.get(k) for k in ("vlim", "alim", "tau_lim"))
+    if torque is not None and (rem is None or "effort" not in rem):
+        return None
+    poly = _polynomial(path) if rem is None else None
+    if poly is None and rem is None:
+        return None
+    if rem is not None and set(rem) - {
+        "coefficients",
+        "tangent",
+        "curvature",
+        "effort",
+        "effort_coefficients",
+    }:
+        raise ValueError("unknown remainder field")
+    knots, p = poly if poly is not None else (s, None)
+    shape = (len(knots) - 1, dof)
+
+    def field(key, tail, default=None):
+        value = rem.get(key, default)
+        if value is None:
+            raise ValueError(f"missing certified {key} enclosure")
+        return np.broadcast_to(np.asarray(value, float), shape + tail)
+
+    if p is None:
+        p = field("coefficients", (4,), 0)
+        if v is not None or a is not None:
+            rt = field("tangent", (2,))
+            rc = field("curvature", (2,), 0 if a is None else None)
+        if torque is not None:
+            effort = field("effort_coefficients", (3, 3), 0)
+            er = field("effort", (3, 2))
+    if p.shape[:2] != shape:
+        raise ValueError("polynomial dimension mismatch")
+    segments = []
+    for i, row in enumerate(p):
+        axes = []
+        efforts = []
+        for j, coeff in enumerate(row):
+            if v is not None or a is not None:
+                r = (
+                    [[0.0, 0.0]] * 2
+                    if poly is not None
+                    else [rt[i, j].tolist(), rc[i, j].tolist()]
+                )
+                axes.append(
+                    (
+                        coeff.tolist(),
+                        None if v is None else v[j].tolist(),
+                        None if a is None else a[j].tolist(),
+                        r,
+                    )
+                )
+            if torque is not None:
+                efforts.append(
+                    (
+                        effort[i, j].tolist(),
+                        torque.tau_lim[j].tolist(),
+                        er[i, j].tolist(),
+                    )
+                )
+        segments.append((axes, efforts))
+    return knots.tolist(), poly is not None, segments
+
+
+def _sample(path, s, x, u, limits, samples):
+    t = np.linspace(0, 1, samples + 2)
+    z = np.linspace(s[:-1], s[1:], len(t), axis=1)
+    state = np.linspace(x[:-1], x[1:], len(t), axis=1)
+    grid = z.ravel()
+    speed = np.sqrt(state.reshape(-1, 1))
+    accel = np.repeat(np.diff(x) / (2 * np.diff(s)) if u is None else u, len(t))[
+        :, None
+    ]
+
+    def jet(order):
+        values = _host(path(grid, order))
+        if isinstance(path, PiecewisePolynomial) or type(path).__module__.startswith(
+            "scipy.interpolate"
+        ):
+            values = np.moveaxis(values, getattr(path, "axis", 0), 0)
+        return values.reshape(len(grid), -1)
+
+    tangent = jet(1)
+    margin = np.full(len(grid), np.inf)
+
+    def compare(y, b):
+        if b.shape[-2:] != (tangent.shape[1], 2):
+            raise ValueError("joint limit dimension mismatch")
+        margin[:] = np.minimum(
+            margin, np.minimum(y - b[..., 0], b[..., 1] - y).min(axis=1)
+        )
+
+    if "vlim" in limits:
+        compare(tangent * speed, limits["vlim"])
+    if "varying" in limits:
+        _, lo, hi = limits["varying"].limits(grid, tangent)
+        compare(tangent * speed, np.stack([lo, hi], -1))
+    if "alim" in limits:
+        compare(tangent * accel + jet(2) * state.reshape(-1, 1), limits["alim"])
+    if "tau_lim" in limits:
+        c = limits["tau_lim"]
+        a, b, bias, *_ = c._raw_params(path, grid)
+        compare(a * accel + b * state.reshape(-1, 1) + bias, c.tau_lim)
+    if not np.isfinite(margin).all():
+        raise ValueError("nonfinite physical sample")
+    return z, margin.reshape(z.shape), tangent.shape[1]
+
+
+def verify_between_nodes(
+    path,
+    traj_or_profile,
+    constraints,
+    *,
+    samples=65,
+    remainders=None,
+    method="enclose",
+    depth=6,
+):
+    """Check a trajectory, Profile or (s,x) pair, with samples interior points per stage.
+
+    Certified remainders are absolute additive intervals broadcast to
+    (stages,dof,2) under tangent and curvature. Optional coefficients are
+    ascending local tangent powers (stages,dof,4), default zero. Curvature
+    is their derivative divided by the span plus its own remainder.
+    For torque, effort encloses errors in a,b,c with shape (stages,dof,3,2)
+    around effort_coefficients (stages,dof,3,3), ascending powers, default zero.
+    The caller guarantees these intervals over each entire closed stage.
+    """
+    if (
+        method not in ("sample", "enclose")
+        or not isinstance(samples, int)
+        or samples < 1
+        or not 0 <= depth <= 12
+    ):
+        raise ValueError("expected sample or enclose, positive samples and depth 0..12")
+    s, x, u = _profile(traj_or_profile)
+    limits = _constraints(constraints)
+    z, margin, dof = _sample(path, s, x, u, limits, samples)
+    model = _model(path, s, limits, dof, remainders) if method == "enclose" else None
+    evidence = [[] for _ in s[:-1]]
+    if model is not None:
+        for i, v, w in _native.check_stages(
+            model, s.tolist(), x.tolist(), None if u is None else u.tolist(), depth
+        ):
+            evidence[i].append((v, w))
+    stages = []
+    for i, checks in enumerate(evidence):
+        j = margin[i].argmin()
+        worst = float(margin[i, j])
+        exact = next((Fraction(w) for _, w in checks if w is not None), None)
+        witness = None
+        if exact is not None:
+            verdict, witness = "violated", float(exact)
+        elif checks and all(v == "proven" for v, _ in checks):
+            verdict = "proven"
+        elif worst < 0:
+            verdict, witness = "violated", float(z[i, j])
+        else:
+            verdict = "sampled"
+        stages.append(StageReport(i, verdict, worst, witness, exact))
+    return InterNodeReport(tuple(stages))
+
+
+def refine_grid(
+    path,
+    constraints,
+    *,
+    gridpoints=None,
+    scheme="collocation",
+    mu=1e-3,
+    budget=None,
+    max_rounds=8,
+    max_nodes=4096,
+    depth=6,
+    max_iterations=100,
+    warm=True,
+    v_start=0.0,
+    v_end=0.0,
+):
+    """Refine a polynomial path with fixed endpoint speeds. max_rounds counts additional solves."""
+    poly = _polynomial(path)
+    if poly is None or scheme not in ("collocation", "interpolation"):
+        raise ValueError(
+            "expected polynomial segments of degree <=4 and collocation or interpolation"
+        )
+    knots, p = poly
+    s = (
+        np.linspace(knots[0], knots[-1], 17)
+        if gridpoints is None
+        else _mesh(gridpoints)
+    )
+    s = np.union1d(s, knots[(knots > s[0]) & (knots < s[-1])])
+    constraints = tuple(constraints)
+    limits = _constraints(constraints)
+    if any(
+        v.shape != (p.shape[1], 2) for k, v in limits.items() if k in ("vlim", "alim")
+    ):
+        raise ValueError("joint limit dimension mismatch")
+    model = _model(path, s, limits, p.shape[1], None)
+    if (
+        model is None
+        or not np.isfinite([v_start, v_end, mu]).all()
+        or min(v_start, v_end) < 0
+        or mu <= 0
+        or (budget is not None and (not np.isfinite(budget) or budget <= 0))
+    ):
+        raise ValueError(
+            "expected constant joint limits, nonnegative endpoint speeds and positive mu and budget"
+        )
+    fixed = [float(v_start) ** 2] + [None] * (len(s) - 2) + [float(v_end) ** 2]
+    config = (
+        scheme == "interpolation",
+        mu,
+        budget,
+        max_rounds,
+        max_nodes,
+        depth,
+        max_iterations,
+        warm,
+    )
+    termination, history, last = _native.refine_stages(model, s.tolist(), fixed, config)
+    history = tuple(RefinementRound(*row) for row in history)
+    if last is None:
+        return RefinementResult(termination, history, None, None, None)
+    s, x, seconds = last
+    s, x = np.asarray(s), np.asarray(x)
+    u = np.diff(x) / (2 * np.diff(s))
+    profile = Profile(s, x, u, seconds, np.sqrt(x), u)
+    report = verify_between_nodes(path, profile, constraints, depth=depth)
+    if termination == "Proven" and report.verdict != "proven":
+        termination = "Precision"
+    return RefinementResult(termination, history, s, profile, report)

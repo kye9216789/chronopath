@@ -579,6 +579,47 @@ impl Grid {
         options: Options,
         cost: Option<&QuadraticCost>,
     ) -> Result<(Solution, System), Failure> {
+        self.solve_seeded(options, cost, None)
+    }
+    pub(crate) fn refined_barrier(
+        &self,
+        options: Options,
+        warm: Option<&[f64]>,
+    ) -> Result<(Solution, bool), Failure> {
+        let seed = warm.and_then(|x| {
+            let mut bounded: Vec<_> = self.fixed.iter().map(Option::is_some).collect();
+            for (i, rows) in self.stages.iter().enumerate() {
+                for r in rows {
+                    if r.row.a == 0. && r.row.b != 0. {
+                        bounded[i + usize::from(matches!(r.at, crate::grid::Endpoint::Right))] =
+                            true;
+                    }
+                }
+            }
+            if !bounded.into_iter().all(|b| b) {
+                return None;
+            }
+            let solver = Newton::from_grid(self, options.mu).ok()?;
+            let s = solver.slacks(x)?;
+            Some((
+                crate::interior::Interior {
+                    x: x.to_vec(),
+                    inequalities: s.len(),
+                    min_slack: None,
+                },
+                s,
+            ))
+        });
+        let used = seed.is_some();
+        self.solve_seeded(options, None, seed)
+            .map(|(p, _)| (p, used))
+    }
+    fn solve_seeded(
+        &self,
+        options: Options,
+        cost: Option<&QuadraticCost>,
+        warm: Option<(crate::interior::Interior, Vec<f64>)>,
+    ) -> Result<(Solution, System), Failure> {
         if cost.is_some_and(|c| !c.valid(self.spans.len())) {
             return Err(Failure::InvalidInput);
         }
@@ -588,15 +629,16 @@ impl Grid {
         {
             return Err(Failure::InvalidOptions);
         }
-        let (seed, mut s, mut solver) = if let Some((seed, slacks)) = self.fast_phase_one() {
-            (seed, slacks, Newton::from_grid(self, options.mu)?)
-        } else {
-            let problem = Problem::new(self)?;
-            let seed = problem.bounded_seed()?.ok_or(Failure::Unbounded)?;
-            let solver = Newton::new(&problem, options.mu)?;
-            let slacks = solver.slacks(&seed.x).ok_or(Failure::Numerical)?;
-            (seed, slacks, solver)
-        };
+        let (seed, mut s, mut solver) =
+            if let Some((seed, slacks)) = warm.or_else(|| self.fast_phase_one()) {
+                (seed, slacks, Newton::from_grid(self, options.mu)?)
+            } else {
+                let problem = Problem::new(self)?;
+                let seed = problem.bounded_seed()?.ok_or(Failure::Unbounded)?;
+                let solver = Newton::new(&problem, options.mu)?;
+                let slacks = solver.slacks(&seed.x).ok_or(Failure::Numerical)?;
+                (seed, slacks, solver)
+            };
         solver.cost = cost;
         let mut x = seed.x;
         let continuation = options.mu < 1e-3 && options.max_iterations > 0;

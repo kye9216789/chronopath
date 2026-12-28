@@ -107,6 +107,25 @@ trajectory = algo.compute_trajectory(0, 0)
 print(trajectory.duration)
 ```
 
+### Check between nodes
+
+```python
+import chronopath as cp
+import chronopath.toppra as ta
+path = ta.PolynomialPath([0., 1., 2., -4/3])
+limits = [ta.constraint.JointVelocityConstraint([1.9])]
+report = cp.verify_between_nodes(path, ([0., 1.], [1., 1.]), limits)
+print(report.verdict, report.witness)
+```
+
+The pair holds gridpoints and squared speeds. For constant acceleration,
+`retime(..., certify="enclose")` attaches the report to `diagnostics.internode`.
+`proven` covers each closed stage under the polynomial model or supplied
+remainder bounds. `sampled` means samples passed without a proof, including
+general paths and torque callbacks without enclosures. `violated` gives a
+counterexample. Margins are sampled. Use `cp.refine_grid` for polynomial
+joint limits and check its time-gap budget separately from physical feasibility.
+
 ### Request a duration or add uncertainty
 
 Reuse the path and constraints above. A requested time must be attainable.

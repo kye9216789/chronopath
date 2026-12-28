@@ -142,3 +142,64 @@ fn failed_next_solve_keeps_snapshot() {
     ));
     assert_eq!(r.last.unwrap().nodes, [0., 1.]);
 }
+
+#[test]
+fn dedup_schemes_and_stalled_budget() {
+    let mut path = model();
+    path.efforts.clear();
+    let nodes = [0., 0.25, 0.5, 0.75, 1.];
+    let fixed = [Some(0.), None, None, None, Some(0.)];
+    for (scheme, m) in [(Scheme::Collocation, 17), (Scheme::Interpolation, 25)] {
+        let r = path
+            .refine_with(
+                &nodes,
+                &fixed,
+                Options {
+                    tolerance: 1e-25,
+                    ..op()
+                },
+                LIMITS,
+                Settings {
+                    scheme,
+                    budget: Some(1e-6),
+                    warm: true,
+                },
+            )
+            .unwrap();
+        let h = &r.history[0];
+        assert_eq!(h.inequalities, m);
+        assert_eq!(h.status, Status::Stalled);
+        assert!(matches!(h.budget, Some(chronopath::budget::Budget::Met(_))));
+        assert_eq!(r.termination, Termination::Proven);
+    }
+}
+
+#[test]
+fn warm_parity_and_precision_stop() {
+    let mut p = model();
+    p.efforts[0].limits = b(1.01);
+    let run = |warm| {
+        p.refine_with(
+            &[0., 1.],
+            &[Some(1.); 2],
+            op(),
+            Limits { depth: 0, ..LIMITS },
+            Settings {
+                warm,
+                ..Settings::default()
+            },
+        )
+        .unwrap()
+    };
+    let a = run(true);
+    let b = run(false);
+    assert!(a.history[1].warm);
+    assert!(!b.history[1].warm);
+    assert!((a.last.unwrap().solution.seconds - b.last.unwrap().solution.seconds).abs() < 1e-8);
+    p.efforts.clear();
+    p.axes[0].velocity = Bounds::new(-1., 1.).unwrap();
+    p.axes[0].tangent = [1., 2f64.powi(-55), 0., 0.];
+    let r = p.refine(&[0., 1.], &[Some(1.); 2], op(), LIMITS).unwrap();
+    assert_eq!(r.termination, Termination::Precision);
+    assert_eq!(r.history.len(), 1);
+}
