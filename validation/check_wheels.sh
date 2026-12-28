@@ -78,37 +78,60 @@ elif framework == "jax":
     import jax
     assert jax.default_backend() == "gpu" and chronopath.has_cuda()
     assert not jax.config.jax_disable_jit
+elif framework == "cpu":
+    assert not chronopath.has_cuda()
 else:
-    assert framework == "cpu" and not chronopath.has_cuda()
+    assert framework == "compat"
 
 class Required:
     def __init__(self):
-        self.skips = []
-        self.selected = set()
+        self.collected = {}
+        self.deselected = set()
+        self.forbidden = set()
+        self.passed_calls = set()
 
-    def pytest_collection_finish(self, session):
-        for item in session.items:
-            self.selected.add((item.path.resolve(), item.name))
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collection_modifyitems(self, items):
+        for item in items:
+            self.collected[item.nodeid] = (item.path.resolve(), item.name)
+
+    def pytest_deselected(self, items):
+        self.deselected.update(item.nodeid for item in items)
 
     def pytest_collectreport(self, report):
-        if report.skipped:
-            self.skips.append(report.nodeid)
+        if report.skipped or report.failed:
+            self.forbidden.add(report.nodeid)
 
-    pytest_runtest_logreport = pytest_collectreport
+    def pytest_runtest_logreport(self, report):
+        if report.skipped or report.failed or getattr(report, "wasxfail", None) is not None:
+            self.forbidden.add(report.nodeid)
+        elif report.when == "call" and report.passed:
+            self.passed_calls.add(report.nodeid)
 
 guard = Required()
-status = pytest.main(["-p", "no:cacheprovider", "-q", "-rs", *modules], plugins=[guard])
+status = pytest.main(["-o", "addopts=", "-p", "no:cacheprovider", "-q", "-rs", *modules], plugins=[guard])
 if status:
     raise SystemExit(status)
-if guard.skips:
-    raise SystemExit(f"{len(guard.skips)} skipped: {guard.skips[0]}")
+if guard.deselected:
+    raise SystemExit(f"{len(guard.deselected)} deselected: {min(guard.deselected)}")
+if guard.forbidden:
+    raise SystemExit(f"{len(guard.forbidden)} skipped, xfailed, xpassed or failed: {min(guard.forbidden)}")
+if not guard.collected:
+    raise SystemExit("No tests collected")
+missing = guard.collected.keys() - guard.passed_calls
+if missing:
+    raise SystemExit(f"{len(missing)} missing passed calls: {min(missing)}")
+passed = [guard.collected[nodeid] for nodeid in guard.passed_calls]
+if framework == "compat":
+    assert sum(name.startswith("test_installed_spline[") for _, name in passed) == 12
 for module in modules:
-    names = {name for path, name in guard.selected if path == Path(module).resolve()}
-    assert names, f"No tests selected in {module}"
-    print(f"{Path(module).name}: {len(names)} tests")
-    if Path(module).name == "test_resident_torch.py":
+    module = Path(module).resolve()
+    names = {name for path, name in passed if path == module}
+    assert names, f"No passed calls in {module}"
+    print(f"{module.name}: {len(names)} passed")
+    if module.name == "test_resident_torch.py":
         assert "test_capture" in names and any(n.startswith("test_steps[cuda-") for n in names)
-    if Path(module).name == "test_resident_jax.py":
+    if module.name == "test_resident_jax.py":
         assert any(n.startswith("test_steps[") for n in names)
 PY
 }
@@ -194,11 +217,7 @@ PY
         if [[ $mode == core ]]; then
             "$py" -I "$root/bindings/example.py"
         else
-            "$py" -I -B -m pytest -p no:cacheprovider -q -rs --junitxml="$d/results.xml" "$root/compat/tests"
-            "$py" -I -c 'import sys, xml.etree.ElementTree as ET
-cases = ET.parse(sys.argv[1]).findall(".//testcase")
-assert len([c for c in cases if c.get("name").startswith("test_installed_spline[")]) == 12
-assert not any(c.find("skipped") is not None for c in cases)' "$d/results.xml"
+            require_tests "$py" compat "$root"/compat/tests/test_*.py
             if $regressions; then
                 uv pip install --python "$py" jax==0.12.2
                 "$py" -I -m pip check
