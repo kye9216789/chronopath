@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import test_resident_torch as cases
 from chronopath import resident, trajectory
+from chronopath.constraints import terminal_feasible
 
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
@@ -68,3 +69,25 @@ def test_terminal_boundaries(dtype):
 
         for check in (run, jax.jit(run)):
             np.testing.assert_array_equal(check(jnp.asarray(rows)), expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_terminal_subnormal_coefficients(dtype):
+    t = np.finfo(dtype).smallest_subnormal
+    m = np.finfo(dtype).smallest_normal
+    scales = [t, -t, m - t, t - m, m, -m, 0.0, -0.0]
+    expected = [True] * 6 + [False, False]
+    rows = np.tile(
+        np.array([1, 0, -2, 2], dtype), (len(scales), len(cases.NODES), 1, 1)
+    )
+    rows[:, -1, 0, 0] = scales
+    rows[:, -1, 0, 2:] = [t, 2 * t]
+
+    def run(data):
+        direct = terminal_feasible(data[:, -1], 0.25, xp=jnp)
+        return direct, cases.collocate(data, backend)[0]
+
+    with jax.enable_x64():
+        for check in (run, jax.jit(run)):
+            for mask in check(jnp.asarray(rows)):
+                np.testing.assert_array_equal(mask, expected)

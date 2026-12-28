@@ -310,13 +310,15 @@ def terminal_feasible(rows, x, *, xp, c=0.0):
         raise ValueError("expected (..., rows, 4) terminal coefficients")
     a, b, lo, hi = (rows[..., i] for i in range(4))
     c = _broadcast(c, a, xp)
-    negative = _bits(a, xp) < 0
+    bits = _bits(a, xp)
+    negative = bits < 0
     lower = xp.where(negative, -hi, lo)
     upper = xp.where(negative, -lo, hi)
     b, c = (xp.where(negative, -v, v) for v in (b, c))
     zero = xp.zeros_like(a[..., :1])
-    unit = xp.where((_bits(xp.abs(a), xp) == 0).all(-1)[..., None], 1.0, zero)
-    a = xp.concatenate((xp.abs(a), unit), -1)
+    magnitude = bits & xp.iinfo(bits.dtype).max
+    unit = xp.where((magnitude == 0).all(-1)[..., None], 1.0, zero)
+    a = xp.concatenate((magnitude.view(a.dtype), unit), -1)
     lower, upper, b, c = (xp.concatenate((v, zero), -1) for v in (lower, upper, b, c))
     one = xp.ones_like(a)
     x = xp.broadcast_to(_broadcast(x, a[..., 0], xp)[..., None], a.shape)
