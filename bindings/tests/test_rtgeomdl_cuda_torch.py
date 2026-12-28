@@ -27,7 +27,7 @@ def setup_curve(case):
     spec, *data = case
     p, w, v, a = (torch.tensor(x, device="cuda") for x in data)
     layer = rt.NurbsCurveLayer(
-        KNOTS, 3, spec.nodes, deriv_order=2, dtype=torch.float32, device="cuda"
+        KNOTS, 3, spec.nodes, deriv_order=2, dtype=p.dtype, device="cuda"
     )
 
     def solve(jet):

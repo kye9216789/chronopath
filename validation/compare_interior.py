@@ -49,8 +49,8 @@ def run(lower, upper, slope):
 if __name__ == "__main__":
     rng = np.random.default_rng(9201)
     cases = [
-        run(float(l), float(l + w), float(s))
-        for l, w, s in rng.uniform([-2, 0.1, -1], [2, 2, 2], size=(40, 3))
+        run(float(left), float(left + w), float(s))
+        for left, w, s in rng.uniform([-2, 0.1, -1], [2, 2, 2], size=(40, 3))
     ]
     cases.extend(run(0.0, 0.0, s) for s in (0.0, 0.5, 1.0))
     strict = [v for v in cases if not isinstance(v, str)]

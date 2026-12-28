@@ -4,7 +4,7 @@ from math import comb
 import numpy as np
 import pytest
 
-from chronopath import kinematics, trajectory
+from chronopath import has_metal, kinematics, trajectory
 from chronopath.nurbs import DynamicNurbsPath
 from chronopath.paths import PiecewisePolynomial
 
@@ -240,6 +240,10 @@ def test_solver(device):
     array = factory(device, device != "cpu")
     loss = problem(torch, array, solve, "metal" if device == "mps" else device)
     args = [array(a).requires_grad_() for a in (CONTROLS, WEIGHTS, TIMES)]
+    if device == "mps" and not has_metal():
+        with pytest.raises(RuntimeError, match="MPS requires a Metal wheel"):
+            loss(*args)
+        return
     value = loss(*args)
     check_solver(
         host(value), list(map(host, torch.autograd.grad(value, args))), device != "cpu"
@@ -328,6 +332,10 @@ def test_failed_solver(device):
         solve_with_status,
         "metal" if device == "mps" else device,
     )
+    if device == "mps" and not has_metal():
+        with pytest.raises(RuntimeError, match="MPS requires a Metal wheel"):
+            loss(p.requires_grad_())
+        return
     value, status = loss(p.requires_grad_())
     (gradient,) = torch.autograd.grad(value, p)
     check_failed(host(value), tuple(map(host, status)), host(gradient))
