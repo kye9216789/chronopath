@@ -147,3 +147,68 @@ fn right_endpoint_projection_keeps_exact_coefficients_and_bounds() {
         assert!(r.seconds.is_none());
     }
 }
+
+#[test]
+fn retry_rejects_downstream_loss_with_or_without_redundant_row() {
+    for (scale, ulps, end) in [(1., 3., 0.), (2f64.powi(52), 2., 1.)] {
+        let offset = 1. / 3. - ulps * 2f64.powi(-54);
+        for redundant in [false, true] {
+            let mut g = ReachGrid::new(&[0., 0.5, 1., 1.5, 2.]).unwrap();
+            if redundant {
+                g.add(0, 1., 2., f64::NEG_INFINITY, 2.).unwrap();
+            }
+            g.add(1, 0., 1., 0., 1.).unwrap();
+            g.add(1, 12., 6., f64::NEG_INFINITY, -2.).unwrap();
+            g.add(1, 12., 1., -7., f64::INFINITY).unwrap();
+            g.add(2, 1., 1. - scale, f64::NEG_INFINITY, -scale * offset)
+                .unwrap();
+            let r = g.reachability(point(0.), point(end)).unwrap();
+            assert_eq!(r.status, Status::UnresolvedPredicate);
+            assert!(r.x.is_empty() && r.u.is_empty() && r.seconds.is_none());
+        }
+    }
+}
+
+#[test]
+fn retry_rejects_amplification_before_decreasing_successor() {
+    for (steps, cruise, gain) in [(1, 0, 2f64.powi(40)), (41, 0, 2.), (41, 50, 2.)] {
+        let narrow = steps + cruise;
+        let nodes: Vec<_> = (0..=narrow + 2).map(|i| i as f64 * 0.5).collect();
+        for (cap, end) in [(1000., 0.), (1.5, 2.)] {
+            let mut g = ReachGrid::new(&nodes).unwrap();
+            for i in 0..steps {
+                g.add(i, 1., 1. - gain, 1. - gain, 1. - gain).unwrap();
+            }
+            for i in steps..narrow {
+                g.add(i, 1., 0., 0., 0.).unwrap();
+            }
+            let a = 1023. / 1024.;
+            let e = 2f64.powi(-53);
+            g.add(narrow, 0., 1., 0., 1.).unwrap();
+            g.add(narrow, a, a, f64::NEG_INFINITY, 0.5).unwrap();
+            g.add(narrow, a, a - e, 0.5 - e, f64::INFINITY).unwrap();
+            g.add(narrow + 1, 1., 2., f64::NEG_INFINITY, cap).unwrap();
+            let r = g
+                .reachability(
+                    Interval::new(0., 1.).unwrap(),
+                    Interval::new(0., end).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(r.status, Status::UnresolvedPredicate);
+            assert!(r.x.is_empty() && r.u.is_empty() && r.seconds.is_none());
+        }
+    }
+}
+
+#[test]
+fn retry_accepts_improved_decreasing_successor() {
+    let mut g = ReachGrid::new(&[0., 0.5, 1., 1.5, 2.]).unwrap();
+    g.add(1, 0., 1., 0., 1.).unwrap();
+    g.add(1, 3., 3., f64::NEG_INFINITY, 1.).unwrap();
+    g.add(1, 3., 0., -2., f64::INFINITY).unwrap();
+    g.add(2, 1., 2., f64::NEG_INFINITY, 0.5).unwrap();
+    let r = g.reachability(point(0.), point(0.)).unwrap();
+    assert_eq!(r.status, Status::Ok);
+    assert!(!r.monotone_successor);
+    assert_eq!(r.x, [0., 1f64.next_down(), 1. / 3., 0.5 - 1. / 3., 0.]);
+}

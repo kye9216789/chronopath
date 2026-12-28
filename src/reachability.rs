@@ -336,7 +336,7 @@ impl ReachGrid {
 }
 
 fn near_greedy(state: &Q, upper: &Q, relative_budget: f64) -> Result<(), Error> {
-    if upper - state > upper * q(relative_budget) {
+    if state < upper && upper - state > upper * q(relative_budget) {
         return Err(Error::Numerical);
     }
     Ok(())
@@ -512,7 +512,7 @@ impl Chain<'_> {
             .ok_or(Error::Numerical)?;
         const RETRY_RELATIVE_BUDGET: f64 = 1. / (1_u64 << 40) as f64;
         if retry {
-            near_greedy(&x, &ceiling, RETRY_RELATIVE_BUDGET)?;
+            near_greedy(&x, &ceiling, f64::EPSILON)?;
         }
         result.x.push(export_witness(&x)?);
         let mut seconds = 0.;
@@ -525,7 +525,7 @@ impl Chain<'_> {
                 None
             };
             let mut tied = false;
-            let mut decreasing_limit: Option<Q> = None;
+            let mut next_ceiling = unrestricted.clone();
             for row in &self.stages[i] {
                 let d = if row.a > Q::zero() {
                     row.original.bounds.upper
@@ -544,14 +544,15 @@ impl Chain<'_> {
                     )
                 };
                 let y = successor(&x);
-                if compare(&quotient(&product(span, &b), &a), &q(1.)).is_gt() {
-                    monotone = false;
+                let decreasing = compare(&quotient(&product(span, &b), &a), &q(1.)).is_gt();
+                monotone &= !decreasing;
+                if retry || decreasing {
                     let limit = successor(&ceiling);
-                    if decreasing_limit
+                    if next_ceiling
                         .as_ref()
                         .is_none_or(|v| compare(&limit, v).is_lt())
                     {
-                        decreasing_limit = Some(limit);
+                        next_ceiling = Some(limit);
                     }
                 }
                 if retry && unrestricted.as_ref().is_none_or(|v| compare(&y, v).is_lt()) {
@@ -572,7 +573,7 @@ impl Chain<'_> {
             };
             let mut target = &y;
             if !retry
-                && let Some(limit) = &decreasing_limit
+                && let Some(limit) = &next_ceiling
                 && limit >= &inner[i + 1].lo
                 && limit < &y
             {
@@ -600,8 +601,6 @@ impl Chain<'_> {
                 result.greedy_stop_stage = Some(i);
                 return Ok(());
             }
-            ceiling = target.clone();
-            round_outward(&mut ceiling, true)?;
             let acc = quotient(&difference(&state, &x), span);
             let u = export_witness(&acc)?;
             let greedy = if state == x && next == nearest && *target != state {
@@ -609,6 +608,15 @@ impl Chain<'_> {
             } else {
                 u
             };
+            ceiling = if retry {
+                next_ceiling.ok_or(Error::Numerical)?
+            } else {
+                target.clone()
+            };
+            round_outward(&mut ceiling, true)?;
+            if retry {
+                near_greedy(&state, &ceiling, RETRY_RELATIVE_BUDGET)?;
+            }
             let u = [greedy, u, u.next_down(), u.next_up()]
                 .into_iter()
                 .find(|v| {
