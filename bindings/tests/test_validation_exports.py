@@ -101,8 +101,13 @@ def test_host_clock(backend):
         backend=backend,
     )
     assert r.status == "Ok"
+    extended = ta.PolynomialPath([0, 1], s_end=2)
+    t = np.nextafter(r.trajectory.times[-1], 0.0)
+    state = cp.clock.evaluate(r.trajectory.s, r.trajectory.packed, t)
+    expected = "sampled" if state.s > 1 else "proven"
     for value in (r.profile, r.trajectory):
-        assert cp.verify_between_nodes(LINE, value, LIMITS).verdict == "proven"
+        assert cp.verify_between_nodes(LINE, value, LIMITS).verdict == expected
+        assert cp.verify_between_nodes(extended, value, LIMITS).verdict == "proven"
     with pytest.raises(ValueError, match="timing"):
         cp.verify_between_nodes(LINE, r.profile._replace(T=r.profile.T * 1.01), LIMITS)
 
@@ -113,7 +118,9 @@ def test_fp32_clock_boundary():
     u = np.zeros_like(s[:-1])
     edge = np.float32(1 + 2 * len(s) * np.finfo(np.float32).eps)
     profile = Profile(s, x, u, edge, x, u)
-    assert cp.verify_between_nodes(LINE, profile, LIMITS).verdict == "proven"
+    assert cp.verify_between_nodes(LINE, profile, LIMITS).verdict == "sampled"
+    extended = ta.PolynomialPath([0, 1], s_end=2)
+    assert cp.verify_between_nodes(extended, profile, LIMITS).verdict == "proven"
     with pytest.raises(ValueError, match="timing"):
         cp.verify_between_nodes(
             LINE, profile._replace(T=np.nextafter(edge, np.float32(np.inf))), LIMITS
@@ -154,7 +161,9 @@ def test_widened_clock_requires_lossless_total():
     u = np.array([1.5], np.float32)
     total = float(np.float32(2 / 3))
     p = Profile(s, x, u, total, np.sqrt(x), u)
-    assert cp.verify_between_nodes(LINE, p, LIMITS).verdict == "proven"
+    assert cp.verify_between_nodes(LINE, p, LIMITS).verdict == "sampled"
+    extended = ta.PolynomialPath([0, 1], s_end=2)
+    assert cp.verify_between_nodes(extended, p, LIMITS).verdict == "proven"
     with pytest.raises(ValueError, match="timing"):
         cp.verify_between_nodes(LINE, p._replace(T=np.nextafter(total, np.inf)), LIMITS)
     s = np.array([0.0, 0.7])
@@ -232,12 +241,13 @@ def test_exact_clock_remainder_alignment():
     assert report.verdict == "proven"
 
 
-def test_remainder_switch_uses_active_acceleration():
+@pytest.mark.parametrize("packed", [False, True])
+def test_remainder_switch_uses_active_acceleration(packed):
     s = np.array([1.0, 1.75, 2.5])
     path = ta.PiecewisePolynomialPath(s, [[0, 5], [1, 1], [0, 0.75]])
     speed = np.array([0.5, 1.0, 0.5])
     traj = ta.ParametrizeConstAccel(
-        path, s, speed, packed=np.r_[speed**2, 0.5, -0.5, 2.0]
+        path, s, speed, packed=np.r_[speed**2, 0.5, -0.5, 2.0] if packed else None
     )
     rem = {
         "coefficients": [[[1, 0, 0, 0]], [[1, 7.5, 0, 0]]],
@@ -275,3 +285,12 @@ def test_curved_position_quantization(dtype):
     state = cp.trajectory.evaluate(path, s, np.r_[x, u, total], dtype(ulp / 4))
     assert state.q_dot.item() == 2
     assert cp.verify_between_nodes(path, p, [V([1.7])]).verdict == "sampled"
+
+    if dtype == np.float64:
+        traj = ta.ParametrizeConstAccel(path, s, np.sqrt(x))
+        assert cp.verify_between_nodes(path, traj, [V([1.7])]).verdict == "sampled"
+        assert cp.verify_between_nodes(path, traj, [V([4])]).verdict == "proven"
+        assert cp.verify_between_nodes(path, (s, x), [V([1.7])]).verdict == "proven"
+        traj.times[-1] *= 2
+        with pytest.raises(ValueError, match="timing"):
+            cp.verify_between_nodes(path, traj, [V([4])])

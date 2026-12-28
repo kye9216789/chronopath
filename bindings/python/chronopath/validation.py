@@ -7,6 +7,7 @@ from math import inf, isfinite, nextafter
 import numpy as np
 
 from . import _native
+from .clock import _stage_data
 from .grid import _mesh
 from .paths import PiecewisePolynomial, _namespace
 from .retime import Profile, _host, _path_reference
@@ -230,11 +231,14 @@ def _execution_bounds(grid, start, stop, rate, times, dtype, final):
 
     The forward displacement is nonnegative once the rounded mean speed
     is bounded below by zero. At a terminal stop, the reverse displacement
-    must stay inside this same stage, or the proof is withheld.
+    must stay inside this same stage, or the proof is withheld. The terminal
+    time itself uses the knot directly, so forward offsets exclude it.
     """
     left, knot = map(Fraction, grid)
     dt = Fraction(times[1]) - Fraction(times[0])
     last = times[1] if dtype == np.float32 else nextafter(times[1], times[0])
+    if final and dtype == np.float32 and float(dtype(times[1])) == times[1]:
+        last = np.nextafter(dtype(times[1]), dtype(times[0]))
     elapsed = Fraction(float(dtype(last) - dtype(times[0])))
     errors = _clock_errors(left, start, rate, elapsed, dtype)
     if errors is None:
@@ -326,40 +330,48 @@ def _clock_stage(model, poly, limits, left, rate, execution, need_lower, depth):
 def _clock_proof(poly, limits, clock, s, x, u, model, depth):
     v, times, single = clock
     curved = poly is not None and np.any(poly[1][:, :, 1:])
-    if poly is None or curved or np.any(np.diff(poly[1], axis=0)):
-        bounds = limits.get("vlim")
-        need_lower = (
-            (bounds is not None and ((bounds[:, 0] > 0) | (bounds[:, 1] < 0)).any())
-            or ("alim" in limits and (curved or poly is None))
-            or "tau_lim" in limits
-        )
-        safe = np.empty(len(u), dtype=bool)
-        for i, rate in enumerate(u):
-            start, stop = Fraction(v[i]), Fraction(v[i + 1])
-            rate = Fraction(rate)
-            if poly is None or single:
-                dt = Fraction(times[i + 1]) - Fraction(times[i])
-                end = start + rate * dt
-                safe[i] = (
-                    start**2 == Fraction(x[i])
-                    and end == stop
-                    and end**2 == Fraction(x[i + 1])
-                    and (start + end) * dt == 2 * (Fraction(s[i + 1]) - Fraction(s[i]))
-                )
-                if not safe[i]:
-                    continue
-            try:
-                dtype = np.float32 if single else np.float64
-                grid = s[i : i + 2]
-                execution = _execution_bounds(
-                    grid, start, stop, rate, times[i : i + 2], dtype, i == len(u) - 1
-                )
-                safe[i] = _clock_stage(
-                    model, poly, limits, grid[0], rate, execution, need_lower, depth
-                )
-            except OverflowError:
-                safe[i] = False
+    constant = poly is not None and not curved and not np.any(np.diff(poly[1], axis=0))
+    bounds = limits.get("vlim")
+    need_lower = (
+        (bounds is not None and ((bounds[:, 0] > 0) | (bounds[:, 1] < 0)).any())
+        or ("alim" in limits and (curved or poly is None))
+        or "tau_lim" in limits
+    )
+    safe = np.empty(len(u), dtype=bool)
+    for i, rate in enumerate(u):
+        start, stop = Fraction(v[i]), Fraction(v[i + 1])
+        rate = Fraction(rate)
+        if not constant and (poly is None or single):
+            dt = Fraction(times[i + 1]) - Fraction(times[i])
+            end = start + rate * dt
+            safe[i] = (
+                start**2 == Fraction(x[i])
+                and end == stop
+                and end**2 == Fraction(x[i + 1])
+                and (start + end) * dt == 2 * (Fraction(s[i + 1]) - Fraction(s[i]))
+            )
+            if not safe[i]:
+                continue
+        try:
+            dtype = np.float32 if single else np.float64
+            grid = s[i : i + 2]
+            execution = _execution_bounds(
+                grid, start, stop, rate, times[i : i + 2], dtype, i == len(u) - 1
+            )
+            if constant:
+                safe[i] = execution is not None and execution[0] <= model[0][-1]
+                continue
+            safe[i] = _clock_stage(
+                model, poly, limits, grid[0], rate, execution, need_lower, depth
+            )
+        except OverflowError:
+            safe[i] = False
+    if not constant:
         return safe
+    return safe & _constant_speed_proof(poly, limits, v, times, u, single)
+
+
+def _constant_speed_proof(poly, limits, v, times, u, single):
     last = times[1:] if single else np.nextafter(times[1:], times[:-1])
     dt = last - times[:-1]
     end = v[:-1] + u * dt
@@ -370,7 +382,7 @@ def _clock_proof(poly, limits, clock, s, x, u, model, depth):
         end = np.where(u >= 0, np.maximum(end, rounded), np.minimum(end, rounded))
     low = np.minimum(v[:-1], end)
     high = np.maximum(v[:-1], end)
-    if end[-1] <= 0:
+    if u[-1] < 0 and end[-1] <= 0:
         low[-1] = 0
         width = times[-1] - times[-2]
         reverse = v[-1] - u[-1] * width
@@ -446,6 +458,14 @@ def _profile(value):
         spans = 2 * np.diff(s)
     if not np.isfinite(spans).all():
         raise ValueError("nonfinite doubled span")
+    if isinstance(value, ParametrizeConstAccel) and u is None:
+        xp = _namespace(value.s)
+        ok, speed, prefix, rates = _stage_data(xp, value.s, value.packed)
+        times = _host(prefix)
+        if not bool(ok) or not np.array_equal(times, _host(value.times)):
+            raise ValueError("inconsistent packed trajectory timing")
+        clock = _host(speed).astype(float), times.astype(float), times.dtype == np.float32
+        return s, x, _host(rates).astype(float), clock
     if isinstance(value, Profile) and (u is None or total is None):
         raise ValueError("missing profile acceleration or timing")
     if total is not None:
@@ -762,7 +782,7 @@ def verify_between_nodes(
     For torque, effort encloses errors in a,b,c with shape (stages,dof,3,2)
     around effort_coefficients (stages,dof,3,3), ascending powers, default zero.
     The caller guarantees these intervals over each stage, including its one-sided limits.
-    Packed clocks also require coverage of rounded positions and speeds.
+    Trajectory and profile clocks also require coverage of rounded positions and speeds.
     A reachable switch is checked with the active acceleration. Uncovered
     clock ranges leave the stage sampled.
     """

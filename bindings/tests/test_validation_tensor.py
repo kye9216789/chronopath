@@ -322,3 +322,81 @@ def test_terminal_reverse_jump(parallel_scan):
                 cp.verify_between_nodes(jump, back, [A([1.1 * 2**50])]).verdict
                 == "sampled"
             )
+
+
+@pytest.fixture(
+    params=[("numpy", "cpu", "float64"), *devices()], ids=lambda spec: "-".join(spec)
+)
+def clock_array(request):
+    name, device, dtype = request.param
+    if name == "numpy":
+        yield lambda x: np.asarray(x, float), np.float64
+    else:
+        for array, _, _ in _tensor(name, device, dtype):
+            yield array, np.dtype(dtype).type
+
+
+def test_constant_tangent_domain(clock_array):
+    array, dtype = clock_array
+    s, v = array([0, 13.5]), array([9, 0])
+    packed = array([81, 0, -3, 3])
+    path = ta.PiecewisePolynomialPath(s, array([[[1]], [[0]]]))
+    query = array(3 - 2 * np.spacing(dtype(3)))
+    assert cp.clock.evaluate(s, packed, query).s.item() > 13.5
+    assert not cp.trajectory.evaluate(path, s, packed, query).valid.item()
+    profile = Profile(s, v * v, packed[2:3], packed[-1], v, packed[2:3])
+    for value in (
+        profile,
+        ta.ParametrizeConstAccel(path, s, v, packed=packed),
+        ta.ParametrizeConstAccel(path, s, v),
+    ):
+        assert cp.verify_between_nodes(path, value, [V([10])]).verdict == "sampled"
+
+
+def test_default_clock_quantization(clock_array):
+    array, dtype = clock_array
+    h = float(np.finfo(dtype).eps)
+    s = array([1, 1 + h])
+    path = ta.PiecewisePolynomialPath(s, array([[[-0.25 / h]], [[1]], [[0]]]))
+    traj = ta.ParametrizeConstAccel(path, s, array([1, 3]))
+    assert traj(array(h / 4), 1).item() == 2
+    for limit, expected in [(1.7, "sampled"), (4, "proven")]:
+        assert cp.verify_between_nodes(path, traj, [V([limit])]).verdict == expected
+
+    s = array([2, 2.75, 3.5])
+    path = ta.PiecewisePolynomialPath(s, array([[[0], [5]], [[1], [1]], [[0], [0.75]]]))
+    traj = ta.ParametrizeConstAccel(path, s, array([0.5, 1, 0.5]))
+    rem = {
+        "coefficients": [[[1, 0, 0, 0]], [[1, 7.5, 0, 0]]],
+        "tangent": [0, 0],
+        "curvature": [0, 0],
+    }
+    assert traj(array(np.nextafter(dtype(1), dtype(0))), 2).item() == 10.5
+    for limit, expected in [(10, "sampled"), (12, "proven")]:
+        report = cp.verify_between_nodes(path, traj, [A([limit])], remainders=rem)
+        assert report.verdict == expected
+
+
+def test_final_acceleration_from_rest(clock_array):
+    array, dtype = clock_array
+    left, right = (
+        (dtype(0.1), dtype(2.2)) if dtype == np.float32 else (dtype(0.2), dtype(1.2))
+    )
+    path = ta.PiecewisePolynomialPath(
+        array([0, left, 3]), array([[[100], [1]], [[0], [100 * left]]])
+    )
+    s = array([left, right])
+    for speed, t in [
+        (1, np.nextafter(dtype(0), dtype(1))),
+        (2.0 ** (-50 if dtype == np.float32 else -500), 2.0**-50),
+    ]:
+        rate = dtype(speed**2) / (dtype(2) * (right - left))
+        total = (right - left) / dtype(speed / 2)
+        packed = array([0, speed**2, rate, total])
+        clock = cp.clock.evaluate(s, packed, array(t))
+        state = cp.trajectory.evaluate(path, s, packed, array(t))
+        assert state.valid.item() and clock.s.item() >= left and clock.w.item() >= 0
+        assert 0 <= state.q_ddot.item() <= 2 * float(rate) <= 1
+        traj = ta.ParametrizeConstAccel(path, s, array([0, speed]), packed=packed)
+        report = cp.verify_between_nodes(path, traj, [A([2 * float(rate)])])
+        assert report.verdict == ("sampled" if dtype == np.float32 else "proven")
