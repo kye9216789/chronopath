@@ -33,7 +33,8 @@ class LinearConstraint(Constraint):
     """Canonical F(a u + b x + c) <= g, with optional simple bounds.
 
     Parameters can be constant or node-leading arrays. A callable first
-    argument or a subclass can supply the seven canonical arrays at once.
+    argument supplies raw node data like the array constructor. Subclass
+    overrides of compute_constraint_params supply final discretized rows.
     """
 
     constraint_type = ConstraintType.CanonicalLinear
@@ -54,7 +55,7 @@ class LinearConstraint(Constraint):
         self.params = a, b, c, F, g, ubound, xbound
         self.set_discretization_type(discretization_scheme)
 
-    def compute_constraint_params(self, path, gridpoints):
+    def compute_constraint_params(self, path, gridpoints, scaling=-1):
         if callable(self.params[0]):
             result = tuple(self.params[0](path, gridpoints))
             return result + self.params[5:] if len(result) == 5 else result
@@ -79,6 +80,8 @@ class LinearConstraint(Constraint):
 
 def _linear_blocks(params, grid, scheme):
     a, b, c, F, g, ub, xb = params
+    if any(_namespace(v) is not np for v in (a, b, c, F, g, ub, xb)):
+        raise NotImplementedError("canonical callbacks must return host arrays")
     n = len(grid)
     if a is not None:
         F = np.asarray(F, dtype=float)
@@ -122,7 +125,7 @@ class JointVelocityConstraint(LinearConstraint):
         self.vlim = _limits(vlim)
         self.dof = len(self.vlim)
 
-    def compute_constraint_params(self, path, gridpoints):
+    def compute_constraint_params(self, path, gridpoints, scaling=-1):
         from ...constraints import velocity_rows
 
         self._check_dimension(path)
@@ -149,6 +152,7 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
     def __init__(self, vlim_func):
         LinearConstraint.__init__(self)
         self.vlim_func = vlim_func
+        self.dof = len(_limits(vlim_func(0)))
 
     def limits(self, grid, tangent):
         bounds = np.stack([_limits(self.vlim_func(s)) for s in grid])
@@ -352,3 +356,23 @@ class JointTorqueConstraint(SecondOrderConstraint):
             a, b, c, *_ = self._raw_params(path, grid)
             rows = linear_rows(a, b, c, *self.tau_lim.T, xp=np)
         yield self.discretization_type, rows
+
+
+_NATIVE_CALLBACKS = (
+    LinearConstraint.compute_constraint_params,
+    JointVelocityConstraint.compute_constraint_params,
+    _SecondOrderRows.compute_constraint_params,
+)
+
+
+def _canonical_override(constraint):
+    """Keep native tensor and two-sided rows only for unmodified implementations."""
+    if not isinstance(constraint, LinearConstraint) and not (
+        hasattr(constraint, "get_constraint_type")
+        and constraint.get_constraint_type() == ConstraintType.CanonicalLinear
+    ):
+        return None
+    callback = constraint.compute_constraint_params
+    if getattr(callback, "__func__", None) in _NATIVE_CALLBACKS:
+        return None
+    return callback
