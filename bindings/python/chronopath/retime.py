@@ -510,11 +510,12 @@ def retime(
 
     if certify is not None:
         from dataclasses import replace
-        from .validation import verify_between_nodes
+        from .validation import _physical_constraints, verify_between_nodes
 
         if certify not in ("sample", "enclose") or parametrizer != "const_accel":
             raise ValueError("expected sample or enclose with constant acceleration")
         constraints = tuple(constraints)
+        _physical_constraints(constraints)
         result = retime(path, constraints, gridpoints=gridpoints, v_start=v_start,
                         v_end=v_end, parametrizer=parametrizer, mu=mu,
                         backend=backend, return_data=return_data)

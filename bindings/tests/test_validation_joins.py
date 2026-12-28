@@ -222,3 +222,88 @@ def test_unsupported_polynomial_joins(remainders):
             path, ([0, 1], [1, 1]), [V([1])], remainders=remainders
         )
         assert report.verdict == "sampled"
+
+
+def assert_unsupported(path, constraints, speed=1.0):
+    grid = [0.0, 1.0]
+    options = dict(gridpoints=grid, v_start=speed, v_end=speed)
+    for method in ("enclose", "sample"):
+        with pytest.raises(ValueError, match="one constraint per joint limit type"):
+            cp.retime(path, constraints, certify=method, **options)
+        with pytest.raises(ValueError, match="one constraint per joint limit type"):
+            cp.verify_between_nodes(path, (grid, [speed**2] * 2), constraints, method=method)
+    with pytest.raises(ValueError, match="one constraint per joint limit type"):
+        cp.refine_grid(path, constraints, max_rounds=0, **options)
+
+
+@pytest.mark.parametrize(
+    "path,speed,status",
+    [
+        (ta.PolynomialPath([0.0, 1.0, 3.0, -2.0]), 1.0, "Ok"),
+        (ta.PolynomialPath([0.0, 1.0]), 2.0, "Infeasible"),
+        (
+            ta.PiecewisePolynomialPath(KNOTS, [[-4, 0], [3, 0], [1, 1], [0, 0.75]]),
+            1.0,
+            "Ok",
+        ),
+    ],
+)
+def test_borrowed_velocity_limits(path, speed, status):
+    loose = V([4])
+    loose.compute_constraint_params = V([1]).compute_constraint_params
+    assert_unsupported(path, [loose], speed)
+    result = cp.retime(path, [loose], gridpoints=[0, 1], v_start=speed, v_end=speed)
+    assert result.status == status
+
+
+@pytest.mark.parametrize("limit", [V, A, lambda bound: Torque(lambda q, v, a: a, bound)])
+@pytest.mark.parametrize("bound_method", [True, False])
+def test_canonical_override_calls(limit, bound_method):
+    path = ta.PolynomialPath([0.0, 1.0])
+    loose, tight = limit([4]), limit([1])
+    calls = []
+
+    def callback(path, grid):
+        calls.append(path)
+        return tight.compute_constraint_params(path, grid)
+
+    if bound_method:
+        loose.compute_constraint_params = tight.compute_constraint_params
+    else:
+        loose.compute_constraint_params = callback
+    assert_unsupported(path, [loose])
+    assert not calls
+    result = cp.retime(path, [loose], gridpoints=[0, 1], v_start=1, v_end=1)
+    assert result.status == "Ok"
+    if not bound_method:
+        assert len(calls) == 1
+
+
+def test_unsupported_families_preflight():
+    c = ta.constraint
+    path = ta.PolynomialPath([0.0, 1.0])
+
+    def unexpected(*args):
+        pytest.fail("unexpected constraint callback")
+
+    base = A([2])
+    base.compute_constraint_params = unexpected
+    assert_unsupported(path, [V([2]), c.RobustLinearConstraint(base, [0, 0, 0])])
+    for constraint in (
+        c.JointVelocityConstraintVarying(unexpected),
+        c.SecondOrderConstraint(unexpected, unexpected, unexpected, 1),
+        c.LinearConstraint(),
+        c.ConicConstraint(),
+    ):
+        constraint.compute_constraint_params = unexpected
+        assert_unsupported(path, [A([2]), constraint])
+
+
+def test_native_velocity_certificates():
+    path = ta.PolynomialPath([0.0, 1.0, 3.0, -2.0])
+    options = dict(gridpoints=[0, 1], v_start=1, v_end=1, certify="enclose")
+    tight = cp.retime(path, [V([1])], **options).diagnostics.internode
+    assert_join(tight, 0, "violated")
+    assert tight.worst_sampled_margin == -1.5
+    loose = cp.retime(path, [V([4])], **options).diagnostics.internode
+    assert loose.verdict == "proven"
