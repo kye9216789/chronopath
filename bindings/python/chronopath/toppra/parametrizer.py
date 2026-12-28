@@ -51,13 +51,14 @@ class ParametrizeConstAccel(AbstractGeometricPath):
     def waypoints(self):
         return self.times, trajectory._order_value(self.path, self.s, 0)
 
-    def plot_parametrization(self):
+    def plot_parametrization(self, show=True):
         import matplotlib.pyplot as plt
 
         plt.plot(self.s, self.packed[: len(self.s)] ** 0.5)
         plt.xlabel("Path position")
         plt.ylabel("Path velocity")
-        plt.show()
+        if show:
+            plt.show()
 
     def ts_sample(self, dt_or_n):
         if isinstance(dt_or_n, Integral):

@@ -23,9 +23,17 @@ CURVES = [(d, b, n) for d in (3, 6) for b in (8, 32) for n in (16, 32)]
 LR = 0.01
 
 
+DTYPE = np.dtype("float32")
+
+
 def emit(kind, **data):
     print(
-        json.dumps(dict(kind=kind, **data), sort_keys=True, allow_nan=False), flush=True
+        json.dumps(
+            dict(kind=kind, dtype=data.pop("dtype", DTYPE.name), **data),
+            sort_keys=True,
+            allow_nan=False,
+        ),
+        flush=True,
     )
 
 
@@ -47,7 +55,11 @@ class Info(C.Structure):
 
 class Driver:
     def __init__(self, library):
-        self.lib = C.CDLL(str(Path(sysconfig.get_path("purelib")) / "nvidia" / library))
+        base = Path(sysconfig.get_path("purelib")) / "nvidia"
+        path = base / library
+        if not path.exists():
+            path = next(base.rglob(Path(library).name), Path(library).name)
+        self.lib = C.CDLL(str(path))
         self.handle = C.c_void_p()
         self.events = Counter()
 
@@ -77,7 +89,19 @@ class Driver:
         self.check(self.lib.cuptiUnsubscribe(self.handle))
 
 
+class NoTrace:
+    @contextmanager
+    def trace(self):
+        yield None
+
+    def close(self):
+        pass
+
+
 def counters(events, *, require_no_alloc=False):
+    if events is None:
+        return dict(trace="disabled")
+
     def count(key):
         return sum(v for k, v in events.items() if key in k)
 
@@ -100,7 +124,7 @@ def problem(n, b):
     x = np.tile(row, (b, 1))
     x[:, 3] += np.arange(b, dtype="f") / 512
     assert len(np.unique(x, axis=0)) == b
-    return spec, x
+    return spec, x.astype(DTYPE)
 
 
 def wide_problem():
@@ -112,7 +136,7 @@ def wide_problem():
     t, c = np.stack(jets, axis=1).astype("f")
     x = kin.joint_parameters(t, c, v, a, xp=np)
     assert len(np.unique(x, axis=0)) == len(x)
-    return spec, x
+    return spec, x.astype(DTYPE)
 
 
 def cpu_ref(spec, x):
@@ -122,6 +146,8 @@ def cpu_ref(spec, x):
 def error(actual, expected, atol):
     if not np.isfinite(actual).all() or not np.isfinite(expected).all():
         raise ValueError("nonfinite solution")
+    if DTYPE == np.dtype("float64"):
+        atol = 1e-7 if atol < 1e-4 else 1e-8
     np.testing.assert_allclose(actual, expected, rtol=0, atol=atol)
     return float(np.max(abs(actual - expected)))
 
@@ -147,10 +173,10 @@ def torch_wait(_):
 def kernel(spec, p, reps):
     from chronopath import _cuda
 
-    layout, k = _cuda._layout(spec, p.device)
+    layout, k = _cuda._layout(spec, p.device, p.dtype)
     b, n, m = len(p), len(spec.nodes), len(spec.rows)
-    dims = b, n, m, 0, k
-    state = p.new_empty((b, 2 + 12 * n + 8 * m))
+    dims = b, n, m, 0, _cuda.cuda_row_settings(spec, k)
+    state = p.new_empty((b, _cuda.cuda_stride(spec, p.dtype == torch.float64)))
     io = p.new_empty((b, max(n + 4, k)))
     y = p.new_empty((b, spec.outputs))
     mask = p.new_empty(b, dtype=torch.bool)
@@ -240,6 +266,7 @@ def torch_work(spec, x, reps, driver, steps):
             assert timings["delta"] > 0
         if mode == "resident":
             torch_wait(None)
+            torch.cuda.reset_peak_memory_stats()
             before = torch.cuda.memory_allocated()
             with driver.trace() as events:
                 for _ in range(steps):
@@ -248,7 +275,13 @@ def torch_work(spec, x, reps, driver, steps):
             drift = torch.cuda.memory_allocated() - before
             assert drift == 0 and torch.isfinite(out[1]).all()
             assert (ct.solve(s, p.detach())[:, -1] < goal).all()
-            timings.update(counters(events), drift=drift, steps=steps)
+            timings.update(
+                counters(events),
+                drift=drift,
+                steps=steps,
+                memory_allocated=before,
+                max_memory_allocated=torch.cuda.max_memory_allocated(),
+            )
         results[mode] = timings
     return results
 
@@ -315,6 +348,24 @@ def jax_work(spec, x, reps, driver, scale=False):
                         out = compiled(p)
                 jax.block_until_ready(out)
                 timings[op].update(counters(events, require_no_alloc=True))
+        if mode == "gpu" and not scale:
+
+            def update(z):
+                return z.at[:, 3].add(-LR * jax.grad(loss)(z)[:, 3])
+
+            lowered = jax.jit(update, donate_argnums=(0,)).lower(p)
+            assert "callback" not in lowered.as_text().lower()
+            step = lowered.compile()
+            for _ in range(5):
+                p = step(p)
+            p.block_until_ready()
+            before = device.memory_stats()["bytes_in_use"]
+            for _ in range(200):
+                p = step(p)
+            p.block_until_ready()
+            drift = device.memory_stats()["bytes_in_use"] - before
+            assert drift == 0 and (np.asarray(p)[:, 3] > initial[:, 3]).all()
+            timings.update(bytes_in_use=before, drift=drift, steps=200)
         results[mode] = timings
     return results
 
@@ -343,8 +394,13 @@ def dense_ratio(case, points, weights, trajectory):
     return np.max(ratios, axis=0).tolist()
 
 
+def typed_curve(d, b, n):
+    spec, *values = kin.curve_case(d, b, n)
+    return spec, *(v.astype(DTYPE) for v in values)
+
+
 def curve(framework, d, b, n, driver):
-    case = kin.curve_case(d, b, n)
+    case = typed_curve(d, b, n)
     case = (replace(case[0], mu=0.004), *case[1:])
     assert len(np.unique(case[1], axis=0)) == b
     p, w, layer, solve = curves.setup_curve(case)
@@ -461,7 +517,7 @@ def curve(framework, d, b, n, driver):
 
 
 def stress(framework, d):
-    case = kin.curve_case(d, 32, 32)
+    case = typed_curve(d, 32, 32)
     p, w, layer, solve = curves.setup_curve(case)
     step = curves.training_step(layer, solve)
     history = []
@@ -491,7 +547,7 @@ def stress(framework, d):
     )
 
 
-def worker(framework, quick):
+def worker(framework, quick, trace):
     global torch, ct, jax, cj, kin, curves
     sys.path.insert(0, str(SCRIPT.parents[1] / "bindings/tests"))
     import chronopath as cp
@@ -518,7 +574,7 @@ def worker(framework, quick):
 
     other = "torch" if framework == "jax" else "jax"
     assert other not in sys.modules and cp.has_cuda()
-    driver = Driver(lib)
+    driver = Driver(lib) if trace else NoTrace()
     reps = 2 if quick else 5
     emit(
         "environment",
@@ -535,6 +591,8 @@ def worker(framework, quick):
         reps=reps,
         quick=quick,
     )
+    if framework == "torch":
+        micro(reps)
     shapes = WORK[:1] if quick else SCALING + [(15, 32), (17, 32), (512, 32)]
     for n, b in shapes:
         spec, x = problem(n, b)
@@ -569,37 +627,210 @@ def worker(framework, quick):
     assert other not in sys.modules
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--quick", action="store_true")
-    parser.add_argument("--worker", choices=["torch", "jax"], help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    if args.worker:
-        worker(args.worker, args.quick)
-        return
-    for framework, directory, major in [
-        ("torch", "cu13", 13),
-        ("jax", "cuda_nvrtc", 12),
-    ]:
-        env = dict(
-            os.environ,
-            XLA_PYTHON_CLIENT_PREALLOCATE="false",
-            OMP_NUM_THREADS="1",
-            OPENBLAS_NUM_THREADS="1",
-            PYTHONDONTWRITEBYTECODE="1",
-            CHRONOPATH_NVRTC_PATH=str(
-                Path(sysconfig.get_path("purelib"))
-                / "nvidia"
-                / directory
-                / "lib"
-                / f"libnvrtc.so.{major}"
+def micro(reps):
+    import test_cone as cone
+    import test_costs as costs
+    import test_duration as duration
+    import test_rnea_graph as dynamics
+
+    for device in ("cpu", "cuda"):
+        backend = device if device == "cpu" else "cuda" + str(DTYPE.itemsize * 8)
+        precision = DTYPE.name if device == "cuda" else "float64"
+        nodes, rows = duration.straight(128)
+        timing, result = measure(
+            lambda: duration.solve_duration(nodes, rows, 3.0, backend=backend),
+            lambda _: None,
+            reps,
+        )
+        assert result.status == "Ok" and abs(result.seconds - 3) < 1e-5
+        emit(
+            "duration",
+            backend=backend,
+            dtype=precision,
+            seconds=result.seconds,
+            escalated=result.escalated,
+            **timing,
+        )
+        args = cone.problem(cone.PARAMS)
+        timing, result = measure(
+            lambda: cone.solve_cone_barrier(
+                cone.NODES, *args, mu=0.01, backend=backend
             ),
+            lambda _: None,
+            reps,
         )
-        subprocess.run(
-            [sys.executable, SCRIPT, "--worker", framework, *sys.argv[1:]],
-            env=env,
-            check=True,
+        assert result.status == "Converged" and result.min_cone_margin > 0
+        emit("cone", backend=backend, dtype=precision, seconds=result.seconds, **timing)
+        spec = replace(costs.SPEC, backend=device, tolerance=1e-9)
+        p = costs.P.astype(DTYPE if device == "cuda" else float)
+        timing, y = measure(lambda: spec.solve(p).require(), lambda _: None, reps)
+        emit(
+            "quadratic",
+            backend=backend,
+            dtype=precision,
+            seconds=float(y[-1]),
+            **timing,
         )
+        robot = dynamics.model("planar2")
+        nodes = tuple(np.linspace(0, 1, 9))
+
+        def cast(value):
+            return torch.tensor(value, device=device, dtype=getattr(torch, DTYPE.name))
+
+        fn = dynamics.objective(
+            robot, nodes, cast(nodes), cast(np.repeat([0.0, 1.0], 4)), device, torch
+        )
+        values = list(map(cast, dynamics.inputs(robot)))
+        timing, y = measure(
+            lambda: fn(*values),
+            torch_wait if device == "cuda" else lambda _: None,
+            reps,
+        )
+        assert torch.isfinite(y).all() and (y > 0).all()
+        emit("rnea", backend=backend, objective=float(y), **timing)
+
+
+def comparison(official, quick, exact):
+    if official:
+        import toppra as ta
+
+        assert not getattr(ta, "__chronopath_compat__", False)
+    else:
+        import chronopath as cp
+        import chronopath.toppra as ta
+
+    knots = np.linspace(0, 1, 5)
+    grid = np.linspace(0, 1, 17)
+    constraints = [
+        ta.constraint.JointVelocityConstraint([1.0, 1.2]),
+        ta.constraint.JointAccelerationConstraint([2.0, 2.4], 1),
+    ]
+    for b in [1] if quick else [1, 32, 256]:
+        paths = [
+            ta.SplineInterpolator(
+                knots,
+                np.stack(
+                    (knots + 0.125 * knots**2, 0.5 * knots + 0.25 * knots**2), axis=1
+                )
+                * (1 + i / 1024),
+            )
+            for i in range(b)
+        ]
+        modes = (
+            ["seidel"]
+            if official
+            else (["cpu", "cuda64", "barrier"] if exact else ["barrier"])
+        )
+        for mode in modes:
+
+            def solve():
+                if official:
+                    return [
+                        ta.algorithm.TOPPRA(
+                            constraints,
+                            path,
+                            gridpoints=grid,
+                            solver_wrapper="seidel",
+                            parametrizer="ParametrizeConstAccel",
+                        ).compute_trajectory(0, 0)
+                        for path in paths
+                    ]
+                if mode == "barrier":
+                    return [
+                        cp.retime(
+                            path,
+                            constraints,
+                            gridpoints=grid,
+                            mu=0.004,
+                            backend="cuda" + str(DTYPE.itemsize * 8),
+                        ).trajectory
+                        for path in paths
+                    ]
+                return [
+                    r.trajectory
+                    for r in cp.retime(
+                        paths, constraints, gridpoints=grid, backend=mode
+                    )
+                ]
+
+            timing, trajectories = measure(solve, lambda _: None, 1 if quick else 3)
+            durations = [float(t.duration) for t in trajectories]
+            assert np.isfinite(durations).all() and min(durations) > 0
+            emit(
+                "comparison",
+                b=b,
+                dtype=DTYPE.name if mode == "barrier" else "float64",
+                mode=mode,
+                durations=durations,
+                **timing,
+            )
+
+
+def main():
+    global DTYPE
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--barrier-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--no-cupti", action="store_true")
+    parser.add_argument("--dtypes", default="float32,float64")
+    for framework in ("torch", "jax", "toppra"):
+        parser.add_argument(f"--{framework}-python", default=sys.executable)
+    parser.add_argument(
+        "--worker",
+        choices=["torch", "jax", "toppra", "comparison"],
+        help=argparse.SUPPRESS,
+    )
+    args = parser.parse_args()
+    dtypes = args.dtypes.split(",")
+    if not set(dtypes) <= {"float32", "float64"}:
+        parser.error("expected float32,float64")
+    if args.worker:
+        DTYPE = np.dtype(dtypes[0])
+        if args.worker == "toppra":
+            comparison(True, args.quick, True)
+            return
+        major = 12 if args.worker == "jax" else 13
+        base = Path(sysconfig.get_path("purelib")) / "nvidia"
+        (library,) = base.glob(f"*/lib/libnvrtc.so.{major}")
+        os.environ["CHRONOPATH_NVRTC_PATH"] = str(library)
+        if args.worker == "comparison":
+            comparison(False, args.quick, not args.barrier_only)
+        else:
+            worker(args.worker, args.quick, not args.no_cupti)
+        return
+    env = dict(
+        os.environ,
+        XLA_PYTHON_CLIENT_PREALLOCATE="false",
+        OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+    )
+    for framework in ("toppra", "comparison", "torch", "jax"):
+        python = (
+            args.torch_python
+            if framework == "comparison"
+            else getattr(args, framework + "_python")
+        )
+        for dtype in ["float64"] if framework == "toppra" else dtypes:
+            flags = (
+                ["--barrier-only"]
+                if framework == "comparison" and dtype != dtypes[0]
+                else []
+            )
+            subprocess.run(
+                [
+                    python,
+                    "-I",
+                    SCRIPT,
+                    *sys.argv[1:],
+                    *flags,
+                    "--worker",
+                    framework,
+                    "--dtypes",
+                    dtype,
+                ],
+                env=env,
+                check=True,
+            )
 
 
 if __name__ == "__main__":

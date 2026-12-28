@@ -99,6 +99,7 @@ class ParameterizationAlgorithm:
                 path, gridpt_max_err_threshold, min_nb_points=gridpt_min_nb_points
             )
         self.gridpoints = _grid(path, gridpoints)
+
         self.path, self.constraints, self.backend = (
             path,
             tuple(constraint_list),
@@ -110,6 +111,10 @@ class ParameterizationAlgorithm:
         self.solver_wrapper = ChronoPathSolverWrapper(
             self.constraints, path, self.gridpoints
         )
+
+    @property
+    def _N(self):
+        return self.N
 
     @property
     def N(self):
@@ -185,7 +190,7 @@ class ReachabilityAlgorithm(ParameterizationAlgorithm):
 
     def _solve(self, start, end):
         if start < 0 or end < 0:
-            raise BadInputVelocities("endpoint speeds must be nonnegative")
+            raise BadInputVelocities("Negative endpoint speeds are invalid")
         return self._compute(float(start), float(end))
 
     def compute_parameterization(self, sd_start, sd_end, return_data=False):

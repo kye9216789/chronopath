@@ -43,9 +43,9 @@ def evaluate(z, spans, mu):
     full = [D(0), *z, D(0)]
     t = D(0)
     slacks = list(z)
-    for l, r, h in zip(full, full[1:], spans):
-        t += h / (l.sqrt() + r.sqrt())
-        u = (r - l) / h
+    for left, r, h in zip(full, full[1:], spans):
+        t += h / (left.sqrt() + r.sqrt())
+        u = (r - left) / h
         slacks.extend([1 - u, 1 + u])
     assert min(slacks) > 0
     return t - mu * sum(v.ln() for v in slacks), t, min(slacks)

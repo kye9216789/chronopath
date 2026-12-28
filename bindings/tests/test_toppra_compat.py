@@ -757,3 +757,55 @@ def test_terminal_hint_overflow(backend):
             PATH, constraints, gridpoints=GRID[::2], backend=backend, v_end=1
         )
         assert result.status == "Ok"
+
+
+def test_upstream_constraint_diagnostics_and_scaling():
+    path = ta.PolynomialPath([[0, 1], [0, 1]])
+    grid = np.linspace(0, 1, 3)
+    acceleration = c.JointAccelerationConstraint([1, 2])
+    np.testing.assert_array_equal(
+        acceleration.compute_constraint_params(path, grid, scaling=-1)[0],
+        acceleration.compute_constraint_params(path, grid)[0],
+    )
+    for limit in (c.JointVelocityConstraint([1]), c.JointAccelerationConstraint([1])):
+        with pytest.raises(ValueError) as error:
+            limit.compute_constraint_params(path, grid)
+        assert str(error.value) == "Wrong dimension: constraint dof (1) not equal to path dof (2)"
+    with pytest.raises(ValueError) as error:
+        c.RobustLinearConstraint(acceleration, [-1, 0, 0])
+    assert str(error.value) == "Perturbation must be non-negative. Input [-1, 0, 0]"
+    with pytest.raises(ValueError):
+        c.JointVelocityConstraint([1.2, None])
+
+
+def test_upstream_torque_factory_preserves_canonical_rows():
+    path = ta.PolynomialPath([[0, 1], [1, -1]])
+    torque = c.SecondOrderConstraint.joint_torque_constraint(
+        lambda q, v, a: a, [[2, 1], [-1, 3]], [0.25, 0.5], 0
+    )
+    _, _, bias, matrix, bound, _, _ = torque.compute_constraint_params(path, [0, 0.5, 1])
+    np.testing.assert_allclose(bias, np.tile([0.25, -0.5], (3, 1)))
+    np.testing.assert_array_equal(matrix, np.tile(np.vstack((np.eye(2), -np.eye(2))), (3, 1, 1)))
+    np.testing.assert_array_equal(bound, np.tile([1, 3, -2, 1], (3, 1)))
+
+
+def test_upstream_stage_count_and_negative_speed():
+    path = PATH
+    algorithm = ta.algorithm.TOPPRAsd([c.JointAccelerationConstraint([1])], path, gridpoints=[0, 0.5, 1])
+    assert algorithm._N == algorithm.N == 2
+    algorithm.set_desired_duration(3)
+    with pytest.raises(ta.exceptions.BadInputVelocities, match="Negative"):
+        algorithm.compute_trajectory(-1, 0)
+
+
+def test_upstream_plot_without_show(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    pyplot = Mock()
+    monkeypatch.setitem(sys.modules, "matplotlib", Mock(pyplot=pyplot))
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", pyplot)
+    trajectory = ta.ParametrizeConstAccel(PATH, [0, 0.5, 1], [0, 1, 0])
+    trajectory.plot_parametrization(show=False)
+    pyplot.plot.assert_called_once()
+    pyplot.show.assert_not_called()

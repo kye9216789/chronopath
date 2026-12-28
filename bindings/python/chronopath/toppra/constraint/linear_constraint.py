@@ -60,6 +60,12 @@ class LinearConstraint(Constraint):
             return result + self.params[5:] if len(result) == 5 else result
         return self.params
 
+    def _check_dimension(self, path):
+        if self.dof is not None and path.dof != self.dof:
+            raise ValueError(
+                f"Wrong dimension: constraint dof ({self.dof}) not equal to path dof ({path.dof})"
+            )
+
     def _raw_params(self, path, grid):
         return self.compute_constraint_params(path, grid)
 
@@ -119,6 +125,7 @@ class JointVelocityConstraint(LinearConstraint):
     def compute_constraint_params(self, path, gridpoints):
         from ...constraints import velocity_rows
 
+        self._check_dimension(path)
         tangent = np.asarray(path(gridpoints, 1)).reshape(len(gridpoints), -1)
         rows = velocity_rows(*self.limits(gridpoints, tangent), xp=np)
         _, b, lo, hi = np.moveaxis(rows, -1, 0)
@@ -152,7 +159,8 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
 
 
 class _SecondOrderRows(LinearConstraint):
-    def compute_constraint_params(self, path, gridpoints):
+    def compute_constraint_params(self, path, gridpoints, scaling=-1):
+        self._check_dimension(path)
         params = self._raw_params(path, gridpoints)
         if self.discretization_type == DiscretizationType.Collocation:
             return params
@@ -279,8 +287,22 @@ class SecondOrderConstraint(_SecondOrderRows):
     def joint_torque_constraint(
         cls, inv_dyn, taulim, joint_friction, discretization_scheme=1
     ):
-        return JointTorqueConstraint(
-            inv_dyn, taulim, joint_friction, discretization_scheme
+        limits = np.asarray(taulim, dtype=float)
+        if limits.ndim == 1:
+            limits = _limits(limits)
+        if limits.ndim != 2 or limits.shape[1] != 2 or not len(limits) or not np.isfinite(limits).all():
+            raise ValueError("expected finite torque limits (dof, 2)")
+        friction = np.asarray(joint_friction, dtype=float)
+        if not np.isfinite(friction).all() or (friction < 0).any():
+            raise ValueError("invalid Coulomb friction")
+        eye = np.eye(len(limits))
+        return cls(
+            inv_dyn,
+            lambda q: np.vstack((eye, -eye)),
+            lambda q: np.r_[limits[:, 1], -limits[:, 0]],
+            len(eye),
+            lambda path, s: np.sign(path(s, 1)) * friction,
+            discretization_scheme,
         )
 
 
