@@ -250,7 +250,7 @@ class TOPPRAsd(ReachabilityAlgorithm):
         return super().compute_parameterization(sd_start, sd_end, return_data)
 
     def _duration_bounds(self, raw, start, end):
-        if raw["status"] != "Ok":
+        if raw["status"] not in ("Ok", "GreedyStop"):
             return None
         try:
             bounds = np.asarray(raw.get("controllable"), dtype=float)

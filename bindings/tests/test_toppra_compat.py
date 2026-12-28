@@ -20,18 +20,45 @@ AXES = [0.01, 0.02, 0.03]
 UNEVEN = np.array([0, 0.07, 0.2, 0.5, 0.85, 1])
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("mode", [ta.ParametrizeConstAccel, ta.ParametrizeSpline])
+def test_duration_with_auxiliary_greedy_stop(backend, mode):
+    constraint = c.LinearConstraint([0.5], [2], [0], [[1]], [1], xbound=[0, 1])
+    solver = TOPPRAsd(
+        [constraint],
+        ta.PolynomialPath([0, 1]),
+        np.linspace(0, 1, 5),
+        parametrizer=mode,
+        backend=backend,
+    )
+    solver.set_desired_duration(3)
+    curve = solver.compute_trajectory()
+    assert isinstance(curve, mode)
+    assert curve.duration == pytest.approx(3)
+    data = solver.problem_data
+    assert data.return_code == ta.ParameterizationReturnCode.Ok
+    assert data.controllable_status == "GreedyStop"
+    assert data.controllable_unresolved_predicates == 0
+    assert data.stopped_profile_status == "Ok"
+    _, sd, _, k = solver.compute_parameterization(0, 0, True)
+    np.testing.assert_allclose(sd**2, [0, 4 / 9, 0, 4 / 9, 0], rtol=2e-7)
+    np.testing.assert_array_equal(k, [[0, 1]] * 4 + [[0, 0]])
+
+
+@pytest.mark.parametrize("status", ["Ok", "GreedyStop"])
 @pytest.mark.parametrize("count", [0, 1])
-def test_duration_interval_status(monkeypatch, count):
+def test_duration_interval_status(monkeypatch, count, status):
     from chronopath.toppra.algorithm import algorithm
 
     solver = TOPPRAsd([VEL, ACC], PATH, GRID)
     solver.set_desired_duration(3)
     expected = solver.compute_controllable_sets(0, 0)
-    raw = dict(status="Ok", unresolved_predicates=count, controllable=expected)
+    raw = dict(status=status, unresolved_predicates=count, controllable=expected)
     monkeypatch.setattr(algorithm, "_reach", lambda *args: (raw,))
     assert solver.compute_trajectory().duration == pytest.approx(3)
     data = solver.problem_data
     assert data.return_code == ta.ParameterizationReturnCode.Ok
+    assert data.controllable_status == status
     assert data.controllable_unresolved_predicates == count
     np.testing.assert_array_equal(data.K, expected)
     np.testing.assert_array_equal(solver.compute_controllable_sets(0, 0), expected)
@@ -50,15 +77,16 @@ def test_duration_interval_status(monkeypatch, count):
     assert data.return_code == ta.ParameterizationReturnCode.FailUncontrollable
 
 
+@pytest.mark.parametrize("status", ["Ok", "GreedyStop"])
 @pytest.mark.parametrize("bad", [None, (0, np.inf), (np.nan, 1), (2, 1), (-1, 0)])
-def test_duration_requires_valid_controllable_sets(monkeypatch, bad):
+def test_duration_requires_valid_controllable_sets(monkeypatch, bad, status):
     from chronopath.toppra.algorithm import algorithm
 
     solver = TOPPRAsd([VEL, ACC], PATH, GRID)
     solver.set_desired_duration(3)
     bounds = solver.compute_controllable_sets(0, 0).tolist()
     bounds[1] = bad
-    raw = dict(status="Ok", unresolved_predicates=1, controllable=bounds)
+    raw = dict(status=status, unresolved_predicates=1, controllable=bounds)
     monkeypatch.setattr(algorithm, "_reach", lambda *args: (raw,))
     assert solver.compute_parameterization(0, 0, True) == (None,) * 4
     assert (
