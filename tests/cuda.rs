@@ -1823,3 +1823,119 @@ fn duration_projected_stage_tangent() {
         }
     }
 }
+
+#[test]
+fn fp64_wave_continuation() {
+    let n = 200;
+    let nodes: Vec<_> = (0..=n).map(|i| i as f64 / n as f64).collect();
+    let mut fixed = vec![None; n + 1];
+    fixed[0] = Some(0.);
+    fixed[n] = Some(0.);
+    let mut g = Grid::new(&nodes, &fixed).unwrap();
+    let mut original = Vec::new();
+    for (i, &s) in nodes[..n].iter().enumerate() {
+        let joint = Joint {
+            tangent: 0.7 + 0.3 * (3.1 * s).sin(),
+            curvature: 0.93 * (3.1 * s).cos(),
+            velocity: Bounds::new(-1.3, 1.3).unwrap(),
+            acceleration: Bounds::new(-2.1, 2.1).unwrap(),
+        };
+        for row in rows(&[joint], &[]).unwrap() {
+            original.push((i, row));
+            if i > 0 || row.a != 0. {
+                g.add(i, Left, row).unwrap();
+            }
+        }
+    }
+    let mus = [0.004, 1e-4, 1e-6, 1e-8, 1e-9, 1e-10];
+    let batch = CudaF64::new()
+        .unwrap()
+        .solve_f64(&vec![g.clone(); mus.len()], &mus)
+        .unwrap();
+    for (&mu, result) in mus.iter().zip(batch.results()) {
+        let cpu = g
+            .barrier(Options {
+                mu,
+                ..Options::default()
+            })
+            .unwrap();
+        assert!(cpu.min_slack.unwrap() > 0.);
+        println!(
+            "wave {mu:e} CPU {} {} CUDA {:?}",
+            cpu.seconds,
+            cpu.scaled_residual,
+            result
+                .as_ref()
+                .map(|p| (p.seconds, p.residual, p.device_residual, p.iterations))
+        );
+        let y = match result {
+            Ok(y) => y,
+            Err(Error::PrecisionLimit | Error::IterationLimit) if mu <= 1e-8 => continue,
+            Err(e) => panic!("mu={mu} {e:?}"),
+        };
+        assert!(y.residual <= 1e-9 && y.device_residual <= 1e-9 && y.iterations <= 100);
+        assert!((y.seconds - cpu.seconds).abs() < 1e-9);
+        for &(i, r) in &original {
+            let u = (y.x[i + 1] - y.x[i]) / (2. * (nodes[i + 1] - nodes[i]));
+            assert!(r.bounds.contains(r.a.mul_add(u, r.b * y.x[i])));
+        }
+    }
+}
+
+#[test]
+fn fp64_psd_continuation() {
+    use chronopath::barrier::QuadraticCost;
+    let gpu = CudaF64::new().unwrap();
+    for (h, widths, a, c, d, time_weight) in [
+        (
+            0.04971498466121203,
+            [
+                1.5778939214234375,
+                2.030586846290974e-8,
+                1.8453281254733875,
+                1.1552614825892622,
+            ],
+            0.0004031840729796042,
+            0.004901659233248946,
+            -0.0014331160812914522,
+            0.0009338113568995225,
+        ),
+        (
+            0.0019626134785464674,
+            [
+                1.7265009021764768,
+                6.157978242965197e-8,
+                1.4177784019330963,
+                1.9593006491469231,
+            ],
+            1.2938791042519128e-7,
+            2.347012365833834e-7,
+            -2.8602461146603743e-8,
+            0.0017317055012756755,
+        ),
+    ] {
+        let mut g = Grid::new(
+            &[0., h, 2. * h, 3. * h, 4. * h],
+            &[Some(1.), None, None, None, Some(1.)],
+        )
+        .unwrap();
+        for (i, w) in widths.into_iter().enumerate() {
+            g.add(
+                i,
+                Left,
+                Row::new(2. * h, 0., Bounds::new(-w, w).unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+        let cost = QuadraticCost {
+            time_weight,
+            stages: vec![[a, 0., c, 0., d]; 4],
+        };
+        let batch = gpu.solve_with_cost(&[g], &[1e-10], Some(&[cost])).unwrap();
+        let y = batch.results()[0].as_ref().unwrap();
+        assert!(y.residual <= 1e-9 && y.device_residual <= 1e-9 && y.iterations <= 100);
+        for (x, w) in y.x.windows(2).zip(widths) {
+            assert!((x[1] - x[0]).abs() < w);
+        }
+    }
+}

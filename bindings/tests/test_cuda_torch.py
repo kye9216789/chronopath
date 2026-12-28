@@ -644,6 +644,17 @@ def test_double(mu, graded):
             actual[:2].detach().cpu(), expected, atol=1e-8, rtol=1e-8
         )
 
+    if mu == 1e-6:
+        tangent = p.new_tensor(d)
+        for h in (1e-3, 1e-4, 1e-5):
+            plus = ct.solve(spec, p[:2].detach() + h * tangent)
+            minus = ct.solve(spec, p[:2].detach() - h * tangent)
+            fd = (plus - minus) / (2 * h)
+            torch.testing.assert_close(j[:2], fd, rtol=2e-6, atol=2e-7)
+            torch.testing.assert_close(
+                (v[:2] * tangent).sum(1), (fd * seed[:2]).sum(1), rtol=2e-6, atol=2e-7
+            )
+
 
 def test_alternating_precision():
     spec, row = chain(8, graded=True)
