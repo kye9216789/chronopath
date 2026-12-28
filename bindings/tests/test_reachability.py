@@ -281,3 +281,15 @@ def test_constant_contradiction_is_lane_local(backend):
     good = ([[(0, 0, -inf, 0)], []], ZERO, (1, 1))
     results = _native.reachability([0., .5], [bad, good], backend)
     assert [r["status"] for r in results] == ["Infeasible", "Ok"]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_exported_control_respects_active_row(backend):
+    rows = [[(3, 0, -10, 1)], [(1, 1, -10, 2)], [], []]
+    r, = _native.reachability([0, .5, 1, 1.5], [(rows, ZERO, ZERO)], backend)
+    assert r["status"] == "Ok"
+    x, y = map(Q, r["x"][1:3])
+    for u in (y - x, Q(r["u"][1])):
+        assert -10 <= x + u <= 2
+    if backend != "cpu":
+        assert r["unresolved_predicates"]

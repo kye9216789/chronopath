@@ -7,24 +7,6 @@ constexpr Real time_tol = 0x1p-49;
 constexpr Real jump_tol = duration_resolution;
 #endif
 
-__device__ bool physical_rows(const Row *rows, Node node, double x, double y, double u) {
-    double dl = 0, dh = 0;
-    if (node.span > 0) {
-        dl = __ddiv_rd(__dsub_rd(y,x),node.span);
-        dh = __ddiv_ru(__dsub_ru(y,x),node.span);
-    }
-    if (!isfinite(dl) || !isfinite(dh) || !isfinite(u)) return false;
-    if (u < dl) dl = u;
-    if (u > dh) dh = u;
-    for (unsigned j=unsigned(node.begin); j<unsigned(node.end); ++j) {
-        Row r = rows[j];
-        double l = __fma_rd(r.a,r.a<0 ? dh : dl,__dmul_rd(r.b,x));
-        double h = __fma_ru(r.a,r.a<0 ? dl : dh,__dmul_ru(r.b,x));
-        if (!(l>=r.lo && h<=r.hi)) return false;
-    }
-    return true;
-}
-
 __device__ double jump_error(double x, double y, double jump) {
     return fabs(y)>=fabs(x) ? (y-jump)-x : y-(jump+x);
 }

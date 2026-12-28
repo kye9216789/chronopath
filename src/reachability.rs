@@ -1,8 +1,8 @@
 use crate::{
     Error, finite,
-    grid::ReachGrid,
+    grid::{Endpoint, Grid, ReachGrid},
     interior::{Envelope, Line, Range, compare, difference, eliminate, quotient},
-    physical::Row,
+    physical::{Bounds, Row},
 };
 use num_rational::BigRational as Q;
 use num_traits::{Float, One, ToPrimitive, Zero};
@@ -96,13 +96,34 @@ impl Range {
     }
 }
 
+struct StageRow {
+    original: Row,
+    a: Q,
+    right: bool,
+}
+
+impl StageRow {
+    fn left(row: Row) -> Self {
+        Self {
+            original: row,
+            a: q(row.a),
+            right: false,
+        }
+    }
+}
+
+struct Chain<'a> {
+    spans: &'a [f64],
+    stages: Vec<Vec<StageRow>>,
+}
+
 enum Pass<'a> {
     Local,
     Backward(&'a Q, &'a Range, Option<Q>),
     Forward(&'a Q, &'a Range),
 }
 
-fn extrema(rows: &[Row], mut range: Range, pass: Pass<'_>) -> Option<Range> {
+fn extrema(rows: &[StageRow], mut range: Range, pass: Pass<'_>) -> Option<Range> {
     let mut lower = Vec::new();
     let mut upper = Vec::new();
     let mut plane = |a: Q, b: Q, d: Q| {
@@ -119,26 +140,27 @@ fn extrema(rows: &[Row], mut range: Range, pass: Pass<'_>) -> Option<Range> {
         }
     };
     for row in rows {
-        let b = q(row.b);
-        let mut a = q(row.a);
+        let b = q(row.original.b);
+        let mut a = row.a.clone();
         if let Pass::Forward(span, _) = pass {
             a = difference(&a, &product(span, &b));
         }
-        let bound = |d: f64, lower: bool| {
+        let bounds = row.original.bounds;
+        let bound = |d, lower| {
             let value = q(d);
             if let Pass::Backward(_, _, Some(gap)) = &pass
-                && lower == (row.a > 0.)
+                && lower == (a > Q::zero())
             {
                 return value + &a * gap;
             }
             value
         };
-        if row.bounds.upper.is_finite() {
-            plane(a.clone(), b.clone(), bound(row.bounds.upper, false))?;
+        if bounds.upper.is_finite() {
+            plane(a.clone(), b.clone(), bound(bounds.upper, false))?;
         }
-        if row.bounds.lower.is_finite() {
-            let d = bound(row.bounds.lower, true);
-            plane(-a, -b, -d)?;
+        if bounds.lower.is_finite() {
+            let lower = bound(bounds.lower, true);
+            plane(-a, -b, -lower)?;
         }
     }
     if let Pass::Backward(span, other, _) | Pass::Forward(span, other) = pass {
@@ -248,15 +270,45 @@ fn export_sets(sets: &[Option<Range>]) -> Result<Vec<Option<Interval>>, Error> {
 }
 
 pub(crate) fn valid(rows: &[Row], x: &Q, acc: &Q, exported: &Q) -> bool {
-    rows.iter().all(|r| {
-        let b = product(&q(r.b), x);
-        let a = q(r.a);
-        [acc, exported].iter().all(|&v| {
-            let z = difference(&b, &-product(&a, v));
-            (!r.bounds.lower.is_finite() || !compare(&z, &q(r.bounds.lower)).is_lt())
-                && (!r.bounds.upper.is_finite() || !compare(&z, &q(r.bounds.upper)).is_gt())
-        })
+    rows.iter().all(|r| valid_row(r, x, acc, exported))
+}
+
+fn valid_row(r: &Row, x: &Q, acc: &Q, exported: &Q) -> bool {
+    let b = product(&q(r.b), x);
+    let a = q(r.a);
+    [acc, exported].iter().all(|&v| {
+        let z = difference(&b, &-product(&a, v));
+        (!r.bounds.lower.is_finite() || !compare(&z, &q(r.bounds.lower)).is_lt())
+            && (!r.bounds.upper.is_finite() || !compare(&z, &q(r.bounds.upper)).is_gt())
     })
+}
+
+impl Grid {
+    pub fn reachability(&self, start: Interval, end: Interval) -> Result<Reachability, Error> {
+        let mut stages = Vec::with_capacity(self.fixed.len());
+        for (i, fixed) in self.fixed.iter().enumerate() {
+            let mut rows = Vec::new();
+            if let Some(x) = fixed {
+                rows.push(StageRow::left(Row::new(0., 1., Bounds::new(*x, *x)?)?));
+            }
+            if let Some(stage) = self.stages.get(i) {
+                for adjacent in stage {
+                    let mut row = StageRow::left(adjacent.row);
+                    if matches!(adjacent.at, Endpoint::Right) {
+                        row.right = true;
+                        row.a += q(self.spans[i]) * q(adjacent.row.b);
+                    }
+                    rows.push(row);
+                }
+            }
+            stages.push(rows);
+        }
+        Chain {
+            spans: &self.spans,
+            stages,
+        }
+        .solve(start, end, None)
+    }
 }
 
 impl ReachGrid {
@@ -270,15 +322,42 @@ impl ReachGrid {
         end: Interval,
         extrema: Option<&mut Vec<(Q, Q)>>,
     ) -> Result<Reachability, Error> {
+        let stages = self
+            .stages
+            .iter()
+            .map(|rows| rows.iter().copied().map(StageRow::left).collect())
+            .collect();
+        Chain {
+            spans: &self.spans,
+            stages,
+        }
+        .solve(start, end, extrema)
+    }
+}
+
+fn near_greedy(state: &Q, upper: &Q, relative_budget: f64) -> Result<(), Error> {
+    if upper - state > upper * q(relative_budget) {
+        return Err(Error::Numerical);
+    }
+    Ok(())
+}
+
+impl Chain<'_> {
+    fn solve(
+        &self,
+        start: Interval,
+        end: Interval,
+        extrema: Option<&mut Vec<(Q, Q)>>,
+    ) -> Result<Reachability, Error> {
         Interval::new(start.lo, start.hi)?;
         Interval::new(end.lo, end.hi)?;
         match self.project_chain(start, end, extrema) {
             Err(Error::Numerical) => Ok(Reachability {
                 status: Status::UnresolvedPredicate,
                 unresolved_predicates: 1,
-                feasible: vec![None; self.nodes()],
-                controllable: vec![None; self.nodes()],
-                reachable: vec![None; self.nodes()],
+                feasible: vec![None; self.stages.len()],
+                controllable: vec![None; self.stages.len()],
+                reachable: vec![None; self.stages.len()],
                 x: vec![],
                 u: vec![],
                 seconds: None,
@@ -349,19 +428,24 @@ impl ReachGrid {
         let Some(_) = k[0].as_ref().and_then(|r| r.intersect(start)) else {
             return Ok(result);
         };
-        for reserve in [false, true] {
+        let mut gap = None;
+        for attempt in 0..2 {
             if self
-                .rollout(start, &spans, &k, &mut result, reserve)
+                .rollout(start, &spans, &k, &mut result, &l, &mut gap)
                 .is_ok()
-                && (!reserve || result.status == Status::Ok)
+                && (attempt == 0 || result.status == Status::Ok)
             {
                 break;
             }
+
             result.status = Status::UnresolvedPredicate;
             result.greedy_stop_stage = None;
             result.active_ties = false;
             result.x.clear();
             result.u.clear();
+            if gap.is_none() {
+                break;
+            }
         }
         if result.status == Status::UnresolvedPredicate {
             result.unresolved_predicates = 1;
@@ -390,28 +474,29 @@ impl ReachGrid {
         spans: &[Q],
         k: &[Option<Range>],
         result: &mut Reachability,
-        reserve: bool,
+        l: &[Option<Range>],
+        gap: &mut Option<(usize, Q)>,
     ) -> Result<(), Error> {
         let n = self.spans.len();
+        let retry = gap.is_some();
         let mut inner = vec![Range::node(None); n + 1];
-        inner[n] = k[n].as_ref().ok_or(Error::Numerical)?.inward()?;
-        for i in (0..n).rev() {
-            let neighbor = &inner[i + 1];
-            let gap = if reserve
-                && let Some(hi) = &neighbor.hi
-                && hi > &neighbor.lo
-            {
-                let y = export(hi)?;
-                Some(q(y - y.next_down()) / &spans[i])
+        for i in (0..=n).rev() {
+            let back = if i == n {
+                k[n].clone().ok_or(Error::Numerical)?
             } else {
-                None
+                extrema(
+                    &self.stages[i],
+                    Range::node(None),
+                    Pass::Backward(
+                        &spans[i],
+                        &inner[i + 1],
+                        gap.as_ref()
+                            .filter(|(index, _)| *index == i)
+                            .map(|(_, v)| v.clone()),
+                    ),
+                )
+                .ok_or(Error::Numerical)?
             };
-            let back = extrema(
-                &self.stages[i],
-                Range::node(None),
-                Pass::Backward(&spans[i], neighbor, gap),
-            )
-            .ok_or(Error::Numerical)?;
             inner[i] = back.inward()?;
         }
         let initial = inner[0].intersect(start).ok_or(Error::Numerical)?;
@@ -425,24 +510,33 @@ impl ReachGrid {
             .and_then(|r| r.intersect(start))
             .and_then(|r| r.hi)
             .ok_or(Error::Numerical)?;
+        const RETRY_RELATIVE_BUDGET: f64 = 1. / (1_u64 << 40) as f64;
+        if retry {
+            near_greedy(&x, &ceiling, RETRY_RELATIVE_BUDGET)?;
+        }
         result.x.push(export_witness(&x)?);
         let mut seconds = 0.;
         let mut monotone = true;
         for (i, span) in spans.iter().enumerate() {
             let mut best = inner[i + 1].hi.clone();
+            let mut unrestricted = if retry {
+                k[i + 1].as_ref().and_then(|r| r.hi.clone())
+            } else {
+                None
+            };
             let mut tied = false;
             let mut decreasing_limit: Option<Q> = None;
             for row in &self.stages[i] {
-                let d = if row.a > 0. {
-                    row.bounds.upper
+                let d = if row.a > Q::zero() {
+                    row.original.bounds.upper
                 } else {
-                    row.bounds.lower
+                    row.original.bounds.lower
                 };
-                if row.a == 0. || !d.is_finite() {
+                if row.a.is_zero() || !d.is_finite() {
                     continue;
                 }
-                let a = q(row.a);
-                let b = q(row.b);
+                let a = row.a.clone();
+                let b = q(row.original.b);
                 let successor = |v: &Q| {
                     difference(
                         v,
@@ -460,6 +554,9 @@ impl ReachGrid {
                         decreasing_limit = Some(limit);
                     }
                 }
+                if retry && unrestricted.as_ref().is_none_or(|v| compare(&y, v).is_lt()) {
+                    unrestricted = Some(y.clone());
+                }
                 if best.as_ref().is_none_or(|v| compare(&y, v).is_lt()) {
                     best = Some(y);
                     tied = false;
@@ -474,7 +571,7 @@ impl ReachGrid {
                 return Ok(());
             };
             let mut target = &y;
-            if !reserve
+            if !retry
                 && let Some(limit) = &decreasing_limit
                 && limit >= &inner[i + 1].lo
                 && limit < &y
@@ -488,6 +585,13 @@ impl ReachGrid {
                 nearest
             };
             let state = q(next);
+            if retry {
+                near_greedy(
+                    &state,
+                    &unrestricted.ok_or(Error::Numerical)?,
+                    RETRY_RELATIVE_BUDGET,
+                )?;
+            }
             if state < inner[i + 1].lo {
                 return Err(Error::Numerical);
             }
@@ -501,22 +605,45 @@ impl ReachGrid {
             let acc = quotient(&difference(&state, &x), span);
             let u = export_witness(&acc)?;
             let greedy = if state == x && next == nearest && *target != state {
-                export_witness(&quotient(&difference(target, &x), span))?
+                export_witness(&quotient(&difference(target, &x), span)).unwrap_or(u)
             } else {
                 u
             };
             let u = [greedy, u, u.next_down(), u.next_up()]
                 .into_iter()
-                .find(|v| v.is_finite() && valid(&self.stages[i], &x, &acc, &q(*v)))
-                .ok_or(Error::Numerical)?;
+                .find(|v| {
+                    v.is_finite()
+                        && self.stages[i].iter().all(|r| {
+                            valid_row(&r.original, if r.right { &state } else { &x }, &acc, &q(*v))
+                        })
+                })
+                .ok_or_else(|| {
+                    *gap = Some((i, q(next - next.next_down()) / span));
+                    Error::Numerical
+                })?;
             let time = segment_seconds(self.spans[i], result.x[i], next)?;
             seconds = finite(seconds + time)?;
             result.x.push(next);
             result.u.push(u);
             x = state;
         }
-        if !valid(&self.stages[n], &x, &Q::zero(), &Q::zero()) {
+        if !self.stages[n]
+            .iter()
+            .all(|r| valid_row(&r.original, &x, &Q::zero(), &Q::zero()))
+        {
             return Err(Error::Numerical);
+        }
+        if retry && monotone {
+            for (i, &value) in result.x.iter().enumerate() {
+                let upper = k[i]
+                    .as_ref()
+                    .and_then(|r| r.hi.as_ref())
+                    .into_iter()
+                    .chain(l[i].as_ref().and_then(|r| r.hi.as_ref()))
+                    .min()
+                    .ok_or(Error::Numerical)?;
+                near_greedy(&q(value), upper, (i + 1) as f64 * f64::EPSILON)?;
+            }
         }
         result.status = Status::Ok;
         result.monotone_successor = monotone;

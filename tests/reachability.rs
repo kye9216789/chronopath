@@ -93,3 +93,57 @@ fn positive_stage_time_must_be_representable() {
         f64::MIN_POSITIVE
     );
 }
+
+#[test]
+fn redundant_successor_cap_preserves_greedy_quality() {
+    for cap in [0.375, 0.5, 1., 2., 2f64.powi(52)] {
+        for narrow in [false, true] {
+            let mut g = ReachGrid::new(&[0., 0.5, 1., 1.5]).unwrap();
+            g.add(1, 0., 1., 0., 1.).unwrap();
+            g.add(1, 3., 3., f64::NEG_INFINITY, 1.).unwrap();
+            if narrow {
+                let e = 2f64.powi(-51);
+                g.add(1, 3., 3. - e, 1. - e, f64::INFINITY).unwrap();
+            } else {
+                g.add(1, 3., 0., -2., f64::INFINITY).unwrap();
+            }
+            g.add(2, 0., 1., 0., cap).unwrap();
+            let r = g.reachability(point(0.), point(0.)).unwrap();
+            if narrow {
+                assert_eq!(r.status, Status::UnresolvedPredicate);
+                assert!(r.x.is_empty() && r.seconds.is_none());
+            } else {
+                assert_eq!(r.status, Status::Ok);
+                assert_eq!(r.x, [0., 1f64.next_down(), 1. / 3., 0.]);
+            }
+        }
+    }
+}
+
+#[test]
+fn inexact_subnormal_greedy_control_allows_exact_cruise() {
+    let mut g = ReachGrid::new(&[0., 0.5]).unwrap();
+    g.add(0, 3., 0., 0., 1e-310).unwrap();
+    let r = g
+        .reachability(point(1.), Interval::new(0., 2.).unwrap())
+        .unwrap();
+    assert_eq!(r.status, Status::Ok);
+    assert_eq!(r.x, [1., 1.]);
+    assert_eq!(r.u, [0.]);
+}
+
+#[test]
+fn right_endpoint_projection_keeps_exact_coefficients_and_bounds() {
+    use chronopath::{
+        grid::{Endpoint, Grid},
+        physical::{Bounds, Row},
+    };
+    for (a, b, bound, end) in [(1., 2f64.powi(54), 0., 0.), (0., 3., 1., 1. / 3.)] {
+        let mut g = Grid::new(&[0., 0.5], &[None, Some(end)]).unwrap();
+        let row = Row::new(a, b, Bounds::new(bound, bound).unwrap()).unwrap();
+        g.add(0, Endpoint::Right, row).unwrap();
+        let r = g.reachability(point(1.), point(end)).unwrap();
+        assert_eq!(r.status, Status::Infeasible);
+        assert!(r.seconds.is_none());
+    }
+}

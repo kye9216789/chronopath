@@ -1,9 +1,21 @@
 use chronopath::{
-    grid::{Endpoint, Grid, ReachGrid},
+    grid::{Endpoint, Grid},
     physical::{Bounds, Row},
     reachability::Interval,
 };
 use std::io::{self, Read};
+
+fn replay(row: Row, side: Endpoint, span: f64, x: f64, y: f64, u: f64) -> bool {
+    let q = |v| num_rational::BigRational::from_float(v).unwrap();
+    let state = match side {
+        Endpoint::Left => x,
+        Endpoint::Right => y,
+    };
+    [(q(y) - q(x)) / q(span), q(u)].into_iter().all(|control| {
+        let value = q(row.a) * control + q(row.b) * q(state);
+        q(row.bounds.lower) <= value && value <= q(row.bounds.upper)
+    })
+}
 
 fn main() {
     let mut input = String::new();
@@ -35,12 +47,7 @@ fn main() {
             return;
         }
     };
-    let mut reach = ReachGrid::new(&nodes).unwrap();
-    for (i, x) in fixed.iter().enumerate() {
-        if let Some(x) = x {
-            reach.add(i, 0., 1., *x, *x).unwrap();
-        }
-    }
+    let mut originals = Vec::new();
     for line in lines {
         let parts: Vec<&str> = line.split_whitespace().collect();
         let i: usize = parts[0].parse().unwrap();
@@ -64,19 +71,7 @@ fn main() {
             println!("ADD_ERR {e:?}");
             return;
         }
-        let span = 2. * (nodes[i + 1] - nodes[i]);
-        let (a, b, lo, hi) = match side {
-            Endpoint::Left => (a, b, lo, hi),
-            Endpoint::Right if a == 0. && b != 0. => {
-                let (l, h) = if b > 0. { (lo, hi) } else { (hi, lo) };
-                (span, 1., l / b, h / b)
-            }
-            Endpoint::Right => (b.mul_add(span, a), b, lo, hi),
-        };
-        if let Err(e) = reach.add(i, a, b, lo, hi) {
-            println!("ADD_ERR {e:?}");
-            return;
-        }
+        originals.push((i, side, row));
     }
     if std::env::args().nth(1).as_deref() == Some("--phase-one") {
         match g.phase_one() {
@@ -85,7 +80,7 @@ fn main() {
         }
         return;
     }
-    let p = reach
+    let p = g
         .reachability(
             Interval::new(start, start).unwrap(),
             Interval::new(0., f64::INFINITY).unwrap(),
@@ -100,6 +95,13 @@ fn main() {
         println!("K_ERR Infeasible");
     }
     if let Some(seconds) = p.seconds {
+        if !originals.iter().all(|&(i, side, row)| {
+            let span = 2. * (nodes[i + 1] - nodes[i]);
+            replay(row, side, span, p.x[i], p.x[i + 1], p.u[i])
+        }) {
+            println!("SOLVE_ERR UnresolvedPredicate");
+            return;
+        }
         println!("SOLVE_OK {:.17e}", seconds);
         println!(
             "{}",
@@ -117,5 +119,20 @@ fn main() {
         );
     } else {
         println!("SOLVE_ERR {:?}", p.status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_checks_both_controls_at_original_endpoint() {
+        for (side, bound) in [(Endpoint::Left, 2.), (Endpoint::Right, 3.)] {
+            let row = Row::new(1., 1., Bounds::new(bound, bound).unwrap()).unwrap();
+            assert!(replay(row, side, 1., 1., 2., 1.));
+            assert!(!replay(row, side, 1., 1., 2., 1f64.next_up()));
+            assert!(!replay(row, side, 1f64.next_up(), 1., 2., 1.));
+        }
     }
 }
