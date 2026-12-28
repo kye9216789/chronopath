@@ -184,7 +184,7 @@ def _terminal(rows):
     return static
 
 
-def _stages(path, constraints, grid):
+def _node_rows(path, constraints, grid):
     from .toppra.constraint import DiscretizationType
 
     _, jets = _sample(path, grid)
@@ -204,12 +204,16 @@ def _stages(path, constraints, grid):
             right[:-1, :, 0] += 2 * np.diff(grid)[:, None] * right[:-1, :, 1]
             right[-1] = [0, 0, -1, 1]
             rows.append(right)
-    stages = np.concatenate(rows, 1).tolist()
+    return np.concatenate(rows, 1).tolist()
+
+
+def _stages(path, constraints, grid):
+    stages = _node_rows(path, constraints, grid)
     stages[-1] = _terminal(stages[-1])
     return stages
 
 
-def _reach(grid, lanes, backend):
+def _exact_backend(backend):
     from . import has_cuda
 
     if backend == "cuda":
@@ -218,7 +222,11 @@ def _reach(grid, lanes, backend):
         raise NotImplementedError(f"exact reachability unavailable for {backend}")
     if backend != "cpu" and not has_cuda():
         raise RuntimeError("CUDA reachability unavailable")
-    return _native.reachability(grid.tolist(), lanes, backend)
+    return backend
+
+
+def _reach(grid, lanes, backend):
+    return _native.reachability(grid.tolist(), lanes, _exact_backend(backend))
 
 
 def _sets(values):
@@ -388,6 +396,78 @@ def _exact(paths, constraints, grid, start, end, backend, parametrizer, return_d
     return results
 
 
+def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, return_data):
+    from .cone import solve_cone_barrier, solve_cone_reachability
+    from .toppra.constraint._cone import cone_rows
+    from .toppra.constraint._terminal import _certify_terminal_u
+
+    solver = _exact_backend(backend)
+    start_x, end_x = start**2, end**2
+    fixed = {0: start_x, len(grid) - 1: end_x} if mu else None
+
+    def failure(status, message):
+        return RetimeResult(
+            status, None, None, Diagnostics(mu, backend, message=message, converged=False)
+        )
+
+    try:
+        rows = cone_rows(
+            path, constraints, grid, fixed=fixed, endpoint=end_x,
+            dtype=np.float32 if backend == "cuda32" else float,
+        )
+    except ArithmeticError as error:
+        return failure(RetimeStatus.UnresolvedPredicate, str(error))
+    if rows is None:
+        return failure(RetimeStatus.Infeasible, "Infeasible fixed endpoint")
+    linear, cones, *terminal = rows
+    args = (grid, linear, cones, start_x, end_x)
+    if mu:
+        try:
+            raw = solve_cone_barrier(*args, mu=mu, backend=solver)
+        except ValueError as error:
+            if not str(error).startswith("cone: "):
+                raise
+            status = (
+                RetimeStatus.Infeasible
+                if "Infeasible" in str(error)
+                else RetimeStatus.SolverFailure
+            )
+            return RetimeResult(
+                status,
+                None,
+                None,
+                Diagnostics(mu, backend, message=str(error), converged=False),
+            )
+        diagnostics = Diagnostics(mu, backend, message=raw.status, converged=True)
+    else:
+        raw = solve_cone_reachability(*args, backend=solver)
+        diagnostics = Diagnostics(
+            mu,
+            backend,
+            _sets(raw.feasible),
+            _sets(raw.controllable),
+            _sets(raw.reachable),
+            message=raw.status,
+        )
+        if raw.status != "Ok":
+            status = RetimeStatus._value2member_map_.get(
+                raw.status, RetimeStatus.SolverFailure
+            )
+            return RetimeResult(
+                status, None, None, diagnostics, raw if return_data else None
+            )
+    if not _certify_terminal_u(raw.x[-1], *terminal):
+        return failure(RetimeStatus.UnresolvedPredicate, "Uncertified terminal speed")
+    return _result(
+        path,
+        grid,
+        np.r_[raw.x, raw.u, raw.seconds],
+        parametrizer,
+        diagnostics,
+        raw if return_data else None,
+    )
+
+
 def retime(
     path,
     constraints,
@@ -410,6 +490,8 @@ def retime(
     A successful nonmonotone greedy profile need not minimize time.
     """
     from .toppra.parametrizer import _tracing
+
+    from .toppra.constraint.constraint import _validate_constraints, _is_conic
 
     batch = isinstance(path, (list, tuple))
     paths = [_geometry(p) for p in path] if batch else [_geometry(path)]
@@ -434,6 +516,25 @@ def retime(
         grid = _grid(paths[0], gridpoints)
         for other in paths[1:]:
             _grid(other, grid)
+        _validate_constraints(constraints)
+        if batch and mu:
+            raise NotImplementedError("use a single path for positive mu")
+        if any(map(_is_conic, constraints)):
+            results = [
+                _conic(
+                    p,
+                    constraints,
+                    grid,
+                    float(v_start),
+                    float(v_end),
+                    mu,
+                    backend,
+                    parametrizer,
+                    return_data,
+                )
+                for p in paths
+            ]
+            return results if batch else results[0]
         if mu == 0:
             results = _exact(
                 paths,
@@ -446,8 +547,6 @@ def retime(
                 return_data,
             )
             return results if batch else results[0]
-        if batch:
-            raise NotImplementedError("use a single path for positive mu")
         s, packed, valid, message, raw = _smooth(
             paths[0], constraints, grid, v_start, v_end, mu, backend
         )

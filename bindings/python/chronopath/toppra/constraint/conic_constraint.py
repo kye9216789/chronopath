@@ -1,0 +1,63 @@
+from copy import copy
+
+import numpy as np
+
+from .constraint import (
+    ConicConstraint,
+    ConstraintType,
+    DiscretizationType,
+    _validate_constraints,
+)
+from .linear_constraint import _linear_blocks
+
+
+class RobustLinearConstraint(ConicConstraint):
+    interpolation_rows_paired = True
+
+    def __init__(
+        self,
+        cnst,
+        ellipsoid_axes_lengths,
+        discretization_scheme=DiscretizationType.Collocation,
+    ):
+        _validate_constraints([cnst])
+        if cnst.get_constraint_type() != ConstraintType.CanonicalLinear:
+            raise ValueError("expected a canonical linear constraint")
+        axes = np.asarray(ellipsoid_axes_lengths, dtype=float)
+        if axes.shape != (3,) or not np.isfinite(axes).all() or np.any(axes < 0):
+            raise ValueError("expected three finite nonnegative ellipsoid axes")
+        self.ellipsoid_axes_lengths = axes.copy()
+        self.base_constraint = cnst
+        self.dof = cnst.get_dof()
+        self.set_discretization_type(discretization_scheme)
+
+    def _params(self, path, grid, interpolate):
+        base = copy(self.base_constraint)
+        base.set_discretization_type(DiscretizationType.Collocation)
+        params = base.compute_constraint_params(path, grid)
+        if params[0] is None:
+            raise ValueError("robust constraints require canonical inequality rows")
+        _, block = next(_linear_blocks(params, grid, self.discretization_type))
+        a, b, _, rhs = np.moveaxis(block, -1, 0)
+        if interpolate:
+
+            def pair(v):
+                return np.concatenate((v, np.concatenate((v[1:], v[-1:]))), axis=1)
+
+            a = pair(a)
+            a[:-1, b.shape[1] :] += 2 * np.diff(grid)[:, None] * b[1:]
+            b, rhs = pair(b), pair(rhs)
+        P = np.broadcast_to(
+            np.diag(self.ellipsoid_axes_lengths), (len(grid), a.shape[1] + 2, 3, 3)
+        ).copy()
+        return a, b, -rhs, P, *params[5:]
+
+    def compute_constraint_params(self, path, gridpoints):
+        return self._params(
+            path,
+            gridpoints,
+            self.discretization_type == DiscretizationType.Interpolation,
+        )
+
+
+RobustLinear = RobustLinearConstraint
