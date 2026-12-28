@@ -303,8 +303,6 @@ def _at_rest(poly, limits, left, right, rate):
 
 
 def _clock_stage(model, poly, limits, left, rate, execution, need_lower, depth):
-    if execution is None:
-        return False
     right, lower, upper = execution
     if right > model[0][-1] or not isfinite(2 * (right - left)):
         return False
@@ -329,7 +327,7 @@ def _clock_stage(model, poly, limits, left, rate, execution, need_lower, depth):
     return True
 
 
-def _clock_proof(poly, limits, clock, s, x, u, model, depth):
+def _clock_proof(poly, limits, clock, s, x, u, model, depth, *, pieces):
     v, times, single = clock
     dtype = np.float32 if single else np.float64
     tiny = float(np.finfo(dtype).tiny)
@@ -363,8 +361,19 @@ def _clock_proof(poly, limits, clock, s, x, u, model, depth):
             execution = _execution_bounds(
                 grid, start, stop, rate, times[i : i + 2], dtype, i == len(u) - 1
             )
+            if execution is None:
+                safe[i] = False
+                continue
+            right = execution[0]
+            if (
+                pieces is not None
+                and right > grid[1]
+                and any(_join_checks(pieces, (grid[1], right), None, limits))
+            ):
+                safe[i] = False
+                continue
             if constant:
-                safe[i] = execution is not None and execution[0] <= model[0][-1]
+                safe[i] = right <= model[0][-1]
                 continue
             safe[i] = _clock_stage(
                 model, poly, limits, grid[0], rate, execution, need_lower, depth
@@ -528,7 +537,19 @@ def _profile(value):
     return s, x, u, clock
 
 
-def _polynomial(path):
+def _is_polynomial_path(path):
+    if isinstance(path, PiecewisePolynomial):
+        return True
+    if any(
+        cls.__module__.startswith("scipy.interpolate") for cls in type(path).__mro__
+    ):
+        from scipy.interpolate import PPoly
+
+        return isinstance(path, PPoly)
+    return False
+
+
+def _pieces(path):
     overrides = getattr(path, "__dict__", {})
     if (
         getattr(path, "extrapolate", None) == "periodic"
@@ -536,28 +557,84 @@ def _polynomial(path):
         or "__call__" in overrides
     ):
         return None
-    if isinstance(path, PiecewisePolynomial):
-        if type(path).__module__ != PiecewisePolynomial.__module__:
-            return None
-    else:
-        if not type(path).__module__.startswith("scipy.interpolate"):
-            return None
-        from scipy.interpolate import PPoly
-
-        if not isinstance(path, PPoly):
-            return None
+    module = type(path).__module__
+    if not _is_polynomial_path(path) or not (
+        module == PiecewisePolynomial.__module__
+        or module.startswith("scipy.interpolate")
+    ):
+        return None
     c = _host(path.c)
-    if len(c) > 5 or np.iscomplexobj(c):
+    if np.iscomplexobj(c):
         return None
     knots = _host(path.x)
     if len(knots) < 2 or not (np.diff(knots) > 0).all():
         return None
-    knots = _mesh(knots)
+    if not np.isfinite(c).all():
+        raise ValueError("expected finite polynomial coefficients")
+    return _mesh(knots), c
+
+
+def _polynomial(pieces):
+    if pieces is None or len(pieces[1]) > 5:
+        return None
+    knots, c = pieces
     p = np.zeros((len(knots) - 1, int(np.prod(c.shape[2:])), 4))
     p[:, :, : len(c) - 1] = (
         c[:-1][::-1].reshape(len(c) - 1, len(knots) - 1, p.shape[1]).transpose(1, 2, 0)
     )
     return knots, p
+
+
+def _join_residual(left, right, span, check_tangent):
+    """Evaluate both jets and their absolute term sums by exact Horner recurrences."""
+    value = tangent = scale = slope_scale = Fraction(0)
+    for coefficient in left:
+        coefficient = Fraction(float(coefficient))
+        tangent = tangent * span + value
+        slope_scale = slope_scale * span + scale
+        value = value * span + coefficient
+        scale = scale * span + abs(coefficient)
+    position = Fraction(float(right[-1]))
+    yield abs(value - position), scale + abs(position)
+    if check_tangent and len(right) > 1:
+        slope = Fraction(float(right[-2]))
+        yield abs(tangent - slope), slope_scale + abs(slope)
+
+
+def _join_checks(pieces, s, x, limits):
+    """Only exact equality certifies continuity. Use a local rounding scale
+    to distinguish ambiguous construction residuals from clear witnesses.
+    The gamma_n estimate counts one multiply and add per coefficient in
+    each Horner recurrence, with a normal-range floor for subnormal ulps.
+    Validated affine squared speed is positive inside every stage because
+    consecutive stops are disallowed. For clock excursions beyond the nominal
+    stage, x is absent and no stop can be assumed at an extra knot.
+    """
+    knots, c = pieces
+    first, end = np.searchsorted(knots[1:-1], [s[0], s[-1]], side="right") + 1
+    if first == end:
+        return
+    rows = c.reshape(len(c), len(knots) - 1, -1).transpose(1, 2, 0)
+    precision = np.finfo(c.dtype)
+    unit = Fraction(float(precision.eps)) / 2
+    tiny = Fraction(float(precision.tiny))
+    operations = 4 * len(c)
+    rounding = operations * unit / (1 - operations * unit)
+    second_order = "alim" in limits or "tau_lim" in limits
+    for k in range(first, end):
+        knot = knots[k]
+        stage = int(np.searchsorted(s[1:-1], knot, side="right"))
+        span = Fraction(knot) - Fraction(knots[k - 1])
+        moving = x is None or not (
+            (knot == s[stage] and x[stage] == 0)
+            or (knot == s[stage + 1] and x[stage + 1] == 0)
+        )
+        for left, right in zip(rows[k - 1], rows[k]):
+            for gap, scale in _join_residual(left, right, span, second_order and moving):
+                if gap > rounding * max(scale, tiny):
+                    yield stage, ("violated", Fraction(knot))
+                elif gap:
+                    yield stage, ("sampled", None)
 
 
 def _constraints(values):
@@ -819,10 +896,19 @@ def verify_between_nodes(
         raise ValueError("expected sample or enclose, positive samples and depth 0..12")
     s, x, u, clock = _profile(traj_or_profile)
     limits = _constraints(constraints)
-    poly = _polynomial(path)
+    pieces = _pieces(path)
+    poly = _polynomial(pieces)
     z, margin, dof = _sample(path, poly, s, x, u, limits, samples)
     model = _model(poly, s, limits, dof, remainders) if method == "enclose" else None
     evidence = [[] for _ in s[:-1]]
+    if pieces is None:
+        if model is not None and _is_polynomial_path(path):
+            model = None
+    else:
+        if s[0] < pieces[0][0] or s[-1] > pieces[0][-1]:
+            model = None
+        for stage, check in _join_checks(pieces, s, x, limits):
+            evidence[stage].append(check)
     if model is not None:
         for i, v, w in _native.check_stages(
             model, s.tolist(), x.tolist(), None if u is None else u.tolist(), depth
@@ -839,6 +925,7 @@ def verify_between_nodes(
                 u,
                 model,
                 depth,
+                pieces=pieces,
             )
         for i in np.flatnonzero(~safe):
             evidence[i].append(("sampled", None))
@@ -882,7 +969,7 @@ def refine_grid(
     """Refine a polynomial path with fixed endpoint speeds. max_rounds counts additional solves."""
     if isinstance(depth, bool) or not isinstance(depth, int) or not 0 <= depth <= 12:
         raise ValueError("expected integer depth 0..12")
-    poly = _polynomial(path)
+    poly = _polynomial(_pieces(path))
     if poly is None or scheme not in ("collocation", "interpolation"):
         raise ValueError(
             "expected polynomial segments of degree <=4 and collocation or interpolation"

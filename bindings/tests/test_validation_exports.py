@@ -229,8 +229,10 @@ def test_clock_reaches_acceleration_switch_early():
     total = np.cumsum(2 * np.diff(s) / (speed[:-1] + speed[1:]))[-1]
     traj = ta.ParametrizeConstAccel(path, s, speed, packed=np.r_[x, u, total])
     assert traj(np.nextafter(traj.times[1], 0), 2) > 3
-    assert cp.verify_between_nodes(path, traj, [A([1])]).verdict == "sampled"
-    assert cp.verify_between_nodes(path, traj, [A([4])]).verdict == "proven"
+    for limit, expected in [(1, "sampled"), (4, "proven")]:
+        incoming, outgoing = cp.verify_between_nodes(path, traj, [A([limit])]).stages
+        assert incoming.verdict == expected
+        assert outgoing.verdict == "violated" and outgoing.witness == s[1]
 
 
 def test_exact_clock_remainder_alignment():
