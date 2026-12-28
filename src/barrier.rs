@@ -75,9 +75,28 @@ struct System {
 }
 impl System {
     fn accumulate(&mut self, i: usize, grad: f64, curvature: f64) {
-        self.g[i] += grad;
+        self.accumulate_with_error(i, grad, curvature);
+    }
+    fn accumulate_with_error(&mut self, i: usize, grad: f64, curvature: f64) -> f64 {
+        let (sum, error) = implicit::Compensated::sum(self.g[i], grad);
+        self.g[i] = sum;
         self.scale[i] += grad.abs();
         self.diag[i] += curvature;
+        error
+    }
+    fn symmetric_gauss_seidel(&self, x: &[f64]) -> Vec<f64> {
+        let mut y = x.to_vec();
+        for i in (0..x.len()).chain((0..x.len()).rev()) {
+            let mut g = self.g[i];
+            if i > 0 {
+                g = self.off[i - 1].mul_add(y[i - 1] - x[i - 1], g);
+            }
+            if i + 1 < x.len() {
+                g = self.off[i].mul_add(y[i + 1] - x[i + 1], g);
+            }
+            y[i] = x[i] - g / self.diag[i];
+        }
+        y
     }
     fn residual(&self) -> (f64, f64) {
         let mut absolute = 0f64;
@@ -122,6 +141,18 @@ impl QuadraticCost {
             })
     }
 }
+struct Iterate {
+    mu: f64,
+    x: Vec<f64>,
+    slacks: Vec<f64>,
+}
+
+#[derive(Default)]
+struct Restarts {
+    intermediate: Option<Iterate>,
+    on_target_failure: Option<Iterate>,
+}
+
 struct Newton<'a> {
     cost: Option<&'a QuadraticCost>,
     grid: &'a Grid,
@@ -232,13 +263,14 @@ impl<'a> Newton<'a> {
             scale: vec![0.; n],
             seconds: 0.,
         };
+        let mut tails = vec![0.; n];
         let mut offset = 0;
         for (i, fixed) in self.grid.fixed.iter().enumerate() {
             if fixed.is_some() {
                 h.diag[i] = 1.;
             } else {
                 let g = self.mu / x[i];
-                h.accumulate(i, -g, g / x[i]);
+                tails[i] += h.accumulate_with_error(i, -g, g / x[i]);
                 offset += 1;
             }
         }
@@ -256,7 +288,7 @@ impl<'a> Newton<'a> {
                     continue;
                 }
                 let g = 0.5 * t / sum / speed * self.cost.map_or(1., |c| c.time_weight);
-                h.accumulate(j, -g, g * (0.5 / x[j] + 1. / speed / sum));
+                tails[j] += h.accumulate_with_error(j, -g, g * (0.5 / x[j] + 1. / speed / sum));
                 if k == 0 && self.grid.fixed[j + 1].is_none() {
                     h.off[i] += g / v[1] / sum;
                 }
@@ -265,7 +297,11 @@ impl<'a> Newton<'a> {
         if let Some(cost) = self.cost {
             for (i, fixed) in self.grid.fixed.iter().enumerate() {
                 if fixed.is_none() {
-                    h.accumulate(i, cost.nodal_gradient(&self.grid.spans, i, |j| x[j]), 0.);
+                    tails[i] += h.accumulate_with_error(
+                        i,
+                        cost.nodal_gradient(&self.grid.spans, i, |j| x[j]),
+                        0.,
+                    );
                 }
             }
             for (i, &r) in cost.stages.iter().enumerate() {
@@ -286,10 +322,14 @@ impl<'a> Newton<'a> {
             for (sign, slack) in [(-1., s[0]), (1., s[1])] {
                 let d = c.derivative.map(|v| v / slack);
                 for (k, &a) in d.iter().enumerate() {
-                    h.accumulate(c.i + k, sign * self.mu * a, self.mu * a * a);
+                    tails[c.i + k] +=
+                        h.accumulate_with_error(c.i + k, sign * self.mu * a, self.mu * a * a);
                 }
                 h.off[c.i] += self.mu * d[0] * d[1];
             }
+        }
+        for (g, tail) in h.g.iter_mut().zip(tails) {
+            *g += tail;
         }
         if !h.seconds.is_finite()
             || h.g
@@ -302,6 +342,68 @@ impl<'a> Newton<'a> {
             return Err(Failure::Numerical);
         }
         Ok(h)
+    }
+
+    fn backoff(
+        &mut self,
+        target: f64,
+        centered: Option<Iterate>,
+        restarts: &mut Restarts,
+        x: &mut Vec<f64>,
+        s: &mut Vec<f64>,
+    ) {
+        if let Some(previous) = centered {
+            self.mu += (previous.mu - self.mu) * 0.5;
+            *x = previous.x;
+            *s = previous.slacks;
+        } else if let Some(seed) = restarts.intermediate.take() {
+            self.mu = seed.mu;
+            restarts.on_target_failure = Some(Iterate {
+                mu: target,
+                x: std::mem::replace(x, seed.x),
+                slacks: std::mem::replace(s, seed.slacks),
+            });
+        } else {
+            self.mu = target;
+        }
+    }
+
+    fn line_search(
+        &self,
+        h: &System,
+        x: &[f64],
+        s: &[f64],
+        direction: &[f64],
+        backtracks: &mut usize,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let mut alpha = 1.;
+        for _ in 0..64 {
+            let y: Vec<_> = x
+                .iter()
+                .zip(direction)
+                .map(|(&v, &d)| d.mul_add(alpha, v))
+                .collect();
+            if y == x {
+                break;
+            }
+            if let Some(t) = self.armijo(h, x, &y, s) {
+                return Some((y, t));
+            }
+            alpha *= 0.5;
+            *backtracks += 1;
+        }
+        let y = h.symmetric_gauss_seidel(x);
+        self.armijo(h, x, &y, s).map(|t| (y, t))
+    }
+
+    fn armijo(&self, h: &System, x: &[f64], y: &[f64], s: &[f64]) -> Option<Vec<f64>> {
+        let slope: f64 = h.g.iter().enumerate().map(|(i, g)| g * (y[i] - x[i])).sum();
+        if !slope.is_finite() || slope >= 0. {
+            return None;
+        }
+        let t = self.slacks(y)?;
+        let change = self.change(x, y, s);
+        (change.is_finite() && change <= 1e-4 * slope).then_some(t)
     }
 
     // Stable differences avoid subtracting two nearly equal objectives.
@@ -497,17 +599,33 @@ impl Grid {
         };
         solver.cost = cost;
         let mut x = seed.x;
-        let restart = if options.mu < 1e-3 && options.max_iterations > 0 {
-            solver.mu = (options.mu * 16384.).min(0.02);
-            Some((x.clone(), s.clone()))
-        } else {
-            None
-        };
-        let restart_at_target = |solver: &mut Newton<'_>| {
-            solver.mu = options.mu;
-            restart.clone().ok_or(Failure::Numerical)
-        };
+        let continuation = options.mu < 1e-3 && options.max_iterations > 0;
+        let minimum_time = cost.is_none_or(QuadraticCost::is_minimum_time);
+        let mut restarts = Restarts::default();
+        if continuation {
+            let coupled_bounds = solver.rows.iter().any(|row| {
+                let [left, right] = row.derivative;
+                left != 0. && right != 0.
+            });
+            solver.mu = (16384. * options.mu).min(0.02);
+            if solver.mu < 0.02 {
+                let restart = |mu| Iterate {
+                    mu,
+                    x: x.clone(),
+                    slacks: s.clone(),
+                };
+                if minimum_time && coupled_bounds {
+                    restarts.intermediate = Some(restart(solver.mu));
+                    solver.mu = 0.02;
+                } else if !minimum_time {
+                    restarts.on_target_failure = Some(restart(0.02));
+                }
+            }
+        }
         let (mut max_condition, mut max_linear_residual) = (0f64, 0f64);
+        let mut centered = None;
+        let mut best_time = f64::INFINITY;
+        let mut best_x = Vec::new();
         let mut backtracks = 0;
         let mut iterations = 0;
         loop {
@@ -517,13 +635,36 @@ impl Grid {
             let h = match solver.system(&x, &s) {
                 Ok(h) => h,
                 Err(_) if solver.mu > options.mu => {
-                    (x, s) = restart_at_target(&mut solver)?;
+                    solver.backoff(options.mu, centered.take(), &mut restarts, &mut x, &mut s);
                     continue;
                 }
                 Err(e) => return Err(e),
             };
             let (residual_inf, scaled_residual) = h.residual();
+            if continuation && minimum_time {
+                if iterations == options.max_iterations
+                    && scaled_residual > options.tolerance
+                    && h.seconds > best_time
+                {
+                    x = std::mem::take(&mut best_x);
+                    s = solver.slacks(&x).ok_or(Failure::Numerical)?;
+                    best_time = f64::INFINITY;
+                    continue;
+                }
+                if h.seconds < best_time {
+                    best_time = h.seconds;
+                    best_x.clone_from(&x);
+                }
+            }
             if solver.mu > options.mu && scaled_residual <= options.tolerance.max(0.05) {
+                if let Some(seed) = restarts.intermediate.take() {
+                    restarts.on_target_failure = Some(seed);
+                }
+                centered = Some(Iterate {
+                    mu: solver.mu,
+                    x: x.clone(),
+                    slacks: s.clone(),
+                });
                 solver.mu = (solver.mu * 0.125).max(options.mu);
                 continue;
             }
@@ -532,51 +673,30 @@ impl Grid {
             } else if iterations == options.max_iterations {
                 Status::IterationLimit
             } else {
-                let step = match direction(&h) {
-                    Ok(step) => step,
-                    Err(_) if solver.mu > options.mu => {
-                        (x, s) = restart_at_target(&mut solver)?;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                max_condition = max_condition.max(step.condition);
-                max_linear_residual = max_linear_residual.max(step.residual);
-                let mut accepted = false;
-                let mut alpha = 1.;
-                for _ in 0..64 {
-                    let y: Vec<_> = x
-                        .iter()
-                        .zip(&step.direction)
-                        .map(|(&v, &d)| d.mul_add(alpha, v))
-                        .collect();
-                    if y == x {
-                        break;
-                    }
-                    let slope: f64 = h.g.iter().enumerate().map(|(i, g)| g * (y[i] - x[i])).sum();
-                    if slope < 0.
-                        && slope.is_finite()
-                        && let Some(t) = solver.slacks(&y)
-                    {
-                        let change = solver.change(&x, &y, &s);
-                        if change.is_finite() && change <= 1e-4 * slope {
-                            x = y;
-                            s = t;
-                            accepted = true;
-                            break;
-                        }
-                    }
-                    alpha *= 0.5;
-                    backtracks += 1;
-                }
-                if accepted {
+                let trial = direction(&h).map(|step| {
+                    max_condition = max_condition.max(step.condition);
+                    max_linear_residual = max_linear_residual.max(step.residual);
+                    solver.line_search(&h, &x, &s, &step.direction, &mut backtracks)
+                });
+                if let Ok(Some((y, t))) = trial {
+                    x = y;
+                    s = t;
                     iterations += 1;
                     continue;
                 }
-                if solver.mu > options.mu {
-                    (x, s) = restart_at_target(&mut solver)?;
+                if solver.mu == options.mu
+                    && matches!(trial, Err(Failure::IllConditioned))
+                    && let Some(seed) = restarts.on_target_failure.take()
+                {
+                    (solver.mu, x, s) = (seed.mu, seed.x, seed.slacks);
+                    centered = None;
                     continue;
                 }
+                if solver.mu > options.mu {
+                    solver.backoff(options.mu, centered.take(), &mut restarts, &mut x, &mut s);
+                    continue;
+                }
+                trial?;
                 Status::Stalled
             };
             let objective = cost.map_or(h.seconds, |c| c.objective(&x, &self.spans, h.seconds));
@@ -586,7 +706,7 @@ impl Grid {
             return Ok((
                 Solution {
                     objective,
-                    custom: cost.is_some_and(|c| !c.is_minimum_time()),
+                    custom: !minimum_time,
                     x,
                     seconds: h.seconds,
                     mu: options.mu,
@@ -668,6 +788,46 @@ mod tests {
     use super::*;
     use crate::grid::Endpoint;
     use crate::physical::{Bounds, Row};
+    #[test]
+    fn cancellation_recovers_small_gradient() {
+        let mut h = System {
+            g: vec![0.],
+            diag: vec![0.],
+            off: vec![],
+            scale: vec![0.],
+            seconds: 0.,
+        };
+        let mut tail = 0.;
+        for term in [1., 2f64.powi(-60), -1.] {
+            tail += h.accumulate_with_error(0, term, 1.);
+        }
+        assert_eq!(h.g[0] + tail, 2f64.powi(-60));
+        assert_eq!(h.diag[0], 3.);
+        assert_eq!(h.scale[0], 2.);
+    }
+
+    #[test]
+    fn backoff_halves_failed_jump_then_keeps_warm_state() {
+        let grid = Grid::new(&[0., 0.5, 1.], &[Some(0.), None, Some(0.)]).unwrap();
+        let mut solver = Newton::from_grid(&grid, 0.001).unwrap();
+        let mut x = vec![0., 0.5, 0.];
+        let mut s = solver.slacks(&x).unwrap();
+        let mut restarts = Restarts::default();
+        let center = Iterate {
+            mu: 0.008,
+            x: vec![0., 1., 0.],
+            slacks: vec![1.],
+        };
+        solver.backoff(1e-10, Some(center), &mut restarts, &mut x, &mut s);
+        assert!((solver.mu - 0.0045).abs() < f64::EPSILON);
+        assert_eq!(x[1], 1.);
+        assert_eq!(s, solver.slacks(&x).unwrap());
+        solver.backoff(1e-10, None, &mut restarts, &mut x, &mut s);
+        assert_eq!(solver.mu, 1e-10);
+        assert_eq!(x[1], 1.);
+        assert_eq!(s, solver.slacks(&x).unwrap());
+    }
+
     #[test]
     fn derivative_and_condition() {
         let mut grid =
