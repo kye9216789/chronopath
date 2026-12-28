@@ -133,6 +133,15 @@ verifier checks that their rounding intervals admit a common profile with
 the given endpoints. Use `cp.refine_grid` for polynomial joint limits and
 check its time-gap budget separately from physical feasibility.
 
+For SciPy `PPoly` and native `PiecewisePolynomialPath`, verification compares
+one-sided positions exactly at every crossed knot, including knots inside a
+stage. Acceleration and torque limits also require matching tangents wherever
+speed is positive. A stop permits a corner. Clear jumps give a witness on the
+outgoing stage (the last stage at the endpoint). Differences consistent with
+coefficient rounding leave the stage `sampled`. Supplied `remainders` certify
+derivative bounds under the caller’s continuity assumption. They do not
+bypass these polynomial join checks.
+
 ### Request a duration or add uncertainty
 
 Reuse the path and constraints above. A requested time must be attainable.

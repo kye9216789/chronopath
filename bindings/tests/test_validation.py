@@ -21,7 +21,10 @@ def test_knot_crossing(factory):
     q = s + 2 * s**2 - 4 / 3 * s**3
     cls = scipy.CubicSpline if factory == "scipy" else ta.SplineInterpolator
     path = cls(s, q)
-    assert cp.verify_between_nodes(path, PROFILE, [V([2.1]), A([5])]).proven_stages == 1
+    limits = [V([2.1]), A([5])]
+    assert cp.verify_between_nodes(path, PROFILE, limits).verdict == "sampled"
+    exact = cls([0, 0.5, 1], [0, 0.25, 1])
+    assert cp.verify_between_nodes(exact, PROFILE, limits).verdict == "proven"
     assert np.max(path(s, 1)) < 1.9
     r = cp.verify_between_nodes(path, PROFILE, [V([1.9])])
     assert r.violated_stages == 1
@@ -254,13 +257,13 @@ def test_torque_axis_one():
 
 def test_acceleration_switch_is_half_open():
     grid = [0.0, 1.0, 2.0]
-    path = ta.PiecewisePolynomialPath(grid, [[0.0, 2.0], [0.0, 0.0]])
+    path = ta.PiecewisePolynomialPath(grid, [[0, 0.5], [1, 1], [0, 1]])
     constraint = A(
-        [[-1.5, 0.5]],
+        [[-2.0, 1.0]],
         discretization_scheme=ta.constraint.DiscretizationType.Collocation,
     )
     rem = {
-        "coefficients": [[[0, 0, 0, 0]], [[2, 0, 0, 0]]],
+        "coefficients": [[[1, 0, 0, 0]], [[1, 1, 0, 0]]],
         "tangent": [0, 0],
         "curvature": [0, 0],
     }

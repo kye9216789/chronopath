@@ -5,6 +5,7 @@ import chronopath as cp
 import chronopath.toppra as ta
 import numpy as np
 import pytest
+from chronopath import validation
 from chronopath.nurbs import DynamicNurbsPath
 from chronopath.retime import Profile, _host
 from chronopath.toppra.constraint import JointAccelerationConstraint as A
@@ -251,7 +252,9 @@ def test_braking_crosses_knot_before_stop(tensor):
     query = array(3 - 2 * np.spacing(scalar(3)))
     assert _host(traj(query, 2)).item() == -30
     for limit, expected in [(6, "sampled"), (31, "proven")]:
-        assert cp.verify_between_nodes(path, traj, [A([limit])]).verdict == expected
+        incoming, outgoing = cp.verify_between_nodes(path, traj, [A([limit])]).stages
+        assert incoming.verdict == expected
+        assert outgoing.verdict == "violated" and outgoing.witness == knot
 
 
 def test_position_speed_decoupling(tensor):
@@ -318,10 +321,15 @@ def test_terminal_reverse_jump(parallel_scan):
             )
             back = ta.ParametrizeConstAccel(jump, array(s), array(v), packed=packed)
             assert _host(back(array(t), 1)).item() == 15
-            assert (
-                cp.verify_between_nodes(jump, back, [A([1.1 * 2**50])]).verdict
-                == "sampled"
-            )
+            constraints = [A([1.1 * 2**50])]
+            report = cp.verify_between_nodes(jump, back, constraints)
+            assert report.verdict == "violated" and report.witness == s[-2]
+            grid, x, rates, clock = validation._profile(back)
+            poly = validation._polynomial(validation._pieces(jump))
+            limits = validation._constraints(constraints)
+            model = validation._model(poly, grid, limits, 1, None)
+            safe = validation._clock_proof(poly, limits, clock, grid, x, rates, model, 6)
+            assert not safe[-1]
 
 
 @pytest.fixture(
