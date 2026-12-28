@@ -21,7 +21,16 @@ def solve_with_status(spec, params):
     if xp.__name__ == "torch":
         from .torch import solve_with_status as solve
 
-        return solve(spec, params)
+        if xp.compiler.is_compiling():
+            solve = xp.compiler.disable(solve)
+        if (
+            params.device.type == "mps"
+            and xp.autograd.forward_ad.unpack_dual(params).tangent is not None
+        ):
+            y, valid = _metal_dual(spec, params)
+        else:
+            y, valid = solve(spec, params)
+        return xp.where(valid[..., None], y, y.detach()), valid
     if xp.__name__ != "jax.numpy":
         raise TypeError("expected PyTorch or JAX parameters")
     import jax
@@ -134,3 +143,41 @@ def evaluate(path, s, profile, t):
         values = tuple(a[index] for a in values)
         valid, nonsmooth = valid[..., 0], nonsmooth[..., 0]
     return Trajectory(*values, valid, nonsmooth)
+
+
+def _metal_dual(spec, params):
+    """Pack forward directions into the native Metal products buffer."""
+    import torch
+
+    from . import _mps
+
+    if spec.backend != "metal" or params.dtype != torch.float32:
+        raise TypeError("MPS requires Metal and float32")
+
+    class Dual(_mps.Solve):
+        @staticmethod
+        def forward(ctx, p, problem):
+            result = _mps.Solve.forward(ctx, p, problem)
+            ctx.save_for_forward(*ctx.to_save)
+            return result
+
+        @staticmethod
+        def jvp(ctx, tangent, _spec):
+            p, mask, state = ctx.saved_tensors
+            n = len(spec.nodes)
+            io = p.new_zeros((state.shape[0], ctx.width))
+            io[:, 0] = -mask.reshape(-1).float()
+            seed = tangent.reshape(state.shape[0], -1)
+            fixed = 0
+            for i, kind in enumerate(spec.kinds):
+                if kind == "fixed":
+                    io[:, 1 + i] = seed[:, fixed]
+                    fixed += 1
+            io[:, 1 + n : -2 * n] = seed[:, fixed:]
+            _mps._library().products(
+                state.clone(), io, ctx.params, threads=state.shape[0]
+            )
+            dy = torch.where(io[:, :1] == 1, io[:, -2 * n :], torch.nan)
+            return dy.reshape((*p.shape[:-1], 2 * n)), None
+
+    return Dual.apply(params, spec)

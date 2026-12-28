@@ -169,8 +169,15 @@ def compile_constraints(
     end="stop",
     discretization="interpolation",
     xp,
+    check_terminal=False,
     **options,
 ):
+    """Pack rows, optionally returning a third, terminal feasibility mask.
+
+    Collocation alone samples left endpoints. With check_terminal=True the
+    final linear rows must also admit one common independent acceleration
+    at the prescribed end speed. Interpolation already includes those rows.
+    """
     nodes = tuple(nodes)
     if len(nodes) < 2 or (velocity is None and linear is None):
         raise ValueError("expected at least two nodes and one constraint family")
@@ -212,4 +219,124 @@ def compile_constraints(
     rows += tuple((i, right) for i in range(len(nodes) - 1) for right in sides)
     spec = Problem(nodes, kinds, rows, **options)
     body = xp.concatenate(stages, -2).reshape((*batch, -1))
-    return spec, xp.concatenate((*prefix, body), -1)
+    packed = xp.concatenate((*prefix, body), -1)
+    if not check_terminal:
+        return spec, packed
+    feasible = xp.ones_like(zero, dtype=xp.bool)
+    if discretization == "collocation" and linear is not None:
+        kind, speed = endpoints[1]
+        if kind == "free":
+            raise ValueError("terminal collocation requires a prescribed end speed")
+        a, b, c, lo, hi = linear
+        final = xp.stack(
+            tuple(_broadcast(v, a, xp)[..., -1, :] for v in (a, b, lo, hi)), -1
+        )
+        feasible = terminal_feasible(
+            final, speed * speed, xp=xp, c=_broadcast(c, a, xp)[..., -1, :]
+        )
+    return spec, packed, feasible
+
+
+def _multiply_digits(digits, factor, width):
+    """Error-free radix product with a two-digit significand, low digit first."""
+    mask = (1 << width) - 1
+    low, high = factor & mask, factor >> width
+    carry = 0
+    result = []
+    for digit in digits:
+        value = digit * low + carry
+        result.append(value & mask)
+        carry = digit * high + (value >> width)
+    return (*result, carry & mask, carry >> width)
+
+
+def _nonnegative_products(factors, xp):
+    """Certify the sign of a sum of signed triple products.
+
+    Integer expansions avoid fused multiply-add and reassociation. Each
+    significand fits in two digits with room for carries in a signed word.
+    Align six-digit products in ten digits. Charge one low unit for any
+    negative term that could lose bits below this window, so an unresolved
+    cancellation cannot certify feasibility.
+    """
+    precision, bias, width = (
+        (23, 127, 14) if factors.dtype == xp.float32 else (52, 1023, 30)
+    )
+    signs, powers, mantissas, finite = _decompose(factors, precision, bias, xp)
+    sign = signs[..., 0] * signs[..., 1] * signs[..., 2]
+    power = powers[..., 0] + powers[..., 1] + powers[..., 2]
+    mask = (1 << width) - 1
+    first = mantissas[..., 0]
+    digits = (first & mask, first >> width)
+    for i in (1, 2):
+        digits = _multiply_digits(digits, mantissas[..., i], width)
+
+    zero = xp.zeros_like(sign)
+    words = xp.stack((zero, *digits, zero), -1)
+    cancel = (
+        (sign[..., :3] == -sign[..., 3:])
+        & (power[..., :3] == power[..., 3:])
+        & (words[..., :3, :] == words[..., 3:, :]).all(-1)
+    )
+    sign = xp.where(xp.concatenate((cancel, cancel), -1), zero, sign)
+    peak = xp.amax(xp.where(sign == 0, -4 * bias, power), -1)
+    gap = peak[..., None] - power
+    positions = xp.stack(tuple(zero + i for i in range(-4, 7)), -1)
+    indices = xp.clip(positions + (gap // width)[..., None] + 1, 0, 7)
+    if xp.__name__ == "torch":
+        aligned = xp.gather(words, -1, indices.long())
+    else:
+        aligned = xp.take_along_axis(words, indices, -1)
+    shift = (gap % width)[..., None]
+    chunks = (aligned[..., :-1] >> shift) | (
+        (aligned[..., 1:] << (width - shift)) & mask
+    )
+    totals = xp.sum(chunks * sign[..., None], -2, dtype=sign.dtype)
+    carry = xp.sum(
+        xp.where(gap > 4 * width, xp.minimum(sign, zero), zero), -1, dtype=sign.dtype
+    )
+    for i in range(10):
+        carry = (totals[..., i] + carry) >> width
+    return finite.all(-1).all(-1) & (carry >= 0)
+
+
+def terminal_feasible(rows, x, *, xp, c=0.0):
+    """Compare all lower and upper acceleration bounds before division.
+
+    A zero coefficient paired with an active one tests the static residual.
+    Supply a unit coefficient only in all-static lanes to cover that case.
+    """
+    if rows.ndim < 2 or rows.shape[-1] != 4 or not rows.shape[-2]:
+        raise ValueError("expected (..., rows, 4) terminal coefficients")
+    a, b, lo, hi = (rows[..., i] for i in range(4))
+    c = _broadcast(c, a, xp)
+    bits = _bits(a, xp)
+    negative = bits < 0
+    lower = xp.where(negative, -hi, lo)
+    upper = xp.where(negative, -lo, hi)
+    b, c = (xp.where(negative, -v, v) for v in (b, c))
+    zero = xp.zeros_like(a[..., :1])
+    magnitude = bits & xp.iinfo(bits.dtype).max
+    unit = xp.where((magnitude == 0).all(-1)[..., None], 1.0, zero)
+    a = xp.concatenate((magnitude.view(a.dtype), unit), -1)
+    lower, upper, b, c = (xp.concatenate((v, zero), -1) for v in (lower, upper, b, c))
+    one = xp.ones_like(a)
+    x = xp.broadcast_to(_broadcast(x, a[..., 0], xp)[..., None], a.shape)
+    scale = xp.stack((one, one, x), -1)
+
+    def products(bound, offset, slope):
+        terms = xp.stack((bound, offset, slope), -1)
+        broadcast = (
+            xp.broadcast_tensors if xp.__name__ == "torch" else xp.broadcast_arrays
+        )
+        return xp.stack(
+            broadcast(
+                terms[..., :, None, :], scale[..., :, None, :], a[..., None, :, None]
+            ),
+            -1,
+        )
+
+    positive = products(upper, -c, -b)
+    negative = xp.swapaxes(products(-lower, c, b), -4, -3)
+    factors = xp.concatenate((positive, negative), -2)
+    return _nonnegative_products(factors, xp).all(-1).all(-1)
