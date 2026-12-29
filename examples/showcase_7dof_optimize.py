@@ -148,30 +148,30 @@ def measure(robot, grid, path, result, step, loss):
     )
     if step % 2:
         return None
-    arrays = dict(
-        t=times,
-        s=sample_clock.s,
-        sDot=sample_clock.w,
-        q=state.q,
-        qd=state.q_dot,
-        qdd=state.q_ddot,
-        tau=tau[:60],
-        jointPositions3d=joints[:60],
-    )
+    arrays = {
+        "t": times,
+        "s": sample_clock.s,
+        "sDot": sample_clock.w,
+        "q": state.q,
+        "qd": state.q_dot,
+        "qdd": state.q_ddot,
+        "tau": tau[:60],
+        "jointPositions3d": joints[:60],
+    }
     values = {key: value.tolist() for key, value in arrays.items()}
     samples = [{key: data[i] for key, data in values.items()} for i in range(60)]
-    return dict(
-        step=step,
-        controlPoints=path.ctrlpts.tolist(),
-        totalTimeSec=result.duration.item(),
-        loss=loss.item(),
-        eePath3d=joints[:60, -1].tolist(),
-        samples=samples,
-        minClearanceM=clearance.item(),
-        maxVelRatio=speed.item(),
-        maxTorqueRatio=torque.item(),
-        maxAccelRatio=accel.item(),
-    )
+    return {
+        "step": step,
+        "controlPoints": path.ctrlpts.tolist(),
+        "totalTimeSec": result.duration.item(),
+        "loss": loss.item(),
+        "eePath3d": joints[:60, -1].tolist(),
+        "samples": samples,
+        "minClearanceM": clearance.item(),
+        "maxVelRatio": speed.item(),
+        "maxTorqueRatio": torque.item(),
+        "maxAccelRatio": accel.item(),
+    }
 
 
 def optimize(device):
@@ -202,59 +202,59 @@ def optimize(device):
             optimizer.step()
     if frames[-1]["totalTimeSec"] > 0.9 * frames[0]["totalTimeSec"]:
         raise RuntimeError("less than 10% travel-time reduction")
-    meta = dict(
-        schemaVersion="1.0",
-        robotName="ChronoPath serial 7R",
-        dof=7,
-        upAxis="Z",
-        jointNames=[j.name for j in robot.joints],
-        qMin=[-np.pi] * 7,
-        qMax=[np.pi] * 7,
-        vMax=SPEED,
-        aMax=ACCEL,
-        tauMax=TORQUE,
-        qStart=CONTROLS[0],
-        qGoal=CONTROLS[-1],
-        computeSource=f"PyTorch {device} FP64 + ChronoPath resident.retime",
-        chronopathCommit="72a8e4d69b5339e80d76fdd5c31958db814abb42",
-        solverWallMs=elapsed * 1000,
-        directClearanceM=direct_clearance.item(),
-        validationSamplesPerStage=17,
-    )
-    return dict(
-        meta=meta,
-        robot=dict(
-            base=BASE,
-            axes=AXES.tolist(),
-            lengths=LENGTHS,
-            masses=MASSES,
-            linkRadius=RADIUS,
-            inertias=[link.inertia.tolist() for link in robot.links[1:]],
-            gravity=robot.gravity.tolist(),
-        ),
-        obstacles=[
-            dict(
-                id="sphere-1",
-                kind="sphere",
-                center=CENTER,
-                radius=SPHERE,
-                label="Keep out",
-            )
+    meta = {
+        "schemaVersion": "1.0",
+        "robotName": "ChronoPath serial 7R",
+        "dof": 7,
+        "upAxis": "Z",
+        "jointNames": [j.name for j in robot.joints],
+        "qMin": [-np.pi] * 7,
+        "qMax": [np.pi] * 7,
+        "vMax": SPEED,
+        "aMax": ACCEL,
+        "tauMax": TORQUE,
+        "qStart": CONTROLS[0],
+        "qGoal": CONTROLS[-1],
+        "computeSource": f"PyTorch {device} FP64 + ChronoPath resident.retime",
+        "chronopathCommit": "72a8e4d69b5339e80d76fdd5c31958db814abb42",
+        "solverWallMs": elapsed * 1000,
+        "directClearanceM": direct_clearance.item(),
+        "validationSamplesPerStage": 17,
+    }
+    return {
+        "meta": meta,
+        "robot": {
+            "base": BASE,
+            "axes": AXES.tolist(),
+            "lengths": LENGTHS,
+            "masses": MASSES,
+            "linkRadius": RADIUS,
+            "inertias": [link.inertia.tolist() for link in robot.links[1:]],
+            "gravity": robot.gravity.tolist(),
+        },
+        "obstacles": [
+            {
+                "id": "sphere-1",
+                "kind": "sphere",
+                "center": CENTER,
+                "radius": SPHERE,
+                "label": "Keep out",
+            }
         ],
-        knots=KNOTS,
-        weights=WEIGHTS,
-        degree=3,
-        mu=MU,
-        nodes=NODES,
-        steps=frames,
-    )
+        "knots": KNOTS,
+        "weights": WEIGHTS,
+        "degree": 3,
+        "mu": MU,
+        "nodes": NODES,
+        "steps": frames,
+    }
 
 
 def certify():
     coeffs = [0, 1, 2, -4 / 3]
     path = ta.PolynomialPath(coeffs)
     limits = [JointVelocityConstraint([1.9]), JointAccelerationConstraint([30])]
-    options = dict(gridpoints=[0, 1], v_start=1, v_end=1, mu=0.001)
+    options = {"gridpoints": [0, 1], "v_start": 1, "v_end": 1, "mu": 0.001}
     initial = cp.retime(path, limits, certify="enclose", **options)
     report = initial.diagnostics.internode
     refined = cp.refine_grid(path, limits, scheme="interpolation", **options)
