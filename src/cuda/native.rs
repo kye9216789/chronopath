@@ -1959,3 +1959,6 @@ impl DurationCuda {
 
 mod cone;
 pub use cone::*;
+
+mod jerk;
+pub use jerk::*;
