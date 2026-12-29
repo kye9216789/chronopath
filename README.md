@@ -22,8 +22,11 @@
 </div>
 ChronoPath gives a geometric path a clock. Given joint or robot limits on a grid,
 its Rust core solves for squared path speed, path acceleration and travel time.
-Use exact reachability (`mu=0`) to retime a path, or a smooth barrier (`mu>0`)
+Use FP64 reachability (`mu=0`) to retime a path, or a smooth barrier (`mu>0`)
 to differentiate travel time with respect to geometry, limits and costs.
+Ordinary CPU and CUDA reachability use floating-point arithmetic. On the
+[benchmark splines](#benchmarks), FP64 durations agreed with Seidel to
+tens of nanoseconds. Use `certify="enclose"` for separate offline verification.
 
 | Workflow | Interface |
 |---|---|
@@ -108,6 +111,14 @@ With the drop-in wheel you can replace the `ta` import above with
 `import toppra as ta`. Omit the solver name or select `"chronopath"`.
 
 ```python
+import numpy as np
+import chronopath.toppra as ta
+
+grid = np.linspace(0, 1, 33)
+path = ta.SplineInterpolator([0, .5, 1], [[0, 0], [.5, .2], [1, .6]])
+velocity = ta.constraint.JointVelocityConstraint([1., 1.2])
+acceleration = ta.constraint.JointAccelerationConstraint([2., 2.4])
+limits = [velocity, acceleration]
 algo = ta.algorithm.TOPPRA(limits, path, gridpoints=grid, solver_wrapper="chronopath")
 trajectory = algo.compute_trajectory(0, 0)
 print(trajectory.duration)
@@ -156,10 +167,19 @@ does not establish that the clock crossed it.
 
 ### Request a duration or add uncertainty
 
-Reuse the path and constraints above. A requested time must be attainable.
+A requested time must be attainable.
 For direct access to the duration bracket use `chronopath.duration.solve_duration`.
 
 ```python
+import numpy as np
+import chronopath as cp
+import chronopath.toppra as ta
+
+grid = np.linspace(0, 1, 33)
+path = ta.SplineInterpolator([0, .5, 1], [[0, 0], [.5, .2], [1, .6]])
+velocity = ta.constraint.JointVelocityConstraint([1., 1.2])
+acceleration = ta.constraint.JointAccelerationConstraint([2., 2.4])
+limits = [velocity, acceleration]
 timed = ta.algorithm.TOPPRAsd(limits, path, gridpoints=grid)
 timed.set_desired_duration(3.)
 print(timed.compute_trajectory(0, 0).duration)
@@ -175,18 +195,8 @@ solver enforces the resulting cones on the discretized path.
 
 ### Optimize a cubic NURBS on CUDA
 
-Run this shared setup in either framework environment. `joint_parameters`
-packs first and second path derivatives into fixed-grid constraints. The
-last output is physical time. Both examples update only interior controls.
-
-```python
-import numpy as np
-from chronopath.kinematics import joint_parameters, rest_to_rest
-
-spec = rest_to_rest(np.linspace(0, 1, 16), 2, backend="cuda", mu=.004)
-knots = (0.,) * 4 + (1.,) * 4
-points = [[[0., 0.], [.15, 1.1], [.8, -.6], [1., .4]]]
-```
+`joint_parameters` packs first and second path derivatives into fixed-grid
+constraints. The last output is physical time. Both examples update only interior controls.
 
 **PyTorch** uses the current CUDA stream. Choose `torch.float32` or `torch.float64`.
 
@@ -194,6 +204,12 @@ points = [[[0., 0.], [.15, 1.1], [.8, -.6], [1., .4]]]
 import torch
 from rtgeomdl.torch import NurbsCurveLayer
 from chronopath.torch import solve
+import numpy as np
+from chronopath.kinematics import joint_parameters, rest_to_rest
+
+spec = rest_to_rest(np.linspace(0, 1, 16), 2, backend="cuda", mu=.004)
+knots = (0.,) * 4 + (1.,) * 4
+points = [[[0., 0.], [.15, 1.1], [.8, -.6], [1., .4]]]
 
 dtype = torch.float64
 layer = NurbsCurveLayer(knots, 3, spec.nodes, deriv_order=2, dtype=dtype, device="cuda")
@@ -216,6 +232,12 @@ import jax
 import jax.numpy as jnp
 from rtgeomdl.jax import make_curve_eval_fn
 from chronopath.jax import solve
+import numpy as np
+from chronopath.kinematics import joint_parameters, rest_to_rest
+
+spec = rest_to_rest(np.linspace(0, 1, 16), 2, backend="cuda", mu=.004)
+knots = (0.,) * 4 + (1.,) * 4
+points = [[[0., 0.], [.15, 1.1], [.8, -.6], [1., .4]]]
 
 jax.config.update("jax_enable_x64", True)
 p = jax.device_put(jnp.asarray(points, dtype=jnp.float64), jax.devices("gpu")[0])
@@ -331,47 +353,136 @@ print(spec.solve(params).require()[-1])
 
 ## Benchmarks
 
-Timings below are warm medians in milliseconds on a GeForce RTX 4090
-(24 GB, driver 610.88, Linux x86-64 under WSL2) and Ryzen 7 7800X3D.
-PyTorch 2.16.0+cu132 and JAX 0.12.2 used separate CUDA environments.
+Release wheels built from `14c225a7`. Times are wall-clock milliseconds per
+batch, shown as median / p95. Each timing discards one warm-up call. With
+only three samples, p95 is close to the slowest run. Treat small differences
+on these shared hosts cautiously.
 
-**Resident CUDA** · 64 independent paths × 64 intervals, one bounded acceleration
-row per interval, μ = 0.02, five synchronized samples. Gradient includes forward
-and reverse execution. Graph columns time PyTorch CUDA Graph replay.
+### CPU retiming against official toppra
 
-| Precision | Torch forward | Torch gradient | Graph forward | Graph gradient | JAX forward | JAX gradient |
+Both solvers ran in the same interpreter with NumPy 1.26.4, SciPy 1.13.1
+and upstream `toppra` 0.6.2 (Seidel, constant acceleration). Splines and
+limits were prebuilt. Timings include Python calls and trajectory construction.
+ChronoPath batches paths in one call. Seidel loops over them. Speedup divides
+Seidel’s median by ChronoPath’s. Single paths use 11 samples, batches use three.
+
+- Apple M1 Pro, macOS 27.3 arm64, Python 3.11.11, Metal build.
+- AMD Ryzen 7 7800X3D, Ubuntu 24.04.5 x86-64 on WSL2, Python 3.11.18, CUDA build.
+
+| Joints × intervals × paths | M1 Pro FP64 | Seidel | Speedup | Ryzen FP64 | Seidel | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| FP32 | 4.489 | 8.958 | 4.128 | 4.412 | 6.620 | 9.861 |
-| FP64 | 23.770 | 23.152 | 14.458 | 26.275 | 16.090 | 27.079 |
+| 2 × 16 × 1 | 0.145 / 0.201 | 0.356 / 0.401 | 2.46× | 0.198 / 0.222 | 0.411 / 0.463 | 2.08× |
+| 2 × 16 × 32 | 0.843 / 0.846 | 10.501 / 11.117 | 12.45× | 1.065 / 1.116 | 13.062 / 13.410 | 12.26× |
+| 2 × 16 × 256 | 4.994 / 5.011 | 82.237 / 86.203 | 16.47× | 4.958 / 4.986 | 104.445 / 104.809 | 21.07× |
+| 7 × 64 × 1 | 0.319 / 0.350 | 0.899 / 0.914 | 2.81× | 0.378 / 0.394 | 1.103 / 1.138 | 2.92× |
 
-Across six workload sizes in both precisions, Torch allocated bytes and JAX
-bytes in use each changed by **0 bytes** over 200 warm updates. These counters
-exclude some driver memory. JAX lowering contained no host callbacks.
+All paths succeeded. The largest absolute duration difference from Seidel
+was 6.96e-8 s. Maximum positive limit excess was 2.22e-15, checking velocity
+at nodes and acceleration at both ends of each interval in the input units.
+These are sampled FP64 results. For offline inter-node checks,
+`certify="enclose"` uses exact rational arithmetic on supported models.
 
-**End-to-end retiming** · 17 grid points, two joints, prebuilt splines and
-limits, three samples. Exact ChronoPath batches use one call. Upstream
-`toppra` 0.6.2 Seidel and the smooth barriers loop over paths. The barrier
-(μ = 0.004) solves a different objective and produces different travel times.
+### End-to-end retiming on Ryzen and GeForce RTX 4090
 
-| Paths | Seidel CPU | Exact CPU FP64 | Exact CUDA FP64 | CUDA barrier FP32 | CUDA barrier FP64 | Seidel / exact CUDA |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 0.782 | 8.182 | 6.323 | 4.376 | 17.548 | 0.12× |
-| 32 | 24.744 | 263.807 | 26.219 | 240.091 | 501.685 | 0.94× |
-| 256 | 166.427 | 1971.965 | 153.863 | 1709.543 | 4220.188 | 1.08× |
+Two joints, 16 intervals, three samples. Seidel used the Python 3.11
+environment above. ChronoPath used Python 3.12.3, NumPy 2.6.0 and SciPy
+1.18.1. CPU and CUDA FP64 reachability (`mu=0`) batch paths. CUDA barriers
+(`mu=0.004`) loop over paths and optimize a different objective.
 
-Seidel was faster for 1 and 32 paths. At 256 paths, exact CUDA was 1.08× as fast.
-Treat small differences cautiously on this shared host. These wall times include Python setup and
-trajectory construction. They depend on path geometry, hardware and batch size.
+| Paths | Seidel | CPU FP64 | CUDA FP64 | Barrier FP32 | Barrier FP64 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 0.523 / 0.708 | 0.190 / 0.208 | 5.508 / 5.528 | 2.649 / 2.651 | 11.295 / 11.336 |
+| 32 | 13.049 / 13.055 | 0.961 / 1.007 | 16.096 / 16.453 | 80.004 / 83.482 | 386.088 / 386.198 |
+| 256 | 105.625 / 108.229 | 4.087 / 4.599 | 96.880 / 104.502 | 656.922 / 658.531 | 3190.102 / 3191.775 |
 
-In 60-step NURBS runs with rtgeomdl 0.5.1 at μ = 0.004, mean travel time per batch
-fell by at least 8.68% across the sampled shapes. At μ = 0.001, each framework
-produced a nonfinite FP32 lane in each of two stress batches. Both FP64 batches
-remained finite.
+CPU reachability was fastest at all three sizes. Both FP64 reachability
+modes agreed with Seidel within 5.23e-8 s. A separate replay using SciPy
+spline derivatives found maximum row excesses of 1.33e-15 on CPU and
+8.88e-16 on CUDA.
 
-Reproduce with [the workflow benchmark](validation/bench_cuda_workflow.py)
-using `--dtypes float32,float64`, `--torch-python`, `--jax-python` and
-`--toppra-python`. Supply a separate official Seidel environment created with
-[setup_toppra.sh](validation/setup_toppra.sh).
+### Resident CUDA and training
+
+The RTX 4090 (24 GB, driver 610.88) ran separate PyTorch 2.16.0+cu132 and
+Torch-free JAX 0.12.2 (CUDA 12.9) processes, both using the Python 3.12
+stack above. Resident solves use 64 paths × 64 intervals, one acceleration
+row per interval and `mu=0.02`. Five synchronized samples exclude compilation
+and graph capture. Gradients include forward and reverse passes.
+
+| Precision | Torch forward | Torch gradient | Graph replay forward | Graph replay gradient | JAX JIT forward | JAX JIT gradient |
+|---|---:|---:|---:|---:|---:|---:|
+| FP32 | 4.209 / 4.227 | 4.541 / 4.584 | 4.095 / 4.108 | 4.401 / 4.812 | 4.455 / 5.314 | 4.562 / 4.598 |
+| FP64 | 14.823 / 14.909 | 16.273 / 16.552 | 14.797 / 14.808 | 16.198 / 16.604 | 15.136 / 16.011 | 16.443 / 17.277 |
+
+Across six sizes per precision and framework, Torch allocated bytes and
+JAX bytes in use showed zero net change over 200 warm updates. These
+counters exclude some driver memory.
+
+In separate 60-step NURBS runs with rtgeomdl 0.5.1 and `mu=0.004`,
+mean travel time fell by at least 8.68% in each tested batch. At
+`mu=0.001`, both frameworks produced one nonfinite FP32 lane in each
+of two stress batches. Both FP64 batches stayed finite. Prefer FP64
+for small barriers or narrow feasible regions.
+
+For Serial7 NURBS training with torque limits and moving sample times
+(`mu=0.004`), each case warmed up with 20 steps, then timed 20 synchronized
+single updates from the initial controls. Separate 20-step traces checked
+feasibility, gradients and loss reduction.
+
+| Paths × intervals | Torch FP32 | Torch FP64 | JAX JIT FP32 | JAX JIT FP64 |
+|---|---:|---:|---:|---:|
+| 1 × 16 | 40.478 / 58.389 | 60.189 / 84.865 | 5.470 / 6.001 | 30.992 / 32.120 |
+| 1 × 64 | 47.680 / 63.445 | 175.197 / 193.751 | 20.031 / 21.192 | 144.942 / 145.833 |
+| 64 × 16 | 42.099 / 50.690 | 65.010 / 98.984 | 9.182 / 10.309 | 38.239 / 39.224 |
+| 64 × 64 | 78.164 / 94.351 | 219.597 / 236.711 | 37.170 / 38.147 | 182.243 / 182.405 |
+
+All 16 traces reduced loss with no failed lanes or nonfinite gradients.
+
+<details>
+<summary>Reproduce the benchmarks</summary>
+
+Use Python 3.11 and 3.12 with maturin 1.17.3 and uv. From the checkout,
+build for the host and install the 3.11 wheel alongside official Seidel.
+
+```sh
+REF=$(mktemp -d)
+case "$(uname -s)" in
+  Darwin) feature=metal; export MACOSX_DEPLOYMENT_TARGET=15.0 CARGO_PROFILE_RELEASE_STRIP=none ;;
+  Linux) feature=cuda ;;
+esac
+maturin build --release --locked -m bindings/Cargo.toml --features "$feature" \
+  -i "$(uv python find 3.11)" "$(uv python find 3.12)" -o "$REF/wheels"
+bash validation/setup_toppra.sh "$REF" 0.6.2
+uv pip install --python "$REF/env/bin/python" "$REF"/wheels/*cp311*.whl
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONSAFEPATH=1
+"$REF/env/bin/python" validation/bench_cuda_workflow.py --cpu-only
+```
+
+On Linux, set `TORCH` and `JAX` to absolute Python executable paths in separate
+3.12 environments with the framework versions above (including CUPTI and
+NVRTC). Set `NVRTC13` and `NVRTC12` to their respective absolute paths to
+`libnvrtc.so.13` and `libnvrtc.so.12`.
+
+```sh
+for py in "$TORCH" "$JAX"; do
+  uv pip install --python "$py" "$REF"/wheels/*cp312*.whl numpy==2.6.0 scipy==1.18.1 pytest==9.2.0 rtgeomdl==0.5.1
+done
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+"$TORCH" validation/bench_cuda_workflow.py --dtypes float32,float64 \
+  --torch-python "$TORCH" --jax-python "$JAX" --toppra-python "$REF/env/bin/python"
+for framework in torch jax; do
+  case "$framework" in
+    torch) py=$TORCH; export CHRONOPATH_NVRTC_PATH="$NVRTC13" ;;
+    jax) py=$JAX; export CHRONOPATH_NVRTC_PATH="$NVRTC12" ;;
+  esac
+  for b in 1 64; do
+    for n in 16 64; do
+      "$py" validation/bench_cuda_workflow.py --training "$framework" --batch "$b" --intervals "$n"
+    done
+  done
+done
+```
+
+</details>
 
 ## Scope, Limitations & Non-Goals
 
@@ -392,9 +503,8 @@ using `--dtypes float32,float64`, `--torch-python`, `--jax-python` and
   μ. Inspect failed lanes before reduction. Resident functions can return NaNs.
   Use CUDA FP64 or CPU FP64 for `mu <= 1e-5`, narrow feasible regions or
   cancellation. FP32 can fail to converge or return `RetimeStatus.SolverFailure`
-  with `diagnostics.message == "Unsupported"`. In a separate sweep with one
-  linear joint, 58 of 256 CUDA FP32 spline solves reported this message at
-  μ = 0.004. Extreme scaling can exhaust even FP64 precision.
+  with `diagnostics.message == "Unsupported"`. Extreme scaling can exhaust
+  even FP64 precision.
 - Robot models are fixed-base trees. Floating bases, closed loops and viscous
   friction proportional to the square root of squared speed are outside this
   model. Verify friction assumptions at joint reversals.
