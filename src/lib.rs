@@ -1,4 +1,4 @@
-//! Forward path timing in SI units. x = (ds/dt)^2, u = d²s/dt².
+#![doc = "Forward path timing in SI units. x = (ds/dt)^2, u = d²s/dt²."]
 pub mod physical;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6,7 +6,7 @@ pub enum Error {
     InvalidInput,
     Infeasible,
     Numerical,
-    /// Greedy trajectory has consecutive stops. Other trajectories may exist.
+    #[doc = "Greedy trajectory has consecutive stops. Other trajectories may exist."]
     GreedyStop,
 }
 
@@ -22,9 +22,11 @@ pub mod duration;
 pub mod dynamics;
 pub mod grid;
 pub mod interior;
+pub mod jerk;
 pub mod ldlt;
 #[cfg(feature = "metal")]
 pub mod metal;
+mod pentadiag;
 pub mod reachability;
 pub mod refine;
 pub mod validation;
