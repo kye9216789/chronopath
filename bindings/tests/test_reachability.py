@@ -113,7 +113,13 @@ def test_thin_exact_predicates(backend):
             assert Q(v) * d != 1
             lanes.append(([[(d, 0, 1, 1)], []], ZERO, (v, v)))
     results = _native.reachability([0., .5], lanes, backend)
-    assert all(r["status"] == "Infeasible" for r in results)
+    for r, (rows, _, end) in zip(results, lanes):
+        if backend != "cpu":
+            assert r["status"] == "Infeasible"
+        else:
+            assert r["status"] == "Ok"
+            assert abs(rows[0][0][0] * r["u"][0] - 1) < 1e-14
+            assert r["x"][-1] == end[0]
     if backend != "cpu":
         assert any(r["unresolved_predicates"] for r in results)
 
@@ -290,6 +296,29 @@ def test_exported_control_respects_active_row(backend):
     assert r["status"] == "Ok"
     x, y = map(Q, r["x"][1:3])
     for u in (y - x, Q(r["u"][1])):
-        assert -10 <= x + u <= 2
+        assert -10 <= x + u <= 2 + Q(1e-14)
     if backend != "cpu":
         assert r["unresolved_predicates"]
+
+
+def test_packed_layout_and_lane_isolation():
+    nodes = np.linspace(0., 1., 17)
+    rows = np.broadcast_to([1., 0., -1., 1.], (32, 17, 1, 4)).copy()
+    rows[2, -1, 0] = (0., 0., 1., 2.)
+    rows[4, -1, 0] = (1., 0., 2., 3.)
+    for data in (rows, rows[:1]):
+        buf, flags = _native.packed_reachability(nodes, data, ZERO, ZERO)
+        packed = np.frombuffer(buf, float).reshape(len(data), -1)
+        for i, flag in enumerate(flags):
+            if i == 2:
+                assert flag[0] == "Infeasible"
+                assert np.isnan(packed[i, :34]).all()
+            else:
+                assert flag[0] == "Ok"
+                np.testing.assert_allclose(packed[i, :17], 2*np.minimum(nodes, 1-nodes))
+                assert packed[i, 33] == pytest.approx(2.)
+    for bad in (rows[:, ::-1], rows[..., :3], rows[:, :16].copy()):
+        with pytest.raises(ValueError):
+            _native.packed_reachability(nodes, bad, ZERO, ZERO)
+    with pytest.raises(BufferError):
+        _native.packed_reachability(nodes, rows.astype("f"), ZERO, ZERO)

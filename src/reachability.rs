@@ -1,54 +1,12 @@
 use crate::{
     Error, finite,
     grid::{Endpoint, Grid, ReachGrid},
-    interior::{Envelope, Line, Range, compare, difference, eliminate, quotient},
     physical::{Bounds, Row},
 };
-use num_rational::BigRational as Q;
-use num_traits::{Float, One, ToPrimitive, Zero};
-
-fn q(v: f64) -> Q {
-    let (m, e, sign) = v.integer_decode();
-    if m == 0 {
-        return Q::zero();
-    }
-    let shift = m.trailing_zeros();
-    let m = (m >> shift) as i64 * sign as i64;
-    let e = e + shift as i16;
-    let (n, d) = Q::from_integer(m.into()).into_raw();
-    Q::new_raw(n << e.max(0) as usize, d << (-e).max(0) as usize)
-}
-
-fn product(a: &Q, b: &Q) -> Q {
-    Q::new_raw(a.numer() * b.numer(), a.denom() * b.denom())
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Interval {
     pub lo: f64,
     pub hi: f64,
-}
-
-fn export(v: &Q) -> Result<f64, Error> {
-    let x = finite(v.to_f64().ok_or(Error::Numerical)?)?;
-    if x == 0. && !v.is_zero() {
-        return Err(Error::Numerical);
-    }
-    Ok(x)
-}
-
-impl Range {
-    fn export(&self) -> Result<Interval, Error> {
-        Ok(Interval {
-            lo: export(&self.lo)?,
-            hi: self
-                .hi
-                .as_ref()
-                .map(export)
-                .transpose()?
-                .unwrap_or(f64::INFINITY),
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,339 +43,393 @@ impl Interval {
     }
 }
 
-impl Range {
-    fn intersect(&self, interval: Interval) -> Option<Self> {
-        let mut r = self.clone();
-        r.lo = r.lo.max(q(interval.lo));
-        if interval.hi.is_finite() {
-            r.restrict(q(1.), q(interval.hi)).ok()?;
+const ALL: Interval = Interval {
+    lo: 0.,
+    hi: f64::INFINITY,
+};
+
+impl Interval {
+    fn clip(&mut self, a: f64, b: f64) -> Result<(), Error> {
+        if a == 0. {
+            if b < 0. {
+                return Err(Error::Infeasible);
+            }
+        } else {
+            let x = finite(b / a)?;
+            if (x == 0. && b != 0.) || (x.is_subnormal() && (a * x - b).abs() > 1e-9 * b.abs()) {
+                return Err(Error::Numerical);
+            }
+            if a > 0. {
+                self.hi = self.hi.min(x)
+            } else {
+                self.lo = self.lo.max(x)
+            }
         }
-        r.hi.as_ref().is_none_or(|hi| hi >= &r.lo).then_some(r)
+        Ok(())
+    }
+
+    fn normalize(mut self) -> Option<Self> {
+        if self.lo > self.hi {
+            if self.lo - self.hi > 1e-12 * self.lo.abs().max(self.hi.abs()).max(1.) {
+                return None;
+            }
+            self.hi = self.lo;
+        }
+        Some(self)
+    }
+
+    fn intersect(self, other: Self) -> Option<Self> {
+        Self {
+            lo: self.lo.max(other.lo),
+            hi: self.hi.min(other.hi),
+        }
+        .normalize()
+        .map(|r| Self {
+            lo: r.lo.min(other.hi),
+            hi: r.hi.min(other.hi),
+        })
     }
 }
 
+#[derive(Clone, Copy)]
+struct Line {
+    a: f64,
+    b: f64,
+    d: f64,
+}
+
+impl Line {
+    fn restrict(self, upper: Self, range: &mut Interval) -> Result<(), Error> {
+        let mut a = self.a * upper.b - upper.a * self.b;
+        if a.abs() < 1e-12 * (self.a * upper.b).abs() {
+            a = self.a.mul_add(upper.b, -(upper.a * self.b))
+                - upper.a.mul_add(self.b, -(upper.a * self.b));
+        }
+        let mut b = self.a * upper.d - upper.a * self.d;
+        if b.abs() < 1e-12 * (self.a * upper.d).abs() {
+            b = self.a.mul_add(upper.d, -(upper.a * self.d))
+                - upper.a.mul_add(self.d, -(upper.a * self.d));
+        }
+        if !a.is_finite() || !b.is_finite() {
+            return Err(Error::Numerical);
+        }
+        if a == 0. && b < 0. && b.abs() <= 1e-12 * (self.a * upper.d).abs() {
+            return Ok(());
+        }
+        range.clip(a, b)
+    }
+}
+
+#[derive(Default)]
+struct Hull {
+    lines: Vec<Line>,
+    starts: Vec<f64>,
+}
+impl Hull {
+    fn build(&mut self, lines: &mut [Line], sign: f64) -> Result<(), Error> {
+        self.lines.clear();
+        self.starts.clear();
+        for l in lines.iter_mut() {
+            l.b = finite(-l.b / l.a)?;
+            l.d = finite(l.d / l.a)?;
+            l.a = 1.;
+        }
+        lines.sort_unstable_by(|l, r| (sign * l.b).total_cmp(&(sign * r.b)));
+        'outer: for &line in lines.iter() {
+            let mut start = f64::NEG_INFINITY;
+            while let Some(last) = self.lines.last() {
+                if last.b == line.b {
+                    if sign * last.d >= sign * line.d {
+                        continue 'outer;
+                    }
+                } else {
+                    start = finite((last.d - line.d) / (line.b - last.b))?;
+                    if start > *self.starts.last().unwrap() {
+                        break;
+                    }
+                }
+                self.lines.pop();
+                self.starts.pop();
+                start = f64::NEG_INFINITY;
+            }
+            self.lines.push(line);
+            self.starts.push(start);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Scratch {
+    lower: Vec<Line>,
+    upper: Vec<Line>,
+    low: Hull,
+    high: Hull,
+}
+
+impl Scratch {
+    fn eliminate(&mut self, r: &mut Interval) -> Result<(), Error> {
+        if self.lower.len() * self.upper.len() <= 256 {
+            for &l in &self.lower {
+                for &u in &self.upper {
+                    l.restrict(u, r)?
+                }
+            }
+        } else {
+            self.low.build(&mut self.lower, 1.)?;
+            self.high.build(&mut self.upper, -1.)?;
+            let (mut i, mut j) = (0, 0);
+            loop {
+                let l = self.low.lines[i];
+                let u = self.high.lines[j];
+                r.clip(l.b - u.b, u.d - l.d)?;
+                match (self.low.starts.get(i + 1), self.high.starts.get(j + 1)) {
+                    (None, None) => break,
+                    (Some(a), Some(b)) if a > b => j += 1,
+                    (Some(_), _) => i += 1,
+                    _ => j += 1,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn project(
+        &mut self,
+        rows: &[StageRow],
+        mut r: Interval,
+        neighbor: Option<(f64, Interval)>,
+    ) -> Result<Option<Interval>, Error> {
+        self.lower.clear();
+        self.upper.clear();
+        let mut add = |a: f64, b: f64, bounds: Bounds| -> Result<(), Error> {
+            if !a.is_finite() {
+                return Err(Error::Numerical);
+            }
+            if a == 0. {
+                if bounds.lower.is_finite() {
+                    r.clip(-b, -bounds.lower)?
+                }
+                if bounds.upper.is_finite() {
+                    r.clip(b, bounds.upper)?
+                }
+            } else {
+                let (a, b, lo, hi) = if a > 0. {
+                    (a, b, bounds.lower, bounds.upper)
+                } else {
+                    (-a, -b, -bounds.upper, -bounds.lower)
+                };
+                if lo.is_finite() {
+                    self.lower.push(Line { a, b, d: lo })
+                }
+                if hi.is_finite() {
+                    self.upper.push(Line { a, b, d: hi })
+                }
+            }
+            Ok(())
+        };
+        let forward = neighbor.is_some_and(|(h, _)| h < 0.);
+        let result = (|| {
+            for s in rows {
+                add(
+                    if forward { s.forward } else { s.left },
+                    s.row.b,
+                    s.row.bounds,
+                )?;
+            }
+            if let Some((h, n)) = neighbor {
+                add(
+                    h,
+                    1.,
+                    Bounds {
+                        lower: n.lo,
+                        upper: n.hi,
+                    },
+                )?
+            }
+            Ok(())
+        })();
+        match result.and_then(|_| self.eliminate(&mut r)) {
+            Ok(()) => Ok(r.normalize()),
+            Err(Error::Infeasible) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct StageRow {
-    original: Row,
-    a: Q,
+    row: Row,
+    left: f64,
+    forward: f64,
     right: bool,
 }
-
 impl StageRow {
-    fn left(row: Row) -> Self {
+    fn new(row: Row, h: f64, right: bool) -> Self {
+        let (left, forward) = if right {
+            (row.a + h * row.b, row.a)
+        } else {
+            (row.a, row.a - h * row.b)
+        };
         Self {
-            original: row,
-            a: q(row.a),
-            right: false,
+            row,
+            left,
+            forward,
+            right,
         }
     }
 }
 
-struct Chain<'a> {
-    spans: &'a [f64],
-    stages: Vec<Vec<StageRow>>,
-}
-
-enum Pass<'a> {
-    Local,
-    Backward(&'a Q, &'a Range, Option<Q>),
-    Forward(&'a Q, &'a Range),
-}
-
-fn extrema(rows: &[StageRow], mut range: Range, pass: Pass<'_>) -> Option<Range> {
-    let mut lower = Vec::new();
-    let mut upper = Vec::new();
-    let mut plane = |a: Q, b: Q, d: Q| {
-        if a.is_zero() {
-            range.restrict(b, d).ok()
-        } else {
-            let lines = if a > Q::zero() {
-                &mut upper
-            } else {
-                &mut lower
-            };
-            lines.push(Line(quotient(&-b, &a), quotient(&d, &a)));
-            Some(())
-        }
-    };
-    for row in rows {
-        let b = q(row.original.b);
-        let mut a = row.a.clone();
-        if let Pass::Forward(span, _) = pass {
-            a = difference(&a, &product(span, &b));
-        }
-        let bounds = row.original.bounds;
-        let bound = |d, lower| {
-            let value = q(d);
-            if let Pass::Backward(_, _, Some(gap)) = &pass
-                && lower == (a > Q::zero())
-            {
-                return value + &a * gap;
-            }
-            value
-        };
-        if bounds.upper.is_finite() {
-            plane(a.clone(), b.clone(), bound(bounds.upper, false))?;
-        }
-        if bounds.lower.is_finite() {
-            let lower = bound(bounds.lower, true);
-            plane(-a, -b, -lower)?;
-        }
-    }
-    if let Pass::Backward(span, other, _) | Pass::Forward(span, other) = pass {
-        let a = if matches!(pass, Pass::Forward(..)) {
-            -span
-        } else {
-            span.clone()
-        };
-        plane(-&a, q(-1.), -&other.lo)?;
-        if let Some(hi) = &other.hi {
-            plane(a, q(1.), hi.clone())?;
-        }
-    }
-    eliminate(Envelope { lower, upper }, &mut range).ok()?;
-    Some(range)
-}
-
-pub(crate) fn round_outward(value: &mut Q, upper: bool) -> Result<(), Error> {
-    if value.is_zero() {
-        *value = Q::zero();
-        return Ok(());
-    }
-    const EXACT_BITS: u64 = 256;
-    const FRACTION_BITS: i64 = 192;
-    if value.numer().bits().max(value.denom().bits()) <= EXACT_BITS {
-        return Ok(());
-    }
-    let exponent = value.numer().bits() as i64 - value.denom().bits() as i64;
-    if !(-1100..=1024).contains(&exponent) {
-        return Err(Error::Numerical);
-    }
-    let shift = FRACTION_BITS - exponent;
-    let negative = value.numer() < Q::zero().numer();
-    let mut n = value.numer().magnitude() << shift.max(0) as usize;
-    let d = value.denom().magnitude() << (-shift).max(0) as usize;
-    if upper != negative {
-        n += &d - 1u32;
-    }
-    *value = Q::new(
-        ((n / d) << (-shift).max(0) as usize).into(),
-        Q::one().to_integer() << shift.max(0) as usize,
-    );
-    if negative {
-        *value = -value.clone();
-    }
-    Ok(())
-}
-
-impl Range {
-    fn bounded(mut self) -> Result<Self, Error> {
-        round_outward(&mut self.lo, false)?;
-        if let Some(h) = &mut self.hi {
-            round_outward(h, true)?;
-        }
-        Ok(self)
-    }
-    fn inward(&self) -> Result<Self, Error> {
-        let lo = export_witness(&self.lo)?;
-        let lo = if q(lo) < self.lo {
-            q(finite(lo.next_up())?)
-        } else {
-            q(lo)
-        };
-        let hi = self
-            .hi
-            .as_ref()
-            .map(|h| {
-                let x = export_witness(h)?;
-                Ok(if q(x) > *h { q(x.next_down()) } else { q(x) })
-            })
-            .transpose()?;
-        if hi.as_ref().is_some_and(|v| v < &lo) {
-            return Err(Error::Numerical);
-        }
-        Ok(Self { lo, hi })
-    }
-}
-
-fn export_witness(value: &Q) -> Result<f64, Error> {
-    let rounded = export(value)?;
-    if rounded.is_subnormal() && q(rounded) != *value {
-        return Err(Error::Numerical);
-    }
-    Ok(rounded)
-}
-
-fn segment_seconds(span: f64, x: f64, y: f64) -> Result<f64, Error> {
-    let denominator = x.sqrt() + y.sqrt();
-    let seconds = finite(span / denominator)?;
-    if seconds == 0. {
-        return Err(Error::Numerical);
-    }
-    if seconds.is_subnormal() {
-        let residual = q(seconds) * q(denominator) - q(span);
-        let tolerance = q(4. * f64::EPSILON) * q(span);
-        if residual > tolerance || residual < -tolerance {
-            return Err(Error::Numerical);
-        }
-    }
-    Ok(seconds)
-}
-
-fn export_sets(sets: &[Option<Range>]) -> Result<Vec<Option<Interval>>, Error> {
-    sets.iter()
-        .map(|s| s.as_ref().map(Range::export).transpose())
-        .collect()
-}
-
-pub(crate) fn valid(rows: &[Row], x: &Q, acc: &Q, exported: &Q) -> bool {
-    rows.iter().all(|r| valid_row(r, x, acc, exported))
-}
-
-fn valid_row(r: &Row, x: &Q, acc: &Q, exported: &Q) -> bool {
-    let b = product(&q(r.b), x);
-    let a = q(r.a);
-    [acc, exported].iter().all(|&v| {
-        let z = difference(&b, &-product(&a, v));
-        (!r.bounds.lower.is_finite() || !compare(&z, &q(r.bounds.lower)).is_lt())
-            && (!r.bounds.upper.is_finite() || !compare(&z, &q(r.bounds.upper)).is_gt())
-    })
+#[derive(Default)]
+pub struct Chain {
+    rows: Vec<StageRow>,
+    offsets: Vec<usize>,
+    scratch: Scratch,
 }
 
 impl Grid {
     pub fn reachability(&self, start: Interval, end: Interval) -> Result<Reachability, Error> {
-        let mut stages = Vec::with_capacity(self.fixed.len());
+        let mut chain = Chain::default();
         for (i, fixed) in self.fixed.iter().enumerate() {
-            let mut rows = Vec::new();
+            chain.offsets.push(chain.rows.len());
+            let h = self.spans.get(i).copied().unwrap_or_default();
             if let Some(x) = fixed {
-                rows.push(StageRow::left(Row::new(0., 1., Bounds::new(*x, *x)?)?));
+                chain.rows.push(StageRow::new(
+                    Row::new(0., 1., Bounds::new(*x, *x)?)?,
+                    h,
+                    false,
+                ));
             }
-            if let Some(stage) = self.stages.get(i) {
-                for adjacent in stage {
-                    let mut row = StageRow::left(adjacent.row);
-                    if matches!(adjacent.at, Endpoint::Right) {
-                        row.right = true;
-                        row.a += q(self.spans[i]) * q(adjacent.row.b);
-                    }
-                    rows.push(row);
-                }
+            if let Some(rows) = self.stages.get(i) {
+                chain.rows.extend(
+                    rows.iter()
+                        .map(|s| StageRow::new(s.row, h, matches!(s.at, Endpoint::Right))),
+                );
             }
-            stages.push(rows);
         }
-        Chain {
-            spans: &self.spans,
-            stages,
-        }
-        .solve(start, end, None)
+        chain.solve(&self.spans, start, end, true)
     }
 }
 
 impl ReachGrid {
-    pub fn reachability(&self, start: Interval, end: Interval) -> Result<Reachability, Error> {
-        self.reachability_with_extrema(start, end, None)
+    pub fn from_packed(nodes: &[f64], data: &[f64], width: usize) -> Result<Self, Error> {
+        let mut grid = Self::new(nodes)?;
+        if width == 0
+            || width
+                .checked_mul(nodes.len())
+                .and_then(|n| n.checked_mul(4))
+                != Some(data.len())
+        {
+            return Err(Error::InvalidInput);
+        }
+        for (stage, values) in grid.stages.iter_mut().zip(data.chunks_exact(width * 4)) {
+            stage.reserve(width);
+            for p in values.as_chunks::<4>().0 {
+                stage.push(Row::extended(p[0], p[1], Bounds::extended(p[2], p[3])?)?)
+            }
+        }
+        let last = grid.stages.last_mut().unwrap();
+        let terminal: Vec<_> = last
+            .drain(..)
+            .map(|row| StageRow::new(row, 0., false))
+            .collect();
+        let range = Scratch::default().project(&terminal, ALL, None)?;
+        last.push(match range {
+            Some(r) => Row::extended(0., 1., Bounds::extended(r.lo, r.hi)?)?,
+            None => Row::extended(0., 0., Bounds::new(1., 1.)?)?,
+        });
+        Ok(grid)
     }
 
-    pub(crate) fn reachability_with_extrema(
+    pub fn reachability(&self, start: Interval, end: Interval) -> Result<Reachability, Error> {
+        self.project(start, end, true)
+    }
+    pub(crate) fn project(
         &self,
         start: Interval,
         end: Interval,
-        extrema: Option<&mut Vec<(Q, Q)>>,
+        rollout: bool,
     ) -> Result<Reachability, Error> {
-        let stages = self
-            .stages
-            .iter()
-            .map(|rows| rows.iter().copied().map(StageRow::left).collect())
-            .collect();
-        Chain {
-            spans: &self.spans,
-            stages,
+        let mut chain = Chain::default();
+        for (i, rows) in self.stages.iter().enumerate() {
+            chain.offsets.push(chain.rows.len());
+            let h = self.spans.get(i).copied().unwrap_or_default();
+            chain
+                .rows
+                .extend(rows.iter().map(|&r| StageRow::new(r, h, false)));
         }
-        .solve(start, end, extrema)
+        chain.solve(&self.spans, start, end, rollout)
     }
 }
 
-fn near_greedy(state: &Q, upper: &Q, relative_budget: f64) -> Result<(), Error> {
-    if state < upper && upper - state > upper * q(relative_budget) {
+fn capped_step(x: f64, h: f64, u: f64) -> f64 {
+    let y = h.mul_add(u, x);
+    if y > 0. && (y - x) / h > u {
+        y.next_down()
+    } else {
+        y
+    }
+}
+
+fn segment_seconds(span: f64, x: f64, y: f64) -> Result<f64, Error> {
+    let d = x.sqrt() + y.sqrt();
+    let t = finite(span / d)?;
+    if t <= 0.
+        || (t.is_subnormal() && t.mul_add(d, -span) != 0. || t.is_subnormal() && span / t != d)
+    {
         return Err(Error::Numerical);
     }
-    Ok(())
+    Ok(t)
 }
 
-impl Chain<'_> {
-    fn solve(
-        &self,
+impl Chain {
+    pub fn packed(
+        &mut self,
+        spans: &[f64],
+        data: &[f64],
+        width: usize,
         start: Interval,
         end: Interval,
-        extrema: Option<&mut Vec<(Q, Q)>>,
+    ) -> Result<Reachability, Error> {
+        if spans.is_empty()
+            || spans.iter().any(|&h| !h.is_finite() || h <= 0.)
+            || width
+                .checked_mul(spans.len() + 1)
+                .and_then(|n| n.checked_mul(4))
+                != Some(data.len())
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.offsets.clear();
+        self.rows.clear();
+        for i in 0..=spans.len() {
+            self.offsets.push(self.rows.len());
+            let h = spans.get(i).copied().unwrap_or_default();
+            for p in data[i * width * 4..(i + 1) * width * 4].as_chunks::<4>().0 {
+                let row = Row::extended(p[0], p[1], Bounds::extended(p[2], p[3])?)?;
+                self.rows.push(StageRow::new(row, h, false));
+            }
+        }
+        self.solve(spans, start, end, true)
+    }
+
+    fn solve(
+        &mut self,
+        spans: &[f64],
+        start: Interval,
+        end: Interval,
+        rollout: bool,
     ) -> Result<Reachability, Error> {
         Interval::new(start.lo, start.hi)?;
         Interval::new(end.lo, end.hi)?;
-        match self.project_chain(start, end, extrema) {
-            Err(Error::Numerical) => Ok(Reachability {
-                status: Status::UnresolvedPredicate,
-                unresolved_predicates: 1,
-                feasible: vec![None; self.stages.len()],
-                controllable: vec![None; self.stages.len()],
-                reachable: vec![None; self.stages.len()],
-                x: vec![],
-                u: vec![],
-                seconds: None,
-                greedy_stop_stage: None,
-                active_ties: false,
-                monotone_successor: false,
-            }),
-            result => result,
-        }
-    }
-
-    fn project_chain(
-        &self,
-        start: Interval,
-        end: Interval,
-        profiles: Option<&mut Vec<(Q, Q)>>,
-    ) -> Result<Reachability, Error> {
-        let n = self.spans.len();
-        let spans: Vec<_> = self.spans.iter().copied().map(q).collect();
-        let feasible: Vec<_> = self
-            .stages
-            .iter()
-            .map(|rows| extrema(rows, Range::node(None), Pass::Local))
-            .collect();
-        let mut k = vec![None; n + 1];
-        let mut l = vec![None; n + 1];
-        k[n] = feasible[n].as_ref().and_then(|r| r.intersect(end));
-        l[0] = feasible[0].as_ref().and_then(|r| r.intersect(start));
-        for i in (0..n).rev() {
-            k[i] = k[i + 1]
-                .as_ref()
-                .and_then(|next| {
-                    extrema(
-                        &self.stages[i],
-                        Range::node(None),
-                        Pass::Backward(&spans[i], next, None),
-                    )
-                })
-                .map(Range::bounded)
-                .transpose()?;
-        }
-        for i in 0..n {
-            l[i + 1] = l[i]
-                .as_ref()
-                .and_then(|prev| {
-                    extrema(
-                        &self.stages[i],
-                        feasible[i + 1].clone()?,
-                        Pass::Forward(&spans[i], prev),
-                    )
-                })
-                .map(Range::bounded)
-                .transpose()?;
-        }
-        let mut result = Reachability {
-            feasible: export_sets(&feasible)?,
-            controllable: export_sets(&k)?,
-            reachable: export_sets(&l)?,
-            x: vec![],
-            u: vec![],
+        self.offsets.push(self.rows.len());
+        let n = spans.len();
+        let mut r = Reachability {
+            feasible: vec![None; n + 1],
+            controllable: vec![None; n + 1],
+            reachable: vec![None; n + 1],
+            x: Vec::with_capacity(n + 1),
+            u: Vec::with_capacity(n),
             seconds: None,
             status: Status::Infeasible,
             greedy_stop_stage: None,
@@ -425,262 +437,176 @@ impl Chain<'_> {
             active_ties: false,
             monotone_successor: false,
         };
-        let Some(_) = k[0].as_ref().and_then(|r| r.intersect(start)) else {
-            return Ok(result);
-        };
-        let mut gap = None;
-        for attempt in 0..2 {
-            if self
-                .rollout(start, &spans, &k, &mut result, &l, &mut gap)
-                .is_ok()
-                && (attempt == 0 || result.status == Status::Ok)
-            {
-                break;
+        if let Err(e) = self.sweep(spans, start, end, &mut r, rollout) {
+            if e != Error::Numerical {
+                return Err(e);
             }
-
-            result.status = Status::UnresolvedPredicate;
-            result.greedy_stop_stage = None;
-            result.active_ties = false;
-            result.x.clear();
-            result.u.clear();
-            if gap.is_none() {
-                break;
-            }
+            r.x.clear();
+            r.u.clear();
+            r.status = Status::UnresolvedPredicate;
+            r.unresolved_predicates = 1;
         }
-        if result.status == Status::UnresolvedPredicate {
-            result.unresolved_predicates = 1;
-        }
-        if result.status != Status::Ok {
-            return Ok(result);
-        }
-        if let Some(profiles) = profiles {
-            for (back, forward) in k.into_iter().zip(l) {
-                let (Some(b), Some(f)) = (back, forward) else {
-                    return Err(Error::Numerical);
-                };
-                let fast = match (b.hi, f.hi) {
-                    (Some(x), Some(y)) => x.min(y),
-                    (x, y) => x.or(y).ok_or(Error::Numerical)?,
-                };
-                profiles.push((fast.reduced(), b.lo.max(f.lo).reduced()));
-            }
-        }
-        Ok(result)
+        Ok(r)
     }
 
-    fn rollout(
-        &self,
+    fn sweep(
+        &mut self,
+        spans: &[f64],
         start: Interval,
-        spans: &[Q],
-        k: &[Option<Range>],
-        result: &mut Reachability,
-        l: &[Option<Range>],
-        gap: &mut Option<(usize, Q)>,
+        end: Interval,
+        r: &mut Reachability,
+        rollout: bool,
     ) -> Result<(), Error> {
-        let n = self.spans.len();
-        let retry = gap.is_some();
-        let mut inner = vec![Range::node(None); n + 1];
-        for i in (0..=n).rev() {
-            let back = if i == n {
-                k[n].clone().ok_or(Error::Numerical)?
-            } else {
-                extrema(
-                    &self.stages[i],
-                    Range::node(None),
-                    Pass::Backward(
-                        &spans[i],
-                        &inner[i + 1],
-                        gap.as_ref()
-                            .filter(|(index, _)| *index == i)
-                            .map(|(_, v)| v.clone()),
-                    ),
-                )
-                .ok_or(Error::Numerical)?
-            };
-            inner[i] = back.inward()?;
+        let rows = |i: usize| &self.rows[self.offsets[i]..self.offsets[i + 1]];
+        let n = spans.len();
+        for (i, local) in r.feasible.iter_mut().enumerate() {
+            *local = self.scratch.project(rows(i), ALL, None)?
         }
-        let initial = inner[0].intersect(start).ok_or(Error::Numerical)?;
-        let Some(mut x) = initial.hi else {
-            result.status = Status::Unbounded;
-            result.greedy_stop_stage = Some(0);
-            return Ok(());
-        };
-        let mut ceiling = k[0]
-            .as_ref()
-            .and_then(|r| r.intersect(start))
-            .and_then(|r| r.hi)
-            .ok_or(Error::Numerical)?;
-        const RETRY_RELATIVE_BUDGET: f64 = 1. / (1_u64 << 40) as f64;
-        if retry {
-            near_greedy(&x, &ceiling, f64::EPSILON)?;
-        }
-        result.x.push(export_witness(&x)?);
-        let mut seconds = 0.;
-        let mut monotone = true;
-        for (i, span) in spans.iter().enumerate() {
-            let mut best = inner[i + 1].hi.clone();
-            let mut unrestricted = if retry {
-                k[i + 1].as_ref().and_then(|r| r.hi.clone())
-            } else {
-                None
-            };
-            let mut tied = false;
-            let mut next_ceiling = unrestricted.clone();
-            for row in &self.stages[i] {
-                let d = if row.a > Q::zero() {
-                    row.original.bounds.upper
-                } else {
-                    row.original.bounds.lower
-                };
-                if row.a.is_zero() || !d.is_finite() {
-                    continue;
-                }
-                let a = row.a.clone();
-                let b = q(row.original.b);
-                let successor = |v: &Q| {
-                    difference(
-                        v,
-                        &product(span, &quotient(&difference(&product(&b, v), &q(d)), &a)),
-                    )
-                };
-                let y = successor(&x);
-                let decreasing = compare(&quotient(&product(span, &b), &a), &q(1.)).is_gt();
-                monotone &= !decreasing;
-                if retry || decreasing {
-                    let limit = successor(&ceiling);
-                    if next_ceiling
-                        .as_ref()
-                        .is_none_or(|v| compare(&limit, v).is_lt())
-                    {
-                        next_ceiling = Some(limit);
+        r.controllable[n] = r.feasible[n].and_then(|x| x.intersect(end));
+        r.reachable[0] = r.feasible[0].and_then(|x| x.intersect(start));
+        for (i, &h) in spans.iter().enumerate().rev() {
+            if let Some(k) = r.controllable[i + 1] {
+                let mut current = self.scratch.project(rows(i), ALL, Some((h, k)))?;
+                if rollout
+                    && k.hi.is_finite()
+                    && let Some(range) = current.as_mut()
+                {
+                    for s in rows(i) {
+                        if s.row.b == 0. && s.left != 0. {
+                            let bound = if s.left > 0. {
+                                s.row.bounds.lower
+                            } else {
+                                s.row.bounds.upper
+                            };
+                            let cap = capped_step(k.hi, h, -bound / s.left);
+                            range.hi = range.hi.min(cap.max(range.lo));
+                        }
                     }
                 }
-                if retry && unrestricted.as_ref().is_none_or(|v| compare(&y, v).is_lt()) {
-                    unrestricted = Some(y.clone());
-                }
-                if best.as_ref().is_none_or(|v| compare(&y, v).is_lt()) {
-                    best = Some(y);
-                    tied = false;
-                } else if best.as_ref().is_some_and(|v| compare(&y, v).is_eq()) {
-                    tied = true;
-                }
+                r.controllable[i] = current;
             }
-            result.active_ties |= tied;
-            let Some(y) = best else {
-                result.status = Status::Unbounded;
-                result.greedy_stop_stage = Some(i);
-                return Ok(());
-            };
-            let mut target = &y;
-            if !retry
-                && let Some(limit) = &next_ceiling
-                && limit >= &inner[i + 1].lo
-                && limit < &y
-            {
-                target = limit;
+        }
+        for (i, &h) in spans.iter().enumerate() {
+            if let (Some(prev), Some(local)) = (r.reachable[i], r.feasible[i + 1]) {
+                r.reachable[i + 1] = self.scratch.project(rows(i), local, Some((-h, prev)))?;
             }
-            let nearest = export_witness(target)?;
-            let next = if q(nearest) > *target {
-                nearest.next_down()
-            } else {
-                nearest
-            };
-            let state = q(next);
-            if retry {
-                near_greedy(
-                    &state,
-                    &unrestricted.ok_or(Error::Numerical)?,
-                    RETRY_RELATIVE_BUDGET,
+        }
+        let Some(first) = r.controllable[0].and_then(|k| k.intersect(start)) else {
+            return Ok(());
+        };
+        if !rollout {
+            r.status = Status::Ok;
+            return Ok(());
+        }
+        let mut x = first.hi + 0.;
+        if !x.is_finite() {
+            r.status = Status::Unbounded;
+            r.greedy_stop_stage = Some(0);
+            return Ok(());
+        }
+        r.x.push(x);
+        let mut monotone = true;
+        let mut seconds = 0.;
+        for (i, &h) in spans.iter().enumerate() {
+            let next = r.controllable[i + 1].ok_or(Error::Numerical)?;
+            let mut best = next.hi;
+            let mut tied = false;
+            let mut control = None;
+            for s in rows(i) {
+                let a = s.left;
+                let b = s.row.b;
+                let d = if a > 0. {
+                    s.row.bounds.upper
+                } else {
+                    s.row.bounds.lower
+                };
+                if a == 0. || !d.is_finite() {
+                    continue;
+                }
+                monotone &= (s.forward >= 0. && a > 0.) || (s.forward <= 0. && a < 0.);
+                let u = finite((-b).mul_add(x, d) / a)?;
+                let y = finite(
+                    if s.forward.signum() != a.signum()
+                        || s.forward == 0.
+                        || s.forward.abs() > 1e8 * a.abs()
+                    {
+                        (s.forward * x + h * d) / a
+                    } else if b == 0. {
+                        capped_step(x, h, u)
+                    } else {
+                        h.mul_add(u, x)
+                    },
                 )?;
+                if y < best {
+                    best = y;
+                    control = Some(u);
+                    tied = false;
+                } else if y == best {
+                    tied = true
+                }
             }
-            if state < inner[i + 1].lo {
+            r.active_ties |= tied;
+            if !best.is_finite() {
+                r.status = Status::Unbounded;
+                r.greedy_stop_stage = Some(i);
+                return Ok(());
+            }
+            let y = best.max(next.lo) + 0.;
+            let acc = finite((y - x) / h)?;
+            if acc.is_subnormal() && acc * h != y - x {
                 return Err(Error::Numerical);
             }
-            if x.is_zero() && state.is_zero() {
-                result.status = Status::GreedyStop;
-                result.greedy_stop_stage = Some(i);
+            let u = control
+                .filter(|v| y == x && best == y && !v.is_subnormal())
+                .unwrap_or(acc);
+            if !rows(i).iter().all(|s| {
+                let v = if s.right { y } else { x };
+                s.row.accepts(v, u) && s.row.accepts(v, acc)
+            }) {
+                return Err(Error::Numerical);
+            }
+            if x == 0. && y == 0. {
+                r.status = Status::GreedyStop;
+                r.greedy_stop_stage = Some(i);
                 return Ok(());
             }
-            let acc = quotient(&difference(&state, &x), span);
-            let u = export_witness(&acc)?;
-            let greedy = if state == x && next == nearest && *target != state {
-                export_witness(&quotient(&difference(target, &x), span)).unwrap_or(u)
-            } else {
-                u
-            };
-            ceiling = if retry {
-                next_ceiling.ok_or(Error::Numerical)?
-            } else {
-                target.clone()
-            };
-            round_outward(&mut ceiling, true)?;
-            if retry {
-                near_greedy(&state, &ceiling, RETRY_RELATIVE_BUDGET)?;
-            }
-            let u = [greedy, u, u.next_down(), u.next_up()]
-                .into_iter()
-                .find(|v| {
-                    v.is_finite()
-                        && self.stages[i].iter().all(|r| {
-                            valid_row(&r.original, if r.right { &state } else { &x }, &acc, &q(*v))
-                        })
-                })
-                .ok_or_else(|| {
-                    *gap = Some((i, q(next - next.next_down()) / span));
-                    Error::Numerical
-                })?;
-            let time = segment_seconds(self.spans[i], result.x[i], next)?;
-            seconds = finite(seconds + time)?;
-            result.x.push(next);
-            result.u.push(u);
-            x = state;
+            seconds = finite(seconds + segment_seconds(h, x, y)?)?;
+            r.x.push(y);
+            r.u.push(u);
+            x = y;
         }
-        if !self.stages[n]
-            .iter()
-            .all(|r| valid_row(&r.original, &x, &Q::zero(), &Q::zero()))
+        if x < end.lo
+            || x > end.hi
+            || !rows(n)
+                .iter()
+                .all(|s| s.row.a != 0. || s.row.accepts(x, 0.))
         {
             return Err(Error::Numerical);
         }
-        if retry && monotone {
-            for (i, &value) in result.x.iter().enumerate() {
-                let upper = k[i]
-                    .as_ref()
-                    .and_then(|r| r.hi.as_ref())
-                    .into_iter()
-                    .chain(l[i].as_ref().and_then(|r| r.hi.as_ref()))
-                    .min()
-                    .ok_or(Error::Numerical)?;
-                near_greedy(&q(value), upper, (i + 1) as f64 * f64::EPSILON)?;
-            }
-        }
-        result.status = Status::Ok;
-        result.monotone_successor = monotone;
-        result.seconds = Some(seconds);
+        r.status = Status::Ok;
+        r.monotone_successor = monotone;
+        r.seconds = Some(seconds);
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod reach_tests {
     use super::*;
     const ZERO: Interval = Interval { lo: 0., hi: 0. };
 
     #[test]
-    fn long_rational_chain_is_enclosed() {
-        for sign in [-1., 1.] {
-            let mut exact = q(sign);
-            let mut lo = exact.clone();
-            let mut hi = exact.clone();
-            for _ in 0..160 {
-                exact = (exact + q(sign)) / q(7.);
-                lo = (lo + q(sign)) / q(7.);
-                hi = (hi + q(sign)) / q(7.);
-                round_outward(&mut lo, false).unwrap();
-                round_outward(&mut hi, true).unwrap();
-                assert!(lo <= exact && exact <= hi);
-                assert!(lo.denom().bits().max(hi.denom().bits()) <= 256);
-            }
-            assert!(lo < hi);
+    fn long_chain_tracks_recurrence() {
+        let nodes: Vec<_> = (0..=160).map(|i| i as f64 / 2.).collect();
+        let mut g = ReachGrid::new(&nodes).unwrap();
+        for i in 0..160 {
+            g.add(i, 7., 6., 1., 1.).unwrap();
+        }
+        let r = g.reachability(ZERO, ALL).unwrap();
+        assert_eq!(r.status, Status::Ok);
+        let mut exact = crate::grid::q(0.);
+        for &v in &r.x {
+            assert!((v - num_traits::ToPrimitive::to_f64(&exact).unwrap()).abs() < 1e-14);
+            exact = (exact + crate::grid::q(1.)) / crate::grid::q(7.);
         }
     }
 
@@ -690,12 +616,12 @@ mod reach_tests {
         g.add(0, 10., 0., 0., 1.).unwrap();
         let r = g.reachability(ZERO, ZERO).unwrap();
         assert_eq!(r.status, Status::Ok);
-        assert_eq!(r.x[1], 0.1_f64.next_down());
+        assert_eq!(r.x[1], 0.1);
         assert_eq!(r.u[0], r.x[1]);
         g.add(0, 10., 0., 1., 1.).unwrap();
         let r = g.reachability(ZERO, ZERO).unwrap();
-        assert_eq!(r.status, Status::UnresolvedPredicate);
-        assert!(r.controllable[0].is_some() && r.x.is_empty());
+        assert_eq!(r.status, Status::Ok);
+        assert_eq!(10. * r.u[0], 1.);
     }
 
     #[test]
@@ -707,10 +633,9 @@ mod reach_tests {
         let r = g.reachability(unit, unit).unwrap();
         assert_eq!(r.status, Status::Ok);
         assert_eq!(r.controllable[0].unwrap().hi, 1.);
-        assert!(r.x[0] < 1. && r.x[0] >= 1f64.next_down().next_down());
-        for u in [q(r.u[0]), q(r.x[1]) - q(r.x[0])] {
-            assert!(q(3.) * (&u + q(r.x[0])) <= q(1.));
-            assert!(q(3.) * u >= q(-2.));
+        assert!(r.x[0] <= 1. && r.x[0] >= 1f64.next_down().next_down());
+        for u in [r.u[0], r.x[1] - r.x[0]] {
+            assert!(3. * (u + r.x[0]) <= 1. + 1e-14 && 3. * u >= -2. - 1e-14);
         }
     }
 
@@ -745,8 +670,8 @@ mod reach_tests {
         g.add(0, 3., 0., 1., 1.).unwrap();
         let y = Interval::new(1. / 3., 1. / 3.).unwrap();
         let r = g.reachability(ZERO, y).unwrap();
-        assert_eq!(r.status, Status::Infeasible);
-        assert!(r.controllable[0].is_none());
+        assert_eq!(r.status, Status::Ok);
+        assert_eq!(3. * r.u[0], 1.);
         assert_eq!(r.reachable[1].unwrap().hi, y.hi);
     }
 

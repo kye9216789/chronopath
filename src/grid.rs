@@ -92,27 +92,21 @@ impl Grid {
         let row = Row::new(row.a, row.b, row.bounds)?;
         let c = Adjacent { row, at, span };
         if let (Some(l), Some(r)) = (self.fixed[i], self.fixed[i + 1]) {
-            let bounds = row.bounds;
-            let inside = c
-                .row_enclosure(l, r, span)
-                .and_then(|(_, lo, hi)| {
-                    if lo >= bounds.lower && hi <= bounds.upper {
-                        Some(true)
-                    } else if hi < bounds.lower || lo > bounds.upper {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| {
-                    let state = match at {
-                        Endpoint::Left => l,
-                        Endpoint::Right => r,
-                    };
-                    let value = q(row.a) * ((q(r) - q(l)) / q(span)) + q(row.b) * q(state);
-                    q(bounds.lower) <= value && value <= q(bounds.upper)
-                });
-            if !inside {
+            let x = match at {
+                Endpoint::Left => l,
+                Endpoint::Right => r,
+            };
+            let delta = r - l;
+            let u = finite(delta / span)?;
+            let offset = finite(row.b * x)?;
+            let residual = |bound: f64| {
+                let main = row.a.mul_add(u, offset - bound);
+                let correction =
+                    row.b.mul_add(x, -offset) + row.a * ((-u).mul_add(span, delta) / span);
+                main + correction
+            };
+            if finite(residual(row.bounds.lower))? < 0. || finite(residual(row.bounds.upper))? > 0.
+            {
                 return Err(Error::Infeasible);
             }
         }

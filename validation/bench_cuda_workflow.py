@@ -696,6 +696,90 @@ def micro(reps):
         emit("rnea", backend=backend, objective=float(y), **timing)
 
 
+def cpu_comparison(quick):
+    from importlib.metadata import version
+    import chronopath as cp
+    import chronopath.toppra as local
+    import toppra as official
+    from chronopath.duration import solve_duration
+
+    if getattr(official, "__chronopath_compat__", False):
+        raise RuntimeError("install official toppra in the benchmark environment")
+    emit("environment", platform=platform.platform(), python=sys.version,
+         packages={p: version(p) for p in ("numpy", "scipy", "toppra", "chronopath")},
+         native=hashlib.sha256(Path(cp._native.__file__).read_bytes()).hexdigest())
+    knots = np.linspace(0, 1, 5)
+    base = np.stack((knots + .125*knots**2, .5*knots + .25*knots**2), axis=1)
+    for d, n, batch in [(2, 16, 1), (2, 16, 32), (2, 16, 256), (7, 64, 1)]:
+        grid = np.linspace(0, 1, n+1)
+        velocity = np.resize([1., 1.2], d)
+        values = base[:, np.arange(d) % 2]
+        if d == 7:
+            values = values * (1 - .05*np.arange(d))
+
+        def inputs(ta):
+            paths = [ta.SplineInterpolator(knots, values*(1+i/1024)) for i in range(batch)]
+            limits = [ta.constraint.JointVelocityConstraint(velocity),
+                      ta.constraint.JointAccelerationConstraint(2*velocity, 1)]
+            return paths, limits
+
+        paths, limits = inputs(local)
+        references, constraints = inputs(official)
+
+        def seidel():
+            return [official.algorithm.TOPPRA(
+                constraints, path, gridpoints=grid, solver_wrapper="seidel",
+                parametrizer="ParametrizeConstAccel").compute_trajectory(0, 0)
+                    for path in references]
+
+        def solve():
+            return cp.retime(paths, limits, gridpoints=grid)
+
+        repeats = 1 if quick else (11 if batch == 1 else 3)
+        stats = {}
+        for name, fn in (("chronopath", solve), ("seidel", seidel)):
+            fn()
+            samples = []
+            for _ in range(repeats):
+                t = perf_counter()
+                fn()
+                samples.append((perf_counter()-t)*1e6)
+            stats[name] = dict(median_us=median(samples), p95_us=np.percentile(samples, 95),
+                               max_us=max(samples))
+        errors, residuals, failures = [], [], Counter()
+        for path, result, ref in zip(paths, solve(), seidel()):
+            if result.profile is None or ref is None:
+                failures["seidel" if ref is None else result.status.value] += 1
+                continue
+            p = result.profile
+            errors.append(abs(float(p.T) - float(ref.duration)))
+            tangent, curvature = path(grid, 1), path(grid, 2)
+            residuals.append(np.max(np.abs(tangent*p.sd[:, None])-velocity))
+            for side in (slice(None, -1), slice(1, None)):
+                acc = tangent[side]*p.u[:, None] + curvature[side]*p.x[side, None]
+                residuals.append(np.max(np.abs(acc)-2*velocity))
+        emit("cpu", d=d, n=n, b=batch, repeats=repeats, failures=failures,
+             max_seconds_error=max(errors, default=None), max_residual=max([0., *residuals]),
+             **stats)
+    nodes = np.array([0., .12, .5, .78, 1.])
+    rows = [[(1., 0., -1., 1.), (0., 1., 0., 1.)] for _ in nodes[:-1]] + [[]]
+    rows[2].append((0., 1., 0., 0.))
+    zero = (0., 0.)
+    reverse = [stage[::-1] for stage in rows]
+    results = cp._native.reachability(nodes, [(rows, zero, zero), (rows, (2., 2.), zero),
+                                              (reverse, zero, zero)])
+    assert results[0]["x"] == results[2]["x"] and results[0]["x"][2] == 0
+    assert results[1]["status"] == "Infeasible"
+    target = 1.5 * results[0]["seconds"]
+    duration = solve_duration(nodes, rows, target)
+    assert duration.status == "Ok" and abs(duration.seconds-target) < 1e-12
+    eps = 1e-5
+    fd = (solve_duration(nodes, rows, target+eps).x -
+          solve_duration(nodes, rows, target-eps).x)/(2*eps)
+    np.testing.assert_allclose(duration.dx_dt, fd, atol=1e-9, rtol=0)
+    emit("irregular_stop", seconds=duration.seconds, max_dx_error=max(abs(duration.dx_dt-fd)))
+
+
 def comparison(official, quick, exact):
     if official:
         import toppra as ta
@@ -1011,6 +1095,7 @@ def training(framework, b, n, dtype):
 def main():
     global DTYPE
     parser = argparse.ArgumentParser()
+    parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument("--barrier-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--training", choices=["torch", "jax"])
     parser.add_argument("--batch", type=int, choices=[1, 64], default=1)
@@ -1027,6 +1112,9 @@ def main():
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args()
+    if args.cpu_only:
+        DTYPE = np.dtype("float64")
+        return cpu_comparison(args.quick)
     if args.serial7:
         driver = NoTrace() if args.no_cupti else Driver("cu13/lib/libcupti.so.13")
         try:

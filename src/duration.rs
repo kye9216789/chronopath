@@ -1,11 +1,7 @@
 use crate::{
-    grid::{ReachGrid, q},
+    grid::ReachGrid,
     reachability::{Interval, Status},
 };
-use num_rational::BigRational as Q;
-use num_traits::{ToPrimitive, Zero};
-use std::cmp::Ordering;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DurationStatus {
     Ok,
@@ -87,10 +83,6 @@ fn jump(x: &[f64], i: usize) -> f64 {
     x[i + 1] - x[i]
 }
 
-fn exact_jump(x: &[f64], i: usize) -> Q {
-    q(x[i + 1]) - q(x[i])
-}
-
 impl DurationResult {
     pub fn saturate(mut self, grid: &ReachGrid) -> Self {
         let (x, alpha, time) = match self.status {
@@ -101,24 +93,10 @@ impl DurationResult {
         if x.len() != grid.nodes() {
             return self;
         }
-        let mut profile = x.clone();
-        let mut u = diff(&grid.spans, &profile);
-        let mut time = time;
+        let profile = x.clone();
+        let u = extreme_controls(grid, &profile, alpha == 1.);
         if !feasible(grid, &profile, &u) {
-            for ((v, &lo), &hi) in profile.iter_mut().zip(&self.slow).zip(&self.fast) {
-                if lo < hi {
-                    *v = if alpha == 1. {
-                        hi.next_down()
-                    } else {
-                        lo.next_up()
-                    };
-                }
-            }
-            u = diff(&grid.spans, &profile);
-            if !feasible(grid, &profile, &u) {
-                return self;
-            }
-            time = Some(evaluate(&grid.spans, &profile, &vec![0.; profile.len()]).0);
+            return self;
         }
         if time.is_some_and(f64::is_normal) {
             self.x = profile;
@@ -196,10 +174,7 @@ impl DurationResult {
             } else if numerator.is_normal() && numerator.abs() >= 0.5 * scale {
                 u.push(numerator / h);
             } else {
-                let delta = q(slope) * q(h);
-                let direct = exact_jump(slow, i);
-                let total = q(da) * delta + &direct + q(a) * (exact_jump(fast, i) - &direct);
-                u.push((total / q(h)).to_f64()?);
+                u.push(da.mul_add(slope, (direct_f + direct_s) / h));
             }
         }
         x.iter()
@@ -215,131 +190,68 @@ fn feasible(g: &ReachGrid, x: &[f64], u: &[f64]) -> bool {
     }
     g.stages.iter().enumerate().all(|(i, rows)| {
         let acc = if i < u.len() {
-            (q(x[i + 1]) - q(x[i])) / q(g.spans[i])
+            jump(x, i) / g.spans[i]
         } else {
-            Q::zero()
+            0.
         };
-        let exported = q(u.get(i).copied().unwrap_or_default());
-        crate::reachability::valid(rows, &q(x[i]), &acc, &exported)
+        let exported = u.get(i).copied().unwrap_or_default();
+        x[i] >= 0.
+            && rows.iter().all(|r| {
+                r.accepts(x[i], exported)
+                    && (r.accepts(x[i], acc)
+                        || (i < u.len() && exported.mul_add(g.spans[i], x[i]) == x[i + 1]))
+            })
     })
 }
 
-fn supported(g: &ReachGrid, x: &[f64], start: Interval, end: Interval, upper: bool) -> bool {
-    let n = x.len();
-    let mut known = vec![false; n];
-    let mut right = vec![false; n];
-    let mut left = vec![false; n];
-    let bound = |r: Interval| if upper { r.hi } else { r.lo };
-    known[0] = x[0] == bound(start);
-    known[n - 1] = x[n - 1] == bound(end);
-    for (i, rows) in g.stages.iter().enumerate() {
-        known[i] |= !upper && x[i] == 0.;
-        for r in rows {
-            let a = if i + 1 < n {
-                q(r.a) / q(g.spans[i])
-            } else {
-                Q::zero()
-            };
-            let b = q(r.b) - &a;
-            let v = &b * q(x[i]) + &a * q(x.get(i + 1).copied().unwrap_or_default());
-            for (d, sign) in [(r.bounds.upper, upper), (r.bounds.lower, !upper)] {
-                if !d.is_finite() || v != q(d) {
-                    continue;
-                }
-                let (l, r) = if sign {
-                    (b.clone(), a.clone())
-                } else {
-                    (-&b, -&a)
-                };
-                if l > Q::zero() {
-                    known[i] |= r.is_zero();
-                    left[i] |= r < Q::zero();
-                }
-                if r > Q::zero() {
-                    known[i + 1] |= l.is_zero();
-                    right[i] |= l < Q::zero();
-                }
-            }
-        }
-    }
-    for i in 1..n {
-        known[i] |= right[i - 1] && known[i - 1];
-    }
-    for i in (0..n - 1).rev() {
-        known[i] |= left[i] && known[i + 1];
-    }
-    known.into_iter().all(|b| b)
-}
-
-fn compare_time(
-    g: &ReachGrid,
-    x: &[f64],
-    start: Interval,
-    end: Interval,
-    upper: bool,
-    target: f64,
-) -> Option<Ordering> {
-    let mut lo = 0.;
-    let mut hi = 0.;
-    for (i, &h) in g.spans.iter().enumerate() {
-        let a = x[i];
-        let b = x[i + 1];
-        if a == 0. && b == 0. {
-            return Some(Ordering::Greater);
-        }
-        let den_hi = (a.next_up().sqrt().next_up() + b.next_up().sqrt().next_up()).next_up();
-        let den_lo = (a.next_down().max(0.).sqrt().next_down()
-            + b.next_down().max(0.).sqrt().next_down())
-        .next_down();
-        lo = (lo + (h / den_hi).next_down()).next_down();
-        hi = if den_lo > 0. {
-            (hi + (h / den_lo).next_up()).next_up()
-        } else {
-            f64::INFINITY
-        };
-    }
-    if target < lo {
-        return Some(Ordering::Greater);
-    }
-    if target > hi {
-        return Some(Ordering::Less);
-    }
-    if !supported(g, x, start, end, upper) || !feasible(g, x, &diff(&g.spans, x)) {
-        return None;
-    }
-    let mut weights = vec![Q::zero(); x.len()];
-    for (i, &s) in g.spans.iter().enumerate() {
-        if x[i] == x[i + 1] {
-            weights[i] += q(s) / (q(2.) * q(x[i]));
-        } else {
-            let c = q(s) / (q(x[i + 1]) - q(x[i]));
-            weights[i] -= &c;
-            weights[i + 1] += c;
-        }
-    }
-    let mut low = Q::zero();
-    let mut high = Q::zero();
-    for (&v, c) in x.iter().zip(weights) {
-        if c.is_zero() || v == 0. {
+fn extreme_controls(g: &ReachGrid, x: &[f64], upper: bool) -> Vec<f64> {
+    let mut u = diff(&g.spans, x);
+    for (i, (&h, v)) in g.spans.iter().zip(&mut u).enumerate() {
+        if jump(x, i).abs() > 1e-6 * x[i] {
             continue;
         }
-        let scale = q(f64::from_bits(v.sqrt().to_bits() & (!0_u64 << 52))) / q(2f64.powi(160));
-        let z = q(v) / (&scale * &scale);
-        let k = z.to_integer().sqrt();
-        let a = Q::from_integer(k) * &scale;
-        let b = if &a * &a == q(v) {
-            a.clone()
+        let mut best = if upper {
+            f64::INFINITY
         } else {
-            &a + scale
+            f64::NEG_INFINITY
         };
-        let (a, b) = if c < Q::zero() { (b, a) } else { (a, b) };
-        low += a * &c;
-        high += b * c;
-        crate::reachability::round_outward(&mut low, false).ok()?;
-        crate::reachability::round_outward(&mut high, true).ok()?;
+        for row in &g.stages[i] {
+            if row.a == 0. {
+                continue;
+            }
+            let d = if (row.a > 0.) == upper {
+                row.bounds.upper
+            } else {
+                row.bounds.lower
+            };
+            let candidate = (-row.b).mul_add(x[i], d) / row.a;
+            best = if upper {
+                best.min(candidate)
+            } else {
+                best.max(candidate)
+            };
+        }
+        for row in &g.stages[i + 1] {
+            if row.a != 0. || row.b == 0. {
+                continue;
+            }
+            let d = if (row.b > 0.) == upper {
+                row.bounds.upper
+            } else {
+                row.bounds.lower
+            };
+            let candidate = (-row.b).mul_add(x[i], d) / row.b / h;
+            best = if upper {
+                best.min(candidate)
+            } else {
+                best.max(candidate)
+            };
+        }
+        if best.is_finite() && best.mul_add(h, x[i]) == x[i + 1] {
+            *v = best
+        }
     }
-    let t = q(target);
-    (low.cmp(&t) == high.cmp(&t)).then(|| low.cmp(&t))
+    u
 }
 
 pub fn solve_duration(
@@ -354,8 +266,8 @@ pub fn solve_duration(
         r.status = InvalidInput;
         return r;
     }
-    let mut profiles = Vec::with_capacity(g.nodes());
-    let Ok(sets) = g.reachability_with_extrema(start, end, Some(&mut profiles)) else {
+
+    let Ok(sets) = g.project(start, end, false) else {
         r.status = InvalidInput;
         return r;
     };
@@ -380,12 +292,11 @@ pub fn solve_duration(
     {
         return r;
     }
-    if g.stages.iter().zip(h).any(|(rows, &s)| {
-        rows.iter()
-            .any(|v| v.a != 0. && q(s) * q(v.b) / q(v.a) > q(1.))
-    }) && [&r.fast, &r.slow]
-        .iter()
-        .any(|x| !feasible(g, x, &diff(h, x)))
+    let fast = extreme_controls(g, &r.fast, true);
+    let slow = extreme_controls(g, &r.slow, false);
+    if !feasible(g, &r.fast, &fast)
+        || !feasible(g, &r.slow, &slow)
+        || r.fast.iter().zip(&r.slow).any(|(f, s)| f < s)
     {
         return r;
     }
@@ -403,24 +314,18 @@ pub fn solve_duration(
     }
     r.t_min = Some(min);
     r.t_max = Some(max);
-    let Some(l) = compare_time(g, &r.fast, start, end, true, target) else {
-        return r;
-    };
-    if l == Ordering::Greater {
+    if min > target {
         r.status = BelowMinimumDuration;
         return r;
     }
-    let Some(b) = compare_time(g, &r.slow, start, end, false, target) else {
-        return r;
-    };
-    if b == Ordering::Less {
+    if max < target {
         r.status = AboveMaximumDuration;
         return r;
     }
     let (mut low, mut high) = (0., 1.);
-    let mut a: f64 = if l == Ordering::Equal {
+    let mut a: f64 = if min == target {
         1.
-    } else if b == Ordering::Equal {
+    } else if max == target {
         0.
     } else {
         0.5
@@ -445,18 +350,9 @@ pub fn solve_duration(
                 return r;
             }
             let mut u = Vec::with_capacity(h.len());
-            let alpha = q(a);
-            for (w, &span) in profiles.windows(2).zip(h) {
-                let ds = &w[1].1 - &w[0].1;
-                let delta = &w[1].0 - &w[0].0 - &ds;
-                let span = q(span);
-                u.push(
-                    ((ds + &alpha * &delta) / &span)
-                        .to_f64()
-                        .unwrap_or(f64::NAN),
-                );
-                r.stage_diff
-                    .push((delta / span).to_f64().unwrap_or(f64::NAN));
+            for (&f, &s) in fast.iter().zip(&slow) {
+                r.stage_diff.push(f - s);
+                u.push(if a == 1. { f } else { a.mul_add(f - s, s) });
             }
             if !feasible(g, &x, &u) {
                 return r;

@@ -5,6 +5,7 @@ import numpy as np
 
 from ...retime import (
     RetimeStatus,
+    _cpu_rows,
     _exact_backend,
     _geometry,
     _grid,
@@ -174,7 +175,8 @@ class ReachabilityAlgorithm(ParameterizationAlgorithm):
                 backend=_exact_backend(self.backend),
             )
             return _sets(getattr(raw, key))
-        stages = _stages(self.path, self.constraints, self.gridpoints)
+        stages = (_cpu_rows([self.path], self.constraints, self.gridpoints)[0]
+                  if self.backend == "cpu" else _stages(self.path, self.constraints, self.gridpoints))
         (raw,) = _reach(self.gridpoints, [(stages, start, end)], self.backend)
         if raw["status"] == "UnresolvedPredicate":
             raise ArithmeticError("unresolved interval predicates")
@@ -279,7 +281,8 @@ class TOPPRAsd(ReachabilityAlgorithm):
             )
         if any(not np.isfinite(v) or (v and v**2 == 0) for v in (start, end)):
             raise ValueError("invalid endpoint speed")
-        stages = _stages(self.path, self.constraints, self.gridpoints)
+        stages = (_cpu_rows([self.path], self.constraints, self.gridpoints)[0]
+                  if self.backend == "cpu" else _stages(self.path, self.constraints, self.gridpoints))
         backend = _exact_backend(self.backend)
         terminal = (end**2,) * 2
         result = solve_duration(

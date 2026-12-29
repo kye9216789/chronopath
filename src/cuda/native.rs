@@ -1566,6 +1566,37 @@ impl ReachLayout {
     }
 }
 
+fn fixed_control_conflict(grid: &ReachGrid, start: Interval, end: Interval) -> bool {
+    let point = |i: usize| {
+        if i == 0 && start.lo == start.hi {
+            return Some(start.lo);
+        }
+        if i == grid.nodes() - 1 && end.lo == end.hi {
+            return Some(end.lo);
+        }
+        grid.stages[i].iter().find_map(|r| {
+            (r.a == 0. && r.b == 1. && r.bounds.lower == r.bounds.upper).then_some(r.bounds.lower)
+        })
+    };
+    grid.spans.iter().enumerate().any(|(i, &h)| {
+        let (Some(x), Some(y)) = (point(i), point(i + 1)) else {
+            return false;
+        };
+        let delta = y - x;
+        if (y >= x && y - delta != x) || (x > y && delta + x != y) {
+            return false;
+        }
+        grid.stages[i].iter().any(|row| {
+            let d = row.bounds.lower;
+            if row.b != 0. || d != row.bounds.upper {
+                return false;
+            }
+            let rhs = h * d;
+            rhs.is_finite() && h.mul_add(d, -rhs) == 0. && row.a.mul_add(delta, -rhs) != 0.
+        })
+    })
+}
+
 impl ReachCuda {
     pub fn new(precision: ReachPrecision) -> Result<Self, Error> {
         unsafe { Self::for_stream(precision, std::ptr::null_mut(), -1) }
@@ -1644,6 +1675,13 @@ impl ReachCuda {
                     let mut exact = grid
                         .reachability(*start, *end)
                         .map_err(|_| Error::Numerical)?;
+                    if exact.status == Status::Ok && fixed_control_conflict(grid, *start, *end) {
+                        exact.status = Status::Infeasible;
+                        exact.x.clear();
+                        exact.u.clear();
+                        exact.seconds = None;
+                        exact.controllable[0] = None;
+                    }
                     exact.unresolved_predicates = lane[2] as usize;
                     Ok(exact)
                 } else {

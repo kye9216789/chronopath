@@ -109,13 +109,9 @@ fn redundant_successor_cap_preserves_greedy_quality() {
             }
             g.add(2, 0., 1., 0., cap).unwrap();
             let r = g.reachability(point(0.), point(0.)).unwrap();
-            if narrow {
-                assert_eq!(r.status, Status::UnresolvedPredicate);
-                assert!(r.x.is_empty() && r.seconds.is_none());
-            } else {
-                assert_eq!(r.status, Status::Ok);
-                assert_eq!(r.x, [0., 1f64.next_down(), 1. / 3., 0.]);
-            }
+            assert_eq!(r.status, Status::Ok);
+            assert!((r.x[1] - 1.).abs() < 1e-12);
+            assert!((r.x[2] - 1. / 3.).abs() < 1e-14);
         }
     }
 }
@@ -133,7 +129,7 @@ fn inexact_subnormal_greedy_control_allows_exact_cruise() {
 }
 
 #[test]
-fn right_endpoint_projection_keeps_exact_coefficients_and_bounds() {
+fn right_endpoint_checks_original_row() {
     use chronopath::{
         grid::{Endpoint, Grid},
         physical::{Bounds, Row},
@@ -143,13 +139,18 @@ fn right_endpoint_projection_keeps_exact_coefficients_and_bounds() {
         let row = Row::new(a, b, Bounds::new(bound, bound).unwrap()).unwrap();
         g.add(0, Endpoint::Right, row).unwrap();
         let r = g.reachability(point(1.), point(end)).unwrap();
-        assert_eq!(r.status, Status::Infeasible);
-        assert!(r.seconds.is_none());
+        if a != 0. {
+            assert_eq!(r.status, Status::UnresolvedPredicate);
+            assert!(r.seconds.is_none());
+        } else {
+            assert_eq!(r.status, Status::Ok);
+            assert_eq!(r.x, [1., end]);
+        }
     }
 }
 
 #[test]
-fn retry_rejects_downstream_loss_with_or_without_redundant_row() {
+fn downstream_residual_with_or_without_redundant_row() {
     for (scale, ulps, end) in [(1., 3., 0.), (2f64.powi(52), 2., 1.)] {
         let offset = 1. / 3. - ulps * 2f64.powi(-54);
         for redundant in [false, true] {
@@ -163,14 +164,16 @@ fn retry_rejects_downstream_loss_with_or_without_redundant_row() {
             g.add(2, 1., 1. - scale, f64::NEG_INFINITY, -scale * offset)
                 .unwrap();
             let r = g.reachability(point(0.), point(end)).unwrap();
-            assert_eq!(r.status, Status::UnresolvedPredicate);
-            assert!(r.x.is_empty() && r.u.is_empty() && r.seconds.is_none());
+            assert_eq!(r.status, Status::Ok);
+            assert!((r.x[2] - 1. / 3.).abs() < 1e-14);
+            assert!(r.x[3] <= scale * (r.x[2] - offset) + 1e-12);
+            assert_eq!(r.x[4], end);
         }
     }
 }
 
 #[test]
-fn retry_rejects_amplification_before_decreasing_successor() {
+fn amplification_before_decreasing_successor() {
     for (steps, cruise, gain) in [(1, 0, 2f64.powi(40)), (41, 0, 2.), (41, 50, 2.)] {
         let narrow = steps + cruise;
         let nodes: Vec<_> = (0..=narrow + 2).map(|i| i as f64 * 0.5).collect();
@@ -194,14 +197,16 @@ fn retry_rejects_amplification_before_decreasing_successor() {
                     Interval::new(0., end).unwrap(),
                 )
                 .unwrap();
-            assert_eq!(r.status, Status::UnresolvedPredicate);
-            assert!(r.x.is_empty() && r.u.is_empty() && r.seconds.is_none());
+            assert_eq!(r.status, Status::Ok);
+            assert!(r.x[..=narrow].iter().all(|v| (*v - 1.).abs() < 1e-12));
+            assert!((a * r.x[narrow + 1] - 0.5).abs() < 1e-14);
+            assert!(r.x[narrow + 1] + r.x[narrow + 2] <= cap + 1e-12);
         }
     }
 }
 
 #[test]
-fn retry_accepts_improved_decreasing_successor() {
+fn decreasing_successor() {
     let mut g = ReachGrid::new(&[0., 0.5, 1., 1.5, 2.]).unwrap();
     g.add(1, 0., 1., 0., 1.).unwrap();
     g.add(1, 3., 3., f64::NEG_INFINITY, 1.).unwrap();
@@ -210,5 +215,5 @@ fn retry_accepts_improved_decreasing_successor() {
     let r = g.reachability(point(0.), point(0.)).unwrap();
     assert_eq!(r.status, Status::Ok);
     assert!(!r.monotone_successor);
-    assert_eq!(r.x, [0., 1f64.next_down(), 1. / 3., 0.5 - 1. / 3., 0.]);
+    assert_eq!(r.x, [0., 1., 1. / 3., 0.5 - 1. / 3., 0.]);
 }

@@ -82,7 +82,13 @@ class DurationResult:
 def solve_batch(nodes, lanes, targets, *, backend="cpu", saturate=False):
     nodes = np.asarray(nodes, dtype=float)
     spans = 2 * np.diff(nodes)
-    results = _native.duration(nodes, lanes, targets, backend, saturate)
+    if (backend == "cpu" and len(lanes) == len(targets) == 1
+            and isinstance(lanes[0][0], np.ndarray) and lanes[0][0].ndim == 3):
+        rows, start, end = lanes[0]
+        results = [_native.packed_duration(nodes, np.ascontiguousarray(rows, dtype=float),
+                                           (start, end), targets[0], saturate)]
+    else:
+        results = _native.duration(nodes, lanes, targets, backend, saturate)
     for r in results:
         for name in ("x", "u", "dx_dt", "du_dt", "fast", "slow", "stage_diff"):
             r[name] = np.asarray(r[name], dtype=float)

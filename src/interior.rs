@@ -548,7 +548,39 @@ impl Projection {
             (neighbor.lo, neighbor.hi)
         };
         self.lo = self.lo.max((-b).mul_add(near, l * span) / a);
-        self.hi = self.hi.min((-b).mul_add(far, h * span) / a);
+        let rhs = (-b).mul_add(far, h * span);
+        let cap = rhs / a;
+        let correction = if cap.is_finite() && far.is_finite() {
+            let state = if at == side { cap } else { far };
+            let (l, r) = if side == 0 { (cap, far) } else { (far, cap) };
+            let delta = r - l;
+            let gap = if r >= l {
+                (r - delta) - l
+            } else {
+                r - (delta + l)
+            };
+            let offset = row.row.b * state;
+            let product = row.row.a * delta;
+            let rem = h * span - product;
+            let residual = (-offset).mul_add(span, rem) + h.mul_add(span, -h * span)
+                - row.row.a.mul_add(delta, -product)
+                - row.row.b.mul_add(state, -offset) * span
+                - row.row.a * gap;
+            residual / a
+        } else {
+            0.
+        };
+        let cap = if side == 0 {
+            let rounded = cap + correction;
+            if correction > rounded - cap {
+                rounded.next_up()
+            } else {
+                rounded
+            }
+        } else {
+            cap + correction
+        };
+        self.hi = self.hi.min(cap);
         let denominator = a.abs().next_down();
         if !denominator.is_normal() || denominator <= 0. {
             return None;
@@ -583,200 +615,23 @@ impl Grid {
         }
     }
 
-    fn verify_endpoint(
-        &self,
-        i: usize,
-        side: usize,
-        support: Option<usize>,
-        value: &Q,
-        other: f64,
-    ) -> Option<()> {
-        let mut bracket = Range {
-            lo: value.clone(),
-            hi: Some(value.clone()),
-        };
-        bracket.outward(&mut false).ok()?;
-        let ends = [
-            number(&bracket.lo).ok()?,
-            number(bracket.hi.as_ref()?).ok()?,
-        ];
-        for (j, &row) in self.stages[i].iter().enumerate() {
-            if Some(j) == support {
-                continue;
-            }
-            let bounds = row.bounds();
-            for end in ends {
-                let (l, r) = if side == 0 {
-                    (end, other)
-                } else {
-                    (other, end)
-                };
-                let (_, lo, hi) = row.row_enclosure(l, r, self.spans[i])?;
-                if !(lo >= bounds.lower && hi <= bounds.upper) {
-                    let strip = self.exact_strip(i, row).ok()?;
-                    if let Some(strip) = strip {
-                        let v = &strip.c[side] * value + &strip.c[1 - side] * q(other);
-                        if v < strip.lo || v > strip.hi {
-                            return None;
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        Some(())
-    }
-
-    fn supported_range(
-        &self,
-        i: usize,
-        side: usize,
-        domain: Projection,
-        neighbor: Projection,
-    ) -> Option<Range> {
-        let span = self.spans[i];
-        let rows = &self.stages[i];
-        let mut range = domain;
-        let mut supports = [None; 2];
-        for (j, &row) in rows.iter().enumerate() {
-            let prev = range;
-            range.restrict(neighbor, row, span, side)?;
-            if range.lo > prev.lo {
-                supports[0] = Some(j);
-            }
-            if range.hi < prev.hi {
-                supports[1] = Some(j);
-            }
-        }
-        let endpoint = |upper: bool| -> Option<Q> {
-            let support = supports[usize::from(upper)];
-            let mut other = neighbor.lo;
-            let mut selectable = neighbor.lo < neighbor.hi;
-            let value = if let Some(j) = support {
-                let row = rows[j];
-                let strip = self.exact_strip(i, row).ok()??;
-                let a = &strip.c[side];
-                let b = &strip.c[1 - side];
-                if a.is_zero() {
-                    return None;
-                }
-                selectable &= b.is_zero();
-                if !b.is_zero() && ((a > &Q::zero()) == (b > &Q::zero())) != upper {
-                    other = neighbor.hi;
-                }
-                let rhs = if (a > &Q::zero()) == upper {
-                    strip.hi
-                } else {
-                    strip.lo
-                };
-                if !other.is_finite() {
-                    return None;
-                }
-                (rhs - b * q(other)) / a
-            } else {
-                let limit = if upper { domain.hi } else { domain.lo };
-                if !limit.is_finite() {
-                    return None;
-                }
-                q(limit)
-            };
-
-            if value < q(domain.lo) || (domain.hi.is_finite() && value > q(domain.hi)) {
-                return None;
-            }
-            if selectable {
-                let mut feasible = neighbor;
-                let fixed = Projection::node(Some(number(&value).ok()?));
-                for &row in rows {
-                    feasible.restrict(fixed, row, span, 1 - side)?;
-                }
-                other = feasible.midpoint();
-                if !other.is_finite() || other < neighbor.lo || other > neighbor.hi {
-                    return None;
-                }
-            }
-            self.verify_endpoint(i, side, support, &value, other)?;
-            Some(value)
-        };
-        let lo = endpoint(false)?;
-        if range.hi.is_infinite()
-            && rows.iter().all(|r| {
-                r.row.a == 0.
-                    && (r.row.b == 0. || usize::from(matches!(r.at, Endpoint::Right)) != side)
-            })
-        {
-            return Some(Range { lo, hi: None });
-        }
-        let hi = endpoint(true)?;
-        (lo <= hi).then_some(Range { lo, hi: Some(hi) })
-    }
-
-    fn supported_seed(&self) -> Option<Vec<f64>> {
-        let mut left: Vec<_> = self.fixed.iter().copied().map(Projection::node).collect();
-        for i in (0..self.spans.len()).rev() {
-            let span = self.spans[i];
-            if span.to_bits() & ((1 << 52) - 1) != 0 {
-                for &row in &self.stages[i] {
-                    let at = usize::from(matches!(row.at, Endpoint::Right));
-                    if row.row.a != 0. && row.row.b != 0. && self.fixed[i + at].is_none() {
-                        let exact = self.exact_strip(i, row).ok()??;
-                        if row.fast_coefficients(span)?[at] != number(&exact.c[at]).ok()? {
-                            return None;
-                        }
-                    }
-                }
-            }
-            if self.fixed[i].is_some() {
-                continue;
-            }
-            let mut range = self.supported_range(i, 0, left[i], left[i + 1])?;
-            range.outward(&mut false).ok()?;
-            left[i].lo = number(&range.lo).ok()?;
-            left[i].hi = if let Some(hi) = range.hi {
-                number(&hi).ok()?
-            } else {
-                f64::INFINITY
-            };
-        }
-        let first = Range {
-            lo: q(left[0].lo),
-            hi: left[0].hi.is_finite().then(|| q(left[0].hi)),
-        };
-        let mut x = vec![first.midpoint().ok()?];
-        for i in 0..self.spans.len() {
-            x.push(if let Some(v) = self.fixed[i + 1] {
-                v
-            } else {
-                self.supported_range(i, 1, left[i + 1], Projection::node(Some(x[i])))?
-                    .midpoint()
-                    .ok()?
-            });
-        }
-        Some(x)
-    }
-
     pub(crate) fn fast_phase_one(&self) -> Option<(Interior, Vec<f64>)> {
         let mut left: Vec<_> = self.fixed.iter().copied().map(Projection::node).collect();
         let free = self.fixed.iter().filter(|x| x.is_none()).count();
         let mut m = free;
-        let mut has_constant = false;
+
         for (i, rows) in self.stages.iter().enumerate().rev() {
             let neighbor = left[i + 1];
             for &row in rows {
                 row.fast_coefficients(self.spans[i])?;
                 if self.constant_row(i, row) {
-                    has_constant = true;
                     continue;
                 }
                 m += 2;
                 left[i].restrict(neighbor, row, self.spans[i], 0)?;
             }
         }
-        let mut x = if has_constant {
-            self.supported_seed()?
-        } else {
-            vec![left[0].midpoint()]
-        };
+        let mut x = vec![left[0].midpoint()];
         let mut right = Projection::node(self.fixed[0]);
         let mut slacks = Vec::with_capacity(m);
         slacks.resize(free, 0.);
@@ -788,14 +643,10 @@ impl Grid {
             let mut next = Projection::node(self.fixed[i + 1]);
             for &row in rows {
                 next.restrict(right, row, self.spans[i], 1)?;
-                if !has_constant {
-                    y.restrict(Projection::node(Some(x[i])), row, self.spans[i], 1)?;
-                }
+                y.restrict(Projection::node(Some(x[i])), row, self.spans[i], 1)?;
             }
             right = next;
-            if !has_constant {
-                x.push(y.midpoint());
-            }
+            x.push(y.midpoint());
             let v = x[i + 1];
             let d = v - x[i];
             if d != 0. && !(d / self.spans[i]).is_normal() {
