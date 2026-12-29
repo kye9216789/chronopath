@@ -64,6 +64,69 @@ fn close(a: f64, b: f64, tol: f64) {
     assert!((a - b).abs() <= tol, "{a} vs {b}, tolerance {tol}")
 }
 #[test]
+fn unbounded_constant_path() {
+    let g = grid(3, 1.);
+    let mut p = data(&g, 1, [0.; 2]);
+    p[5..8].fill(0.);
+    for model in MODELS {
+        let sol = spec(&g, 1, &[], model, 0.05)
+            .solve(Inputs::new(&p, true))
+            .unwrap();
+        assert_ne!(sol.result().status, Status::Ok, "{model:?}");
+        assert!(!sol.has_sensitivities());
+        let mut y = [f64::NAN; 8];
+        let mut dp = [f64::NAN; 14];
+        sol.jvp(&[1.; 14], &mut y).unwrap();
+        sol.vjp(&[1.; 8], &mut dp).unwrap();
+        assert_eq!(y, [0.; 8]);
+        assert_eq!(dp, [0.; 14]);
+    }
+}
+
+#[test]
+fn small_line_jerk_sensitivity() {
+    let g = grid(3, 1.);
+    let mut p = data(&g, 1, [0.; 2]);
+    p[5..8].fill(1e-10);
+    for model in [Model::B, Model::CThenB] {
+        let s = spec(&g, 1, &[], model, 0.05);
+        let mut run = |j| {
+            p[2] = j;
+            solve(&s, &p)
+        };
+        let sol = run(1e6);
+        assert!(sol.has_sensitivities());
+        close(sol.x().unwrap()[1] / 8_420_730_130.647_243, 1., 1e-8);
+        let h = 10.;
+        let fd = (run(1e6 + h).x().unwrap()[1] - run(1e6 - h).x().unwrap()[1]) / (2. * h);
+        let mut d = [0.; 14];
+        d[2] = 1.;
+        let mut w = [0.; 8];
+        w[2] = 1.;
+        let mut y = [0.; 8];
+        let mut dp = [0.; 14];
+        sol.jvp(&d, &mut y).unwrap();
+        sol.vjp(&w, &mut dp).unwrap();
+        for derivative in [y[2], dp[2]] {
+            close(derivative / 2_325.722_15, 1., 1e-5);
+            close(derivative / fd, 1., 1e-5);
+        }
+    }
+}
+
+#[test]
+fn bounded_stationary_center() {
+    let g = grid(3, 1.);
+    let mut p = data(&g, 1, [0.; 2]);
+    p[5..8].copy_from_slice(&[-1., 0., 1.]);
+    p[8..11].fill(2.);
+    for model in [Model::B, Model::CThenB] {
+        let sol = solve(&spec(&g, 1, &[], model, 0.05), &p);
+        assert!(sol.x().unwrap()[1] < 1.5);
+    }
+}
+
+#[test]
 fn braking_and_status() {
     let g = grid(3, 1.);
     let s = spec(&g, 1, &[], Model::B, 0.05);

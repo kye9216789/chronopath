@@ -167,21 +167,28 @@ impl<'a> Solver<'a> {
             .map(|(&v, k)| k.map_or(v, |i| eta.mul_add(step[i], v)))
             .collect()
     }
-    fn direction(&mut self, pt: Point, mut sys: System) -> Result<(Vec<f64>, f64), Failure> {
+    fn direction(
+        &mut self,
+        pt: Point,
+        mut sys: System,
+        stationary: bool,
+    ) -> Result<Option<(Vec<f64>, f64)>, Failure> {
         let size = sys.h.norm();
         let min = sys.h.0.iter().map(|r| r[0]).fold(0., f64::min);
         let rhs = sys.g.iter().map(|v| -v).collect::<Vec<_>>();
         let mut shift = 0.;
         for _ in 0..12 {
             if let Some(f) = sys.h.factor(shift) {
-                let (step, res) = f
-                    .solve(&rhs, |v, y| pt.apply(None, shift, v, y))
-                    .ok_or(ACCURACY)?;
-                let slope = sys.g.iter().zip(&step).map(|(a, b)| a * b).sum::<f64>();
-                if slope < 0. && slope.is_finite() {
-                    *self.scratch = f.into_bands();
+                if let Some((step, res)) = f.solve(&rhs, |v, y| pt.apply(None, shift, v, y)) {
                     self.diag.linear_residual = res;
-                    return Ok((step, slope));
+                    *self.scratch = f.into_bands();
+                    if stationary && shift == 0. && pt.small_step(&step) {
+                        return Ok(None);
+                    }
+                    let slope = sys.g.iter().zip(&step).map(|(a, b)| a * b).sum::<f64>();
+                    if slope < 0. && slope.is_finite() {
+                        return Ok(Some((step, slope)));
+                    }
                 }
             }
             if !matches!(pt.stage, Stage::Exact) || shift > size {
@@ -208,22 +215,24 @@ impl<'a> Solver<'a> {
             if !warm {
                 self.diag.residual = residual;
             }
-            if residual <= tol {
+            if warm && residual <= tol {
                 *self.scratch = sys.h;
                 return Ok(());
             }
+            let value = sys.value;
+            let Some((step, slope)) = self.direction(point, sys, residual <= tol)? else {
+                return Ok(());
+            };
             if warm {
                 self.diag.warm_iterations += 1
             } else {
                 self.diag.iterations += 1
             }
-            let value = sys.value;
             let true_value = if warm {
                 Some(self.point(x, Stage::Exact).value(None).ok_or(ACCURACY)?)
             } else {
                 None
             };
-            let (step, slope) = self.direction(point, sys)?;
             let mut eta = point.fraction(&step);
             let mut accepted = None;
             for _ in 0..55 {
@@ -303,6 +312,14 @@ impl<'a> Solver<'a> {
         self.diag.objective = sys.value;
         self.diag.minimum_scaled(&sys);
         let f = sys.h.factor(0.).ok_or(ACCURACY)?;
+        let rhs = sys.g.iter().map(|g| -g).collect::<Vec<_>>();
+        let (step, res) = f
+            .solve(&rhs, |v, y| pt.apply(None, 0., v, y))
+            .ok_or(ACCURACY)?;
+        self.diag.linear_residual = res;
+        if !pt.small_step(&step) {
+            return Err(ACCURACY);
+        }
         self.diag.min_pivot = f.pivot;
         self.diag.condition = f.condition(false);
         self.diag.scaled_condition = f.condition(true);
@@ -336,6 +353,12 @@ impl Diagnostics {
     }
 }
 impl Point<'_> {
+    fn small_step(self, step: &[f64]) -> bool {
+        self.x
+            .iter()
+            .zip(&self.s.free)
+            .all(|(&x, k)| k.is_none_or(|i| step[i].abs() <= 1e-10 * x.abs().max(1.)))
+    }
     pub fn sample(self, duration: f64) -> (usize, f64) {
         let target = self.s.options.fraction * duration;
         let mut start = 0.;
