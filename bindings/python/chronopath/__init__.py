@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from numbers import Real
 import numpy as np
 from . import _native
+from .jerk import JerkConstraint as JerkConstraint, JerkResult as JerkResult, retime_jerk as retime_jerk
 from . import clock as clock
 from . import resident as resident
 

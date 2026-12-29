@@ -1,5 +1,6 @@
 mod cone;
 mod ffi;
+mod jerk;
 mod validation;
 
 use chronopath::{
@@ -795,6 +796,32 @@ fn launch_device(
 
 #[pymodule]
 mod _native {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[pymodule_export]
+    use super::ffi::jerk::jerk_cuda_launch;
+    #[pymodule_export]
+    use super::jerk::{PreparedJerk, jerk_counts, jerk_prepare};
+    #[pyfunction]
+    fn jerk_ffi_handler(py: Python<'_>, cuda: bool) -> PyResult<Bound<'_, PyAny>> {
+        let handler = if cuda {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            {
+                ffi::jerk::cuda_handler
+            }
+            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+            {
+                return Err(PyValueError::new_err("CUDA unavailable"));
+            }
+        } else {
+            ffi::jerk::handler
+        };
+        unsafe {
+            Bound::from_owned_ptr_or_err(
+                py,
+                pyo3::ffi::PyCapsule_New(handler as *mut _, std::ptr::null(), None),
+            )
+        }
+    }
     #[pymodule_export]
     use super::cone::{PreparedCone, cone_barrier, cone_reachability};
     #[pymodule_export]

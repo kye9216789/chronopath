@@ -1,0 +1,149 @@
+from functools import lru_cache
+import torch
+from . import _native
+from .jerk import _CPU
+
+
+@lru_cache(maxsize=64)
+def _layout(spec, device):
+    from . import has_cuda
+
+    if torch.cuda.is_current_stream_capturing() or not has_cuda():
+        raise RuntimeError("warm up jerk CUDA before capture")
+    return torch.tensor(
+        spec.gridpoints, dtype=torch.float64, device=device
+    ), torch.tensor(spec.fixed, dtype=torch.int32, device=device)
+
+
+def _launch(spec, mode, seed, *saved):
+    from . import _cuda
+
+    with torch.cuda.device(seed.device):
+        seed = seed.detach().contiguous().reshape(-1, seed.shape[-1])
+        b = len(seed)
+
+        def empty(w, dtype=torch.float64):
+            return torch.empty((b, w), device=seed.device, dtype=dtype)
+
+        y = empty(spec.p if mode == 2 else spec.y, seed.dtype)
+        scratch = empty(14 * spec.n + 2 * spec.p)
+        code = empty(1, torch.int32)
+        if mode:
+            args = [seed, *saved, y, code, empty(1), scratch]
+        else:
+            grid, fixed = _layout(spec, seed.device)
+            for item in (grid, fixed):
+                item.record_stream(torch.cuda.current_stream())
+            state = empty(spec.p + 7 * spec.n + 1)
+            diag = empty(16)
+            args = [seed, grid, fixed, y, state, code, diag, scratch]
+        _native.jerk_cuda_launch(
+            (mode, b, spec.n), spec.settings, seed.dtype == torch.float32, args
+        )
+        if mode:
+            if torch.cuda.is_current_stream_capturing():
+                return torch.where(code == 0, y, torch.nan)
+            if code.any().item():
+                raise ValueError("invalid jerk product or unavailable sensitivities")
+            return y
+        capture = _native.cuda_capture_info()
+        if capture is not None:
+            graph = _cuda._active_graphs.get(capture)
+            for item in (grid, fixed):
+                if graph is None:
+                    _cuda._unmanaged_layouts[item.data_ptr()] = item
+                else:
+                    graph.retain_object(item, synchronize_before_release=True)
+        return y, state, code, diag
+
+
+def _product(ctx, seed, mode):
+    if (torch.is_grad_enabled() and mode == 2) or (mode == 1 and seed.requires_grad):
+        raise NotImplementedError("jerk supports first-order differentiation only")
+    if ctx.spec.backend == "cuda":
+        return _launch(ctx.spec, mode, seed, *ctx.saved_tensors)
+    out = ctx.batch.product(
+        "jvp" if mode == 1 else "vjp", seed.detach().double().numpy()
+    )
+    result = torch.from_numpy(out).to(seed.dtype)
+    if not result.isfinite().all():
+        raise ValueError("jerk product overflow")
+    return result
+
+
+class _Solve(torch.autograd.Function):
+    @staticmethod
+    def forward(params, spec):
+        if params.is_cuda:
+            return _launch(spec, 0, params)
+        batch = _CPU(spec, params.detach().double().numpy())
+        y = torch.from_numpy(batch.y).to(params.dtype)
+        state = torch.empty(0, device="cpu")
+        state.batch = batch
+        return (
+            y,
+            state,
+            torch.from_numpy(batch.status[:, None]),
+            torch.from_numpy(batch.diag),
+        )
+
+    @staticmethod
+    def setup_context(ctx, inputs, outputs):
+        ctx.spec = inputs[1]
+        _, state, status, diag = outputs
+        if ctx.spec.backend == "cpu":
+            ctx.batch = state.batch
+        ctx.mark_non_differentiable(state, status, diag)
+        ctx.save_for_backward(state, status)
+        ctx.save_for_forward(state, status)
+        ctx.set_materialize_grads(False)
+
+    @staticmethod
+    def backward(ctx, w, *unused):
+        return _product(ctx, w, 2), None
+
+    @staticmethod
+    def jvp(ctx, v, unused):
+        return _product(ctx, v, 1), None, None, None
+
+    @staticmethod
+    def vmap(info, dims, params, spec):
+        p = params.movedim(dims[0], 0)
+        values = _Solve.apply(p.reshape(-1, spec.p), spec)
+        return tuple(
+            a.reshape(info.batch_size, -1, a.shape[-1]) if a.numel() else a
+            for a in values
+        ), (0, 0 if p.is_cuda else None, 0, 0)
+
+
+def apply(spec, params):
+    if params.device.type != spec.backend or params.dtype not in (
+        torch.float32,
+        torch.float64,
+    ):
+        raise ValueError("expected matching device and float32 or float64")
+    shape = params.shape[:-1]
+    y, _, status, diag = _Solve.apply(params.reshape(-1, spec.p), spec)
+    return y.reshape(*shape, spec.y), status.reshape(shape), diag.reshape(*shape, 16)
+
+
+class Products:
+    def __init__(self, spec, params):
+        self.spec = spec
+        self.params = torch.tensor(params, device=spec.backend, requires_grad=True)
+        self.values, status, diag = apply(spec, self.params)
+        self.y, self.status, self.diag = (
+            a.detach().cpu().numpy() for a in (self.values, status, diag)
+        )
+
+    def product(self, mode, seed):
+        w = torch.as_tensor(seed, device=self.params.device)
+        if mode == "vjp":
+            out = torch.autograd.grad(self.values, self.params, w, retain_graph=True)[0]
+        else:
+            with torch.autograd.forward_ad.dual_level():
+                dual = torch.autograd.forward_ad.make_dual(self.params, w)
+                out = torch.autograd.forward_ad.unpack_dual(
+                    apply(self.spec, dual)[0]
+                ).tangent
+        return out.detach().cpu().numpy()
