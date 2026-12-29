@@ -20,6 +20,8 @@ class StageReport:
     sampled_margin: float
     witness: float | None
     exact_witness: Fraction | None
+    reasons: tuple[str, ...] = ()
+    witness_row: str | None = None
 
 
 @dataclass(frozen=True)
@@ -494,7 +496,11 @@ def _profile(value):
         times = _host(prefix)
         if not bool(ok) or not np.array_equal(times, _host(value.times)):
             raise ValueError("inconsistent packed trajectory timing")
-        clock = _host(speed).astype(float), times.astype(float), times.dtype == np.float32
+        clock = (
+            _host(speed).astype(float),
+            times.astype(float),
+            times.dtype == np.float32,
+        )
         return s, x, _host(rates).astype(float), clock
     if isinstance(value, Profile) and (u is None or total is None):
         raise ValueError("missing profile acceleration or timing")
@@ -620,7 +626,11 @@ def _join_checks(pieces, s, x, limits):
     tiny = Fraction(float(precision.tiny))
     operations = 4 * len(c)
     rounding = operations * unit / (1 - operations * unit)
-    second_order = "alim" in limits or "tau_lim" in limits
+    second_order = (
+        "alim" in limits
+        or "tau_lim" in limits
+        or any(row.second_order for row in limits.get("rows", ()))
+    )
     for k in range(first, end):
         knot = knots[k]
         stage = int(np.searchsorted(s[1:-1], knot, side="right"))
@@ -630,7 +640,9 @@ def _join_checks(pieces, s, x, limits):
             or (knot == s[stage + 1] and x[stage + 1] == 0)
         )
         for left, right in zip(rows[k - 1], rows[k]):
-            for gap, scale in _join_residual(left, right, span, second_order and moving):
+            for gap, scale in _join_residual(
+                left, right, span, second_order and moving
+            ):
                 if gap > rounding * max(scale, tiny):
                     yield stage, ("violated", Fraction(knot))
                 elif gap:
@@ -638,6 +650,9 @@ def _join_checks(pieces, s, x, limits):
 
 
 def _physical_constraints(values):
+    from ._continuous import UNSUPPORTED, checker
+    from .toppra.constraint.constraint import _validate_constraints
+
     from .toppra.constraint import (
         JointAccelerationConstraint,
         JointTorqueConstraint,
@@ -646,17 +661,29 @@ def _physical_constraints(values):
     )
     from .toppra.constraint.linear_constraint import _canonical_override
 
+    values = tuple(values)
+    _validate_constraints(values)
     limits = {}
-    for c in values:
+    rows = []
+    for index, c in enumerate(values):
         kind = {
             JointAccelerationConstraint: "alim",
             JointVelocityConstraint: "vlim",
             JointTorqueConstraint: "tau_lim",
             JointVelocityConstraintVarying: "varying",
         }.get(type(c))
-        if kind is None or _canonical_override(c) is not None or kind in limits:
-            raise ValueError("expected one constraint per joint limit type")
+        if kind is None:
+            rows.append(checker(c, index))
+            continue
+        if (
+            _canonical_override(c) is not None
+            or kind in limits
+            or any(name in vars(c) for name in ("limits", "blocks", "_raw_params"))
+        ):
+            raise ValueError(UNSUPPORTED)
         limits[kind] = c
+    if rows:
+        limits["rows"] = rows
     if not limits:
         raise ValueError("expected physical constraints")
     return limits
@@ -664,14 +691,12 @@ def _physical_constraints(values):
 
 def _constraints(values):
     return {
-        kind: c if kind in ("tau_lim", "varying") else _host(getattr(c, kind))
+        kind: c if kind in ("tau_lim", "varying", "rows") else _host(getattr(c, kind))
         for kind, c in _physical_constraints(values).items()
     }
 
 
 def _model(poly, s, limits, dof, rem):
-    if "varying" in limits:
-        return None
     v, a, torque = (limits.get(k) for k in ("vlim", "alim", "tau_lim"))
     if torque is not None and (rem is None or "effort" not in rem):
         return None
@@ -754,6 +779,7 @@ def _segment_jets(coeff, t):
 
 
 def _sample(path, poly, s, x, u, limits, samples):
+    from ._continuous import Checker, sample_rows
     from .toppra.constraint import _like
 
     if (
@@ -799,11 +825,14 @@ def _sample(path, poly, s, x, u, limits, samples):
     tangent = jet(1)
     margin = np.full(len(grid), np.inf)
 
-    def compare(y, b, *, velocity=False, acceleration=False):
+    extended = []
+    labels = np.full(len(grid), None, dtype=object)
+
+    def compare(y, b, *, velocity=False, acceleration=False, varying=False):
         if b.shape[-2:] != (tangent.shape[1], 2):
             raise ValueError("joint limit dimension mismatch")
         b = np.asarray(_host(b), dtype=float)
-        if not np.isfinite(b).all() or not np.isfinite(y).all():
+        if (not varying and not np.isfinite(b).all()) or not np.isfinite(y).all():
             raise ValueError("nonfinite physical sample or joint limits")
         gaps = np.minimum(y - b[..., 0], b[..., 1] - y)
         if velocity or (acceleration and poly is not None):
@@ -812,7 +841,7 @@ def _sample(path, poly, s, x, u, limits, samples):
             if poly is None:
                 candidates &= -gaps <= 4 * np.abs(np.spacing(y))
             for i, j in zip(*np.nonzero(candidates)):
-                lo, hi = map(Fraction, bounds[i, j])
+                lo, hi = (Fraction(v) if np.isfinite(v) else v for v in bounds[i, j])
                 stage = i // z.shape[1]
                 left, right = map(Fraction, s[stage : stage + 2])
                 start, end = map(Fraction, x[stage : stage + 2])
@@ -835,13 +864,34 @@ def _sample(path, poly, s, x, u, limits, samples):
                     value = slope * rate + bend * squared_speed
                 if lo <= value <= hi:
                     gaps[i, j] = 0
+        if varying:
+            return gaps
+        label = "velocity" if velocity else "acceleration" if acceleration else "torque"
+        indices = gaps.argmin(axis=1)
+        for i in np.flatnonzero(gaps.min(axis=1) < margin):
+            labels[i] = f"joint {indices[i]} {label} ({label} units)"
         margin[:] = np.minimum(margin, gaps.min(axis=1))
 
     if "vlim" in limits:
         compare(tangent * speed, limits["vlim"], velocity=True)
     if "varying" in limits:
-        _, lo, hi = limits["varying"].limits(grid, tangent)
-        compare(tangent * speed, np.stack([lo, hi], -1), velocity=True)
+        _, lo, hi = limits["varying"].limits(grid, tangent, one_sided=True)
+
+        band = np.stack([lo, hi], -1)
+        gaps = compare(tangent * speed, band, velocity=True, varying=True)
+        varying = Checker(
+            "varying velocity", None, limits["varying"].vlim_interval, False, None
+        )
+        extended.append(
+            (
+                varying,
+                band,
+                [
+                    (f"varying velocity joint {j} (joint units/s)", v)
+                    for j, v in enumerate(gaps.T)
+                ],
+            )
+        )
     if "alim" in limits or "tau_lim" in limits:
         curvature = jet(2)
     if "alim" in limits:
@@ -861,9 +911,77 @@ def _sample(path, poly, s, x, u, limits, samples):
 
         a, b, bias, *_ = c._raw_params(normalized, grid)
         compare(a * accel + b * state.reshape(-1, 1) + bias, c.tau_lim)
-    if not np.isfinite(margin).all():
+    if (
+        any(k in limits for k in ("vlim", "alim", "tau_lim"))
+        and not np.isfinite(margin).all()
+    ):
         raise ValueError("nonfinite physical sample")
-    return z, margin.reshape(z.shape), tangent.shape[1]
+
+    for row in limits.get("rows", ()):
+        extended.append(
+            (row, *sample_rows(row, path, grid, accel[:, 0], state.ravel()))
+        )
+    return (
+        z,
+        margin.reshape(z.shape),
+        tangent.shape[1],
+        labels.reshape(z.shape),
+        extended,
+        accel.reshape(z.shape)[:, 0],
+    )
+
+
+def _coverage(path, poly, pieces, limits, s, x, clock, i, rate, z, row, fields, depth):
+    from ._enclosure import prove
+
+    if row.bounds is None and not row.constant:
+        return (
+            "missing vlim_interval"
+            if row.conic is None
+            else "missing continuous_bounds"
+        )
+    grid = s[i : i + 2]
+    right = grid[1]
+    execution = None
+    if poly is None or grid[0] < poly[0][0] or right > poly[0][-1]:
+        return "missing certified path coverage"
+    if clock is not None:
+        v, times, single = clock
+        dtype = np.float32 if single else np.float64
+        if any(
+            0 < abs(k) < np.finfo(dtype).tiny
+            for knots in (grid, poly[0])
+            for k in knots
+        ):
+            return "uncertain clock precision"
+        try:
+            with np.errstate(over="raise", invalid="raise"):
+                result = _execution_bounds(
+                    grid,
+                    Fraction(v[i]),
+                    Fraction(v[i + 1]),
+                    Fraction(rate),
+                    times[i : i + 2],
+                    dtype,
+                    i == len(s) - 2,
+                )
+            if result is None:
+                return "missing clock enclosure"
+            right, lo, hi = result
+            execution = _outward(lo, -inf), _outward(hi, inf)
+        except (OverflowError, FloatingPointError):
+            return "uncertain clock enclosure"
+        if right > poly[0][-1]:
+            return "clock outside path domain"
+        if right > grid[1] and any(
+            _join_checks(pieces, (grid[1], right), None, limits)
+        ):
+            return "uncertain clock join"
+    if not prove(
+        path, poly, grid, x[i : i + 2], rate, execution, right, z, fields, row, depth
+    ):
+        return "inconclusive enclosure"
+    return None
 
 
 def verify_between_nodes(
@@ -891,6 +1009,15 @@ def verify_between_nodes(
     Trajectory and profile clocks also require coverage of rounded positions and speeds.
     A reachable switch is checked with the active acceleration. Uncovered
     clock ranges leave the stage sampled.
+
+    Raw linear callbacks and unpaired conic collocation callbacks must be
+    pointwise and independent of query grid. Custom discretizations supply
+    continuous_params(path, s) matching the original seven linear or six
+    conic fields. continuous_bounds(path, a, b) supplies one (lower, upper)
+    pair per present field without node axis, None for absent fields. The
+    caller guarantees coverage of the original rows including both limits
+    throughout each closed interval. Witness margins use the named row's
+    units and are not distances across families.
     """
     if (
         method not in ("sample", "enclose")
@@ -906,8 +1033,21 @@ def verify_between_nodes(
     limits = _constraints(constraints)
     pieces = _pieces(path)
     poly = _polynomial(pieces)
-    z, margin, dof = _sample(path, poly, s, x, u, limits, samples)
-    model = _model(poly, s, limits, dof, remainders) if method == "enclose" else None
+    if "varying" in limits or "rows" in limits:
+        domain = (
+            pieces[0] if pieces is not None else getattr(path, "path_interval", None)
+        )
+        if domain is not None and (s[0] < domain[0] or s[-1] > domain[-1]):
+            raise ValueError("continuous checks require gridpoints inside path domain")
+    z, margin, dof, labels, extended, rates = _sample(
+        path, poly, s, x, u, limits, samples
+    )
+    native = any(k in limits for k in ("vlim", "alim", "tau_lim"))
+    model = (
+        _model(poly, s, limits, dof, remainders)
+        if native and method == "enclose"
+        else None
+    )
     evidence = [[] for _ in s[:-1]]
     if pieces is None:
         if model is not None and _is_polynomial_path(path):
@@ -942,19 +1082,73 @@ def verify_between_nodes(
         j = margin[i].argmin()
         worst = float(margin[i, j])
         exact = next((Fraction(w) for _, w in checks if w is not None), None)
+        reasons = []
+        if native and (model is None or not checks) and method == "enclose":
+            reasons.append("missing native enclosure")
+        if any(v != "proven" and w is None for v, w in checks):
+            reasons.append("uncertain join, native enclosure or clock")
+        label = labels[i, j]
+        for row, fields, gaps in extended:
+            selection = slice(i * z.shape[1], (i + 1) * z.shape[1])
+            if method == "enclose":
+                subset = (
+                    fields[selection]
+                    if row.conic is None
+                    else tuple(None if v is None else v[selection] for v in fields)
+                )
+                reason = _coverage(
+                    path,
+                    poly,
+                    pieces,
+                    limits,
+                    s,
+                    x,
+                    clock,
+                    i,
+                    rates[i],
+                    z[i],
+                    row,
+                    subset,
+                    depth,
+                )
+                if reason:
+                    reasons.append(f"{row.name}: {reason}")
+            for name, values in gaps:
+                local = values[selection]
+                if np.isnan(local).any() or np.isneginf(local).any():
+                    reasons.append(f"{name}: nonfinite evaluation")
+                valid = np.where(np.isfinite(local), local, np.inf)
+                k = valid.argmin()
+                if valid[k] < 0 <= worst or worst == np.inf:
+                    worst, j, label = float(valid[k]), k, name
         witness = None
         if exact is not None:
             verdict = "violated"
+            label = "native polynomial or join"
             if float(exact) == exact:
                 witness = float(exact)
-        elif checks and all(v == "proven" for v, _ in checks):
-            verdict = "proven"
-            worst = max(0.0, worst)
         elif worst < 0:
             verdict, witness = "violated", float(z[i, j])
+        elif (
+            method == "enclose"
+            and not reasons
+            and (extended or checks)
+            and all(v == "proven" for v, _ in checks)
+        ):
+            verdict = "proven"
         else:
             verdict = "sampled"
-        stages.append(StageReport(i, verdict, worst, witness, exact))
+        stages.append(
+            StageReport(
+                i,
+                verdict,
+                worst,
+                witness,
+                exact,
+                tuple(reasons),
+                label if verdict == "violated" else None,
+            )
+        )
     return InterNodeReport(tuple(stages))
 
 
@@ -977,6 +1171,16 @@ def refine_grid(
     """Refine a polynomial path with fixed endpoint speeds. max_rounds counts additional solves."""
     if isinstance(depth, bool) or not isinstance(depth, int) or not 0 <= depth <= 12:
         raise ValueError("expected integer depth 0..12")
+    from .toppra.constraint import JointAccelerationConstraint, JointVelocityConstraint
+
+    constraints = tuple(constraints)
+    if any(
+        type(row) not in (JointVelocityConstraint, JointAccelerationConstraint)
+        for row in constraints
+    ):
+        raise ValueError(
+            "expected one constraint per joint limit type and constant joint limits for refinement"
+        )
     poly = _polynomial(_pieces(path))
     if poly is None or scheme not in ("collocation", "interpolation"):
         raise ValueError(
@@ -990,7 +1194,6 @@ def refine_grid(
     )
     if s[0] < knots[0] or s[-1] > knots[-1]:
         raise ValueError("gridpoints must lie within the polynomial domain")
-    constraints = tuple(constraints)
     limits = _constraints(constraints)
     if any(
         v.shape != (p.shape[1], 2) for k, v in limits.items() if k in ("vlim", "alim")
