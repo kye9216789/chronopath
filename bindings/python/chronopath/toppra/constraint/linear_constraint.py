@@ -16,7 +16,7 @@ def _like(value, ref):
     return xp.asarray(value, dtype=ref.dtype)
 
 
-def _limits(values):
+def _limits(values, *, one_sided=False):
     xp = _namespace(values)
     if xp is np:
         values = np.asarray(values, dtype=float)
@@ -25,7 +25,11 @@ def _limits(values):
     if values.ndim != 2 or values.shape[1] != 2 or not len(values):
         raise ValueError("expected limits (dof,) or (dof, 2)")
     if xp is np and (
-        not np.isfinite(values).all() or (values[:, 0] > values[:, 1]).any()
+        (not one_sided and not np.isfinite(values).all())
+        or np.isnan(values).any()
+        or np.isposinf(values[:, 0]).any()
+        or np.isneginf(values[:, 1]).any()
+        or (values[:, 0] > values[:, 1]).any()
     ):
         raise ValueError("invalid joint limits")
     return values
@@ -172,7 +176,20 @@ class JointVelocityConstraint(LinearConstraint):
 
 
 class JointVelocityConstraintVarying(JointVelocityConstraint):
-    def __init__(self, vlim_func):
+    """Pointwise limits and optional certified closed-interval envelopes.
+
+    vlim_interval(a, b) returns (L, U), each (dof, 2). The caller guarantees
+    L <= vlim_func(s) <= U by column throughout [a, b], including jump limits.
+    Use extrema over all touched cells, polynomial hulls or outward bounds
+    from a certified Lipschitz constant. Samples alone cannot certify a band.
+    Offline checks retain one-sided limits. Host solves can discard an infinite
+    side only where the tangent sign and nonnegative path speed imply it.
+    """
+
+    def __init__(self, vlim_func, *, vlim_interval=None):
+        if vlim_interval is not None and not callable(vlim_interval):
+            raise ValueError("expected callable vlim_interval")
+        self.vlim_interval = vlim_interval
         LinearConstraint.__init__(self)
         self.vlim_func = vlim_func
 
@@ -186,12 +203,25 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
             return len(_limits(limits))
         return self.dof
 
-    def limits(self, grid, tangent):
-        bounds = np.stack([_limits(self.vlim_func(s)) for s in grid])
+    def limits(self, grid, tangent, *, one_sided=False):
+        host = _namespace(tangent) is np
+        bounds = np.stack([
+            _limits(self.vlim_func(s), one_sided=one_sided or host) for s in grid
+        ])
         if bounds.shape[:-1] != tangent.shape:
             raise ValueError("varying velocity limit dimension mismatch")
         self.dof = bounds.shape[1]
-        bounds = _like(bounds, tangent)
+        if host:
+            tangent = np.asarray(tangent, dtype=float)
+            bounds = np.asarray(bounds, dtype=float)
+            if not one_sided and not np.isfinite(bounds).all():
+                lo, hi = bounds[..., 0], bounds[..., 1]
+                lo[np.isneginf(lo) & (tangent >= 0)] = 0.0
+                hi[np.isposinf(hi) & (tangent <= 0)] = 0.0
+                if not np.isfinite(bounds).all():
+                    raise ValueError("invalid joint limits")
+        else:
+            bounds = _like(bounds, tangent)
         return tangent, bounds[..., 0], bounds[..., 1]
 
 
