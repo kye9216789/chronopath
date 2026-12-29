@@ -1007,6 +1007,170 @@ mod _native {
             Ok(None)
         }
     }
+    use chronopath::reachability::{Chain, Interval, Reachability};
+    use pyo3::{buffer::PyBuffer, types::PyByteArray};
+
+    type Flags = (String, bool, bool, usize, Option<usize>, usize);
+
+    #[pyfunction]
+    fn packed_reachability<'py>(
+        py: Python<'py>,
+        nodes: PyBuffer<f64>,
+        rows: PyBuffer<f64>,
+        start: [f64; 2],
+        end: [f64; 2],
+    ) -> PyResult<(Bound<'py, PyByteArray>, Vec<Flags>)> {
+        let &[batch, n, m, 4] = rows.shape() else {
+            return Err(PyValueError::new_err("expected (batch,nodes,rows,4)"));
+        };
+        if batch == 0
+            || n < 2
+            || m == 0
+            || nodes.shape() != [n]
+            || !nodes.is_c_contiguous()
+            || !rows.is_c_contiguous()
+        {
+            return Err(PyValueError::new_err(
+                "expected contiguous grid and nonempty row batch",
+            ));
+        }
+        let invalid = |e| PyValueError::new_err(format!("reachability input: {e:?}"));
+        let start = Interval::new(start[0], start[1]).map_err(invalid)?;
+        let end = Interval::new(end[0], end[1]).map_err(invalid)?;
+        let grid = nodes.to_vec(py)?;
+        let spans: Vec<_> = grid.windows(2).map(|w| 2. * (w[1] - w[0])).collect();
+        let data = rows.to_vec(py)?;
+        let results = py
+            .detach(|| {
+                let run = |part: &[f64]| {
+                    let mut chain = Chain::default();
+                    part.chunks_exact(n * m * 4)
+                        .map(|lane| chain.packed(&spans, lane, m, start, end))
+                        .collect::<Result<Vec<Reachability>, _>>()
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                if batch >= 8 && batch * n >= 256 {
+                    let workers = std::thread::available_parallelism()
+                        .map_or(1, usize::from)
+                        .min(8);
+                    if workers > 1 {
+                        return std::thread::scope(|scope| {
+                            let tasks: Vec<_> = data
+                                .chunks(batch.div_ceil(workers) * n * m * 4)
+                                .map(|part| scope.spawn(move || run(part)))
+                                .collect();
+                            let mut out = Vec::with_capacity(batch);
+                            for t in tasks {
+                                out.extend(t.join().map_err(|_| chronopath::Error::Numerical)??)
+                            }
+                            Ok(out)
+                        });
+                    }
+                }
+                run(&data)
+            })
+            .map_err(invalid)?;
+        let mut flags = Vec::with_capacity(batch);
+        let buffer = PyByteArray::new_with(py, batch * n * 64, |bytes| {
+            for (out, r) in bytes.chunks_exact_mut(n * 64).zip(results) {
+                flags.push((
+                    format!("{:?}", r.status),
+                    r.active_ties,
+                    r.monotone_successor,
+                    r.unresolved_predicates,
+                    r.greedy_stop_stage,
+                    r.x.len(),
+                ));
+                let mut slots = out.chunks_exact_mut(8);
+                for v in
+                    r.x.iter()
+                        .chain(&r.u)
+                        .copied()
+                        .chain(r.seconds)
+                        .chain(std::iter::repeat(f64::NAN))
+                        .take(n * 2)
+                {
+                    slots.next().unwrap().copy_from_slice(&v.to_ne_bytes());
+                }
+                for pair in r
+                    .feasible
+                    .into_iter()
+                    .chain(r.controllable)
+                    .chain(r.reachable)
+                {
+                    for v in pair.map_or([f64::NAN; 2], |p| [p.lo, p.hi]) {
+                        slots.next().unwrap().copy_from_slice(&v.to_ne_bytes());
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok((buffer, flags))
+    }
+
+    #[pyfunction]
+    fn packed_duration<'py>(
+        py: Python<'py>,
+        nodes: Vec<f64>,
+        rows: PyBuffer<f64>,
+        bounds: [[f64; 2]; 2],
+        target: f64,
+        saturate: bool,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let &[n, m, 4] = rows.shape() else {
+            return Err(PyValueError::new_err("expected (nodes,rows,4)"));
+        };
+        if n != nodes.len() || m == 0 || !rows.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "expected contiguous rows for each node",
+            ));
+        }
+        let data = rows.to_vec(py)?;
+        let invalid = |e| PyValueError::new_err(format!("duration input: {e:?}"));
+        let [start, end] = bounds;
+        let s = Interval::new(start[0], start[1]).map_err(invalid)?;
+        let e = Interval::new(end[0], end[1]).map_err(invalid)?;
+        let result = py
+            .detach(|| {
+                let grid = match chronopath::grid::ReachGrid::from_packed(&nodes, &data, m) {
+                    Ok(grid) => grid,
+                    Err(chronopath::Error::Numerical) => {
+                        return Ok(chronopath::duration::DurationResult::default());
+                    }
+                    Err(e) => return Err(e),
+                };
+                let result = chronopath::duration::solve_duration(&grid, s, e, target);
+                Ok(if saturate {
+                    result.saturate(&grid)
+                } else {
+                    result
+                })
+            })
+            .map_err(invalid)?;
+        duration_dict(py, result)
+    }
+    fn duration_dict(
+        py: Python<'_>,
+        r: chronopath::duration::DurationResult,
+    ) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("status", format!("{:?}", r.status))?;
+        d.set_item("x", r.x)?;
+        d.set_item("u", r.u)?;
+        d.set_item("seconds", r.seconds)?;
+        d.set_item("alpha", r.alpha)?;
+        d.set_item("t_min", r.t_min)?;
+        d.set_item("t_max", r.t_max)?;
+        d.set_item("dwell_limit", r.dwell_limit)?;
+        d.set_item("d_alpha_dt", r.d_alpha_dt)?;
+        d.set_item("dx_dt", r.dx_dt)?;
+        d.set_item("du_dt", r.du_dt)?;
+        d.set_item("stage_diff", r.stage_diff)?;
+        d.set_item("escalated", r.escalated)?;
+        d.set_item("fast", r.fast)?;
+        d.set_item("slow", r.slow)?;
+        Ok(d)
+    }
     type ReachLane = (Vec<Vec<[f64; 4]>>, [f64; 2], [f64; 2]);
 
     type ReachProblem = (
@@ -1077,23 +1241,7 @@ mod _native {
             .zip(&problems)
             .map(|(r, (grid, _, _))| {
                 let r = if saturate { r.saturate(grid) } else { r };
-                let d = pyo3::types::PyDict::new(py);
-                d.set_item("status", format!("{:?}", r.status))?;
-                d.set_item("x", r.x)?;
-                d.set_item("u", r.u)?;
-                d.set_item("seconds", r.seconds)?;
-                d.set_item("alpha", r.alpha)?;
-                d.set_item("t_min", r.t_min)?;
-                d.set_item("t_max", r.t_max)?;
-                d.set_item("dwell_limit", r.dwell_limit)?;
-                d.set_item("d_alpha_dt", r.d_alpha_dt)?;
-                d.set_item("dx_dt", r.dx_dt)?;
-                d.set_item("du_dt", r.du_dt)?;
-                d.set_item("stage_diff", r.stage_diff)?;
-                d.set_item("escalated", r.escalated)?;
-                d.set_item("fast", r.fast)?;
-                d.set_item("slow", r.slow)?;
-                Ok(d)
+                duration_dict(py, r)
             })
             .collect()
     }

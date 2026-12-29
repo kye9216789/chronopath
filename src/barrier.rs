@@ -183,23 +183,17 @@ impl<'a> Newton<'a> {
         let mut rows = Vec::new();
         for (i, stage) in grid.stages.iter().enumerate() {
             for &row in stage {
-                let derivative = if let Some(mut c) = row.fast_coefficients(grid.spans[i]) {
-                    for (k, v) in c.iter_mut().enumerate() {
-                        if grid.fixed[i + k].is_some() {
-                            *v = 0.;
-                        }
+                let mut derivative = row
+                    .fast_coefficients(grid.spans[i])
+                    .ok_or(Failure::Numerical)?;
+                for (k, v) in derivative.iter_mut().enumerate() {
+                    if grid.fixed[i + k].is_some() {
+                        *v = 0.;
                     }
-                    if c == [0., 0.] {
-                        grid.exact_strip(i, row)?;
-                        continue;
-                    }
-                    c
-                } else {
-                    let Some(r) = grid.exact_strip(i, row)? else {
-                        continue;
-                    };
-                    [number(&r.c[0])?, number(&r.c[1])?]
-                };
+                }
+                if derivative == [0., 0.] {
+                    continue;
+                }
                 rows.push(Constraint { i, row, derivative });
             }
         }
@@ -828,7 +822,9 @@ fn replay_with(
     {
         return None;
     }
-    let mut solver = Newton::from_grid(grid, mu).ok()?;
+    let mut solver = Newton::from_grid(grid, mu)
+        .or_else(|_| Newton::new(&Problem::new(grid)?, mu))
+        .ok()?;
     solver.cost = cost;
     let h = solver.system(x, &slacks(&solver)?).ok()?;
     Some((h.seconds, h.residual().1))

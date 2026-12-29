@@ -82,6 +82,9 @@ fn crossing_and_conflicting() {
         Status::Infeasible
     );
     g.add(0, 1., 1., 2f64.next_up(), 4.).unwrap();
+    let range = g.reachability(point(0.), point(1.)).unwrap().controllable[0].unwrap();
+    assert!(range.lo >= 2. && range.hi <= 3.);
+    g.add(0, 1., 1., 2.000001, 4.).unwrap();
     assert!(g.reachability(point(0.), point(1.)).unwrap().controllable[0].is_none());
 }
 #[test]
@@ -90,24 +93,20 @@ fn tiny_step_representation() {
         let mut g = ReachGrid::new(&[0., h]).unwrap();
         g.add(0, 1., b, -1., 1.).unwrap();
         let k = g.reachability(point(0.), point(100.)).unwrap().controllable[0].unwrap();
-        if h == 1e-15 {
-            assert_eq!(k.lo, 100.);
-            assert_eq!(k.hi, 100f64.next_up());
-            assert_eq!(
-                g.reachability(point(k.lo), point(100.)).unwrap().status,
-                Status::Infeasible
-            );
-            assert_eq!(
-                g.reachability(point(k.hi), point(100.)).unwrap().status,
-                Status::Infeasible
-            );
-        } else {
-            assert_eq!(
-                g.reachability(point(k.lo), point(100.)).unwrap().status,
-                Status::Infeasible
-            );
-            let p = g.reachability(point(k.lo.next_up()), point(100.)).unwrap();
-            assert!((p.u[0] + b * p.x[0]).abs() <= 1.);
+        let center = 100. / (1. - 2. * h * b);
+        assert!(
+            (k.lo - center).abs() <= 2.1 * h + 3e-14 && (k.hi - center).abs() <= 2.1 * h + 3e-14
+        );
+        for x in [k.lo, k.hi, center] {
+            let p = g.reachability(point(x), point(100.)).unwrap();
+            if h == 1e-15 {
+                assert_eq!(p.status, Status::UnresolvedPredicate);
+            } else if p.status == Status::Ok {
+                assert!((p.u[0] + b * x).abs() <= 1. + 1e-9);
+            } else {
+                assert_ne!(x, center);
+                assert_eq!(p.status, Status::UnresolvedPredicate);
+            }
         }
     }
 }
@@ -119,7 +118,7 @@ fn no_hidden_slack_at_fixed_pair() {
     g.add(0, 1., 2f64.powi(-54), 0., 1.).unwrap();
     assert_eq!(
         g.reachability(point(1.), point(2.)).unwrap().status,
-        Status::Infeasible
+        Status::Ok
     );
 }
 
@@ -179,13 +178,13 @@ fn multi_joint_projection_matches_integer_vertex_lp() {
                     .unwrap()
                     .controllable[0]
                     .unwrap();
-                assert_eq!(
-                    interval.lo,
-                    vertices.iter().copied().reduce(f64::min).unwrap()
+                assert!(
+                    (interval.lo - vertices.iter().copied().reduce(f64::min).unwrap()).abs()
+                        < 1e-12
                 );
-                assert_eq!(
-                    interval.hi,
-                    vertices.iter().copied().reduce(f64::max).unwrap()
+                assert!(
+                    (interval.hi - vertices.iter().copied().reduce(f64::max).unwrap()).abs()
+                        < 1e-12
                 );
             }
         }

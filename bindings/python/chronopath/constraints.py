@@ -97,6 +97,16 @@ def _endpoint_feasible(tangent, speed, lower, upper, xp):
 
 
 def velocity_rows(q_s, lo, hi, *, xp):
+    if xp.__name__ == "numpy" and q_s.ndim == 3 and q_s.dtype == xp.float64 and hasattr(lo, "shape") and hasattr(hi, "shape"):
+        bound = xp.where(q_s >= 0, hi, -lo)
+        if ((lo <= 0).all() and (hi >= 0).all() and xp.isfinite(bound).all()
+                and xp.max(xp.abs(q_s)) < 1e150 and xp.max(bound) < 1e150
+                and ((q_s == 0) | (xp.abs(q_s) > 1e-150)).all()
+                and ((bound == 0) | (bound > 1e-150)).all()):
+            rows = xp.zeros((*q_s.shape, 4))
+            rows[..., 1] = q_s * q_s
+            rows[..., 3] = bound * bound
+            return rows
     zero = xp.zeros_like(q_s)
     lo, hi = (_broadcast(x, q_s, xp) for x in (lo, hi))
     one = xp.ones_like(q_s)

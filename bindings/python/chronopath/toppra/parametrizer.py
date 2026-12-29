@@ -21,6 +21,28 @@ def _check(valid, message):
 
 
 class ParametrizeConstAccel(AbstractGeometricPath):
+    @staticmethod
+    def _prefixes(grid, profiles):
+        x = profiles[:, :len(grid)]
+        valid = np.isfinite(profiles).all(1) & (x >= 0).all(1)
+        speeds = np.sqrt(np.where(valid[:, None], x, 1.))
+        speed = (speeds[:, :-1] + speeds[:, 1:]) * .5
+        ds = np.diff(grid)
+        limit = np.finfo(float).max * np.minimum(speed, 1.)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            dt = ds / speed
+            times = clock._prefix(np, dt, profiles)
+        valid &= ((ds > 0) & (ds <= limit) & (dt > 0) & (dt <= limit)
+                  & (times[:, 1:] > times[:, :-1])).all(1)
+        return speeds, times, valid
+
+    @classmethod
+    def _from_prefix(cls, path, grid, packed, times):
+        curve = cls.__new__(cls)
+        curve.path, curve.xp, curve.s = path, np, grid
+        curve.packed, curve.times = packed, times
+        return curve
+
     def __init__(self, path, gridpoints, velocities, *, packed=None):
         self.path = path
         self.xp = xp = _namespace(velocities)

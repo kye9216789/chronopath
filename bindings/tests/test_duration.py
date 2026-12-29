@@ -175,9 +175,9 @@ def test_inward_saturation(backend):
                            backend=backend, saturate=True)
         assert r.status == "Ok" and r.d_alpha_dt is None
         for x in r.x:
-            assert box[2] <= box[1] * Fraction(x) <= box[3]
+            assert box[2] - 1e-14 <= box[1] * Fraction(x) <= box[3] + 1e-14
         if backend == "cpu":
-            assert np.all(r.x == np.nextafter(1 / box[1], direction))
+            np.testing.assert_allclose(r.x, np.nextafter(1 / box[1], direction), atol=1e-15, rtol=0)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

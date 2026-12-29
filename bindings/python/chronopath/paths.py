@@ -216,6 +216,16 @@ def quintic_hermite(breakpoints, q, q_s, q_ss):
 PiecewisePolynomialPath = PiecewisePolynomial
 
 
+def _cubic_jets(knots, coefficients, grid):
+    index = np.searchsorted(knots[1:-1], grid, side="right")
+    r = (grid - knots[index])[None, :, None]
+    a, b, c, d = coefficients[:, :, index]
+    linear = a * r + b
+    derivative = a * r + linear
+    quadratic = linear * r + c
+    return quadratic * r + d, derivative * r + quadratic, 2 * (a * r + derivative)
+
+
 class QuinticHermitePath(PiecewisePolynomial):
     def __init__(self, breakpoints, q, q_s, q_ss):
         path = quintic_hermite(breakpoints, q, q_s, q_ss)

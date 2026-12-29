@@ -218,11 +218,11 @@ def _node_rows(path, constraints, grid):
             right[:-1, :, 0] += 2 * np.diff(grid)[:, None] * right[:-1, :, 1]
             right[-1] = [0, 0, -1, 1]
             rows.append(right)
-    return np.concatenate(rows, 1).tolist()
+    return np.ascontiguousarray(np.concatenate(rows, 1), dtype=float)
 
 
 def _stages(path, constraints, grid):
-    stages = _node_rows(path, constraints, grid)
+    stages = _node_rows(path, constraints, grid).tolist()
     stages[-1] = _terminal(stages[-1])
     return stages
 
@@ -240,6 +240,10 @@ def _exact_backend(backend):
 
 
 def _reach(grid, lanes, backend):
+    if backend == "cpu" and len(lanes) == 1 and isinstance(lanes[0][0], np.ndarray):
+        rows, start, end = lanes[0]
+        profiles, sets, flags = _packed(grid, rows[None], start, end)
+        return [_raw(profiles[0], sets[0], flags[0])]
     return _native.reachability(grid.tolist(), lanes, _exact_backend(backend))
 
 
@@ -383,7 +387,88 @@ def _result(path, s, packed, parametrizer, diagnostics, data):
     return RetimeResult(status, curve, profile, diagnostics, data)
 
 
+def _cpu_rows(paths, constraints, grid):
+    from .toppra.constraint import (
+        DiscretizationType, JointAccelerationConstraint, JointVelocityConstraint,
+    )
+    from .toppra.constraint.linear_constraint import _canonical_override
+
+    if all(type(c) in (JointVelocityConstraint, JointAccelerationConstraint)
+           and _canonical_override(c) is None for c in constraints):
+        jets = trajectory._batch_jets(paths, grid)
+        if jets is not None:
+            blocks = []
+            for scheme, block in _blocks(paths[0], constraints, grid, jets):
+                blocks.append(block)
+                if scheme == DiscretizationType.Interpolation:
+                    right = np.empty_like(block)
+                    right[:, :-1] = block[:, 1:]
+                    right[:, :-1, :, 0] += (2 * np.diff(grid))[:, None] * block[:, 1:, :, 1]
+                    right[:, -1] = [0, 0, -1, 1]
+                    blocks.append(right)
+            return np.ascontiguousarray(np.concatenate(blocks, axis=2), dtype=float)
+    lanes = [_node_rows(path, constraints, grid) for path in paths]
+    width = max(1, max(lane.shape[1] for lane in lanes))
+    if all(lane.shape[1] == width for lane in lanes):
+        return np.stack(lanes)
+    rows = np.zeros((len(paths), len(grid), width, 4))
+    for i, lane in enumerate(lanes):
+        rows[i, :, :lane.shape[1]] = lane
+    return rows
+
+
+def _packed(grid, rows, start, end):
+    buffer, flags = _native.packed_reachability(
+        np.ascontiguousarray(grid, dtype=float), rows, start, end
+    )
+    values = np.frombuffer(buffer, dtype=float).reshape(len(rows), -1)
+    n = len(grid)
+    return values[:, :2*n], values[:, 2*n:].reshape(-1, 3, n, 2), flags
+
+
+def _raw(profile, sets, flags):
+    status, ties, monotone, unresolved, stop, count = flags
+    return dict(
+        status=status, active_ties=ties, monotone_successor=monotone,
+        unresolved_predicates=unresolved, greedy_stop_stage=stop,
+        x=profile[:count].tolist(), u=profile[count:count+max(0, count-1)].tolist(),
+        seconds=float(profile[-1]) if status == "Ok" else None,
+        **{key: [None if np.isnan(a) else (float(a), float(b)) for a, b in values]
+           for key, values in zip(("feasible", "controllable", "reachable"), sets)},
+    )
+
+
+def _cpu_exact(paths, constraints, grid, start, end, parametrizer, return_data):
+    from .toppra.parametrizer import ParametrizeConstAccel
+
+    rows = _cpu_rows(paths, constraints, grid)
+    profiles, sets, flags = _packed(grid, rows, (start**2,)*2, (end**2,)*2)
+    n = len(grid)
+    if parametrizer == "const_accel":
+        speeds, times, valid = ParametrizeConstAccel._prefixes(grid, profiles)
+    results = []
+    for i, (path, packed, ranges, info) in enumerate(zip(paths, profiles, sets, flags)):
+        status, ties, monotone, unresolved, stop, _ = info
+        diagnostics = Diagnostics(0., "cpu", *ranges, ties, monotone, unresolved, stop)
+        data = _raw(packed, ranges, info) if return_data else None
+        if status != "Ok":
+            result = RetimeResult(RetimeStatus(status), None, None, diagnostics, data)
+        elif parametrizer == "spline":
+            result = _result(path, grid, packed, parametrizer, diagnostics, data)
+        elif not valid[i]:
+            result = RetimeResult(RetimeStatus.InvalidInput, None, None, diagnostics, data)
+        else:
+            curve = ParametrizeConstAccel._from_prefix(path, grid, packed, times[i])
+            u = packed[n:-1]
+            profile = Profile(grid, packed[:n], u, packed[-1], speeds[i], u)
+            result = RetimeResult(RetimeStatus.Ok, curve, profile, diagnostics, data)
+        results.append(result)
+    return results
+
+
 def _exact(paths, constraints, grid, start, end, backend, parametrizer, return_data):
+    if backend == "cpu":
+        return _cpu_exact(paths, constraints, grid, start, end, parametrizer, return_data)
     lanes = [
         (_stages(path, constraints, grid), (start**2,) * 2, (end**2,) * 2)
         for path in paths

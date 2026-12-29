@@ -61,6 +61,25 @@ def _order_value(path, query, order):
     return _query_dtype(path(query, order), query)
 
 
+def _batch_jets(paths, grid):
+    from .paths import SplineInterpolator, _cubic_jets
+
+    first = paths[0]
+    if not all(type(p) in (SplineInterpolator, PiecewisePolynomial)
+               and p._xp is np and p.c.ndim in (2, 3) and p.c.shape[0] == 4
+               and p.c.shape == first.c.shape and p.c.dtype == np.float64
+               and p._valid and not p.axis and "jets" not in vars(p)
+               and (p is first or np.array_equal(p.x, first.x)) for p in paths):
+        return None
+    if grid[0] < first.x[0] or grid[-1] > first.x[-1]:
+        raise ValueError("grid outside path interval")
+    c = first.c[:, None] if len(paths) == 1 else np.stack([p.c for p in paths], axis=1)
+    jets = _cubic_jets(first.x, c.reshape(4, len(paths), len(first.x)-1, -1), grid)
+    if not all(np.isfinite(v).all() for v in jets):
+        raise ValueError("nonfinite path jets")
+    return jets
+
+
 def _path_jets(path, query):
     if hasattr(path, "jets"):
         jets = path.jets(query, 2)

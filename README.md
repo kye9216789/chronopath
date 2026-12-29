@@ -379,7 +379,13 @@ using `--dtypes float32,float64`, `--torch-python`, `--jax-python` and
   no C++ or Cython ABI. Explicit unavailable solvers such as Seidel, ECOS,
   qpOASES, hotqpOASES, CVXPY and GLPK raise `SolverNotFound`. Auxiliary
   variables (`v_vec`) and conic constraints with `TOPPRAsd` are unsupported.
-- Exact reachability uses the discrete grid. A greedy rollout on nonmonotone
+- CPU linear reachability and prescribed-duration solves use FP64 on the
+  discrete grid. Intervals can close gaps up to `1e-12 * max(1, |lo|, |hi|)`.
+  Physical row checks allow `1e-9 * max(1, |a u|, |b x|)`. Rounded boundaries
+  and subnormal inputs have no exact feasibility guarantee. A material
+  mismatch or ambiguous numerical result can return `UnresolvedPredicate`.
+  Use `certify="enclose"` for separate inter-node validation.
+  A greedy rollout on nonmonotone
   constraints need not minimize time. Sampled replay cannot certify continuous
   feasibility. Check between nodes and validate on the target robot.
 - Implicit gradients describe a converged stationary solution at fixed positive

@@ -50,6 +50,17 @@ pub struct Row {
     pub bounds: Bounds,
 }
 impl Row {
+    pub(crate) fn accepts(self, x: f64, u: f64) -> bool {
+        let b = self.b * x;
+        let v = self.a.mul_add(u, b);
+        let scale = b.abs().max((self.a * u).abs()).max(1.);
+        let tol = 1e-9 * scale;
+        v.is_finite()
+            && tol.is_finite()
+            && v >= self.bounds.lower - tol
+            && v <= self.bounds.upper + tol
+    }
+
     pub fn new(a: f64, b: f64, bounds: Bounds) -> Result<Self, Error> {
         bounds.validate()?;
         Self::extended(a, b, bounds)?.check_constant()
