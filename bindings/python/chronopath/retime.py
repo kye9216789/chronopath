@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 from typing import NamedTuple
@@ -6,6 +6,8 @@ from typing import NamedTuple
 import numpy as np
 
 from . import _native, clock, trajectory
+from ._endpoints import Speed, parse_speed
+from ._margin import MarginError, tighten, validate_margin
 from .grid import _mesh, propose_gridpoints
 from .paths import PiecewisePolynomial, _namespace
 from .nurbs import DynamicNurbsPath
@@ -45,6 +47,7 @@ class Diagnostics:
     message: str = ""
     converged: object = None
     internode: object = None
+    safety_margin: float = 0.0
 
     feasible = property(lambda self: self.X)
     controllable = property(lambda self: self.K)
@@ -438,25 +441,29 @@ def _raw(profile, sets, flags):
     )
 
 
-def _cpu_exact(paths, constraints, grid, start, end, parametrizer, return_data):
+def _cpu_exact(paths, constraints, grid, start, end, parametrizer, return_data, margin):
     from .toppra.parametrizer import ParametrizeConstAccel
 
     rows = _cpu_rows(paths, constraints, grid)
-    profiles, sets, flags = _packed(grid, rows, (start**2,)*2, (end**2,)*2)
+    profiles, sets, flags = _packed(grid, rows, start.x, end.x)
     n = len(grid)
     if parametrizer == "const_accel":
         speeds, times, valid = ParametrizeConstAccel._prefixes(grid, profiles)
     results = []
     for i, (path, packed, ranges, info) in enumerate(zip(paths, profiles, sets, flags)):
         status, ties, monotone, unresolved, stop, _ = info
-        diagnostics = Diagnostics(0., "cpu", *ranges, ties, monotone, unresolved, stop)
+        diagnostics = Diagnostics(
+            0.0, "cpu", *ranges, ties, monotone, unresolved, stop, safety_margin=margin
+        )
         data = _raw(packed, ranges, info) if return_data else None
         if status != "Ok":
             result = RetimeResult(RetimeStatus(status), None, None, diagnostics, data)
         elif parametrizer == "spline":
             result = _result(path, grid, packed, parametrizer, diagnostics, data)
         elif not valid[i]:
-            result = RetimeResult(RetimeStatus.InvalidInput, None, None, diagnostics, data)
+            result = RetimeResult(
+                RetimeStatus.InvalidInput, None, None, diagnostics, data
+            )
         else:
             curve = ParametrizeConstAccel._from_prefix(path, grid, packed, times[i])
             u = packed[n:-1]
@@ -466,13 +473,14 @@ def _cpu_exact(paths, constraints, grid, start, end, parametrizer, return_data):
     return results
 
 
-def _exact(paths, constraints, grid, start, end, backend, parametrizer, return_data):
+def _exact(
+    paths, constraints, grid, start, end, backend, parametrizer, return_data, margin
+):
     if backend == "cpu":
-        return _cpu_exact(paths, constraints, grid, start, end, parametrizer, return_data)
-    lanes = [
-        (_stages(path, constraints, grid), (start**2,) * 2, (end**2,) * 2)
-        for path in paths
-    ]
+        return _cpu_exact(
+            paths, constraints, grid, start, end, parametrizer, return_data, margin
+        )
+    lanes = [(_stages(path, constraints, grid), start.x, end.x) for path in paths]
     results = []
     for path, raw in zip(paths, _reach(grid, lanes, backend)):
         status = RetimeStatus(raw["status"])
@@ -484,6 +492,7 @@ def _exact(paths, constraints, grid, start, end, backend, parametrizer, return_d
             raw["monotone_successor"],
             raw["unresolved_predicates"],
             raw["greedy_stop_stage"],
+            safety_margin=margin,
         )
         data = raw if return_data else None
         if status != RetimeStatus.Ok:
@@ -501,17 +510,24 @@ def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, retur
     from .toppra.constraint._terminal import _certify_terminal_u
 
     solver = _exact_backend(backend)
-    start_x, end_x = start**2, end**2
+    start_x, end_x = start.x[0], end.x[0]
     fixed = {0: start_x, len(grid) - 1: end_x} if mu else None
 
     def failure(status, message):
         return RetimeResult(
-            status, None, None, Diagnostics(mu, backend, message=message, converged=False)
+            status,
+            None,
+            None,
+            Diagnostics(mu, backend, message=message, converged=False),
         )
 
     try:
         rows = cone_rows(
-            path, constraints, grid, fixed=fixed, endpoint=end_x,
+            path,
+            constraints,
+            grid,
+            fixed=fixed,
+            endpoint=end_x if end.is_point else None,
             dtype=np.float32 if backend == "cuda32" else float,
         )
     except ArithmeticError as error:
@@ -519,10 +535,10 @@ def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, retur
     if rows is None:
         return failure(RetimeStatus.Infeasible, "Infeasible fixed endpoint")
     linear, cones, *terminal = rows
-    args = (grid, linear, cones, start_x, end_x)
+    args = (grid, linear, cones)
     if mu:
         try:
-            raw = solve_cone_barrier(*args, mu=mu, backend=solver)
+            raw = solve_cone_barrier(*args, start_x, end_x, mu=mu, backend=solver)
         except ValueError as error:
             if not str(error).startswith("cone: "):
                 raise
@@ -539,7 +555,7 @@ def _conic(path, constraints, grid, start, end, mu, backend, parametrizer, retur
             )
         diagnostics = Diagnostics(mu, backend, message=raw.status, converged=True)
     else:
-        raw = solve_cone_reachability(*args, backend=solver)
+        raw = solve_cone_reachability(*args, start.x, end.x, backend=solver)
         diagnostics = Diagnostics(
             mu,
             backend,
@@ -572,15 +588,22 @@ def retime(
     constraints,
     *,
     gridpoints=None,
-    v_start=0.0,
-    v_end=0.0,
+    v_start: Speed = 0.0,
+    v_end: Speed = 0.0,
     parametrizer="const_accel",
     mu=0.0,
     backend="cpu",
     return_data=False,
     certify: str | None = None,
+    safety_margin: float = 0.0,
 ):
     """Solve a path or a list of exact paths sharing one grid and constraints.
+
+    Endpoint path speeds are scalars, closed (lower, upper) pairs or "free".
+    None as the upper bound means unbounded. Only exact solves support
+    nonpoint speeds and safety_margin. The latter scales joint velocity
+    and acceleration limits by 1 - safety_margin for the solve alone.
+    Certification checks the original limits, including the last executed u.
 
     Positive mu uses the array backend of the path. Supply a fixed host
     grid for AD. During JAX tracing inspect diagnostics.converged at runtime.
@@ -589,30 +612,6 @@ def retime(
     bounds. The added redundant sides also contribute to the barrier.
     A successful nonmonotone greedy profile need not minimize time.
     """
-    from .toppra.parametrizer import _tracing
-
-    from .toppra.constraint.constraint import _validate_constraints, _is_conic
-
-    if certify is not None:
-        from dataclasses import replace
-        from .validation import _physical_constraints, verify_between_nodes
-
-        if certify not in ("sample", "enclose") or parametrizer != "const_accel":
-            raise ValueError("expected sample or enclose with constant acceleration")
-        constraints = tuple(constraints)
-        _physical_constraints(constraints)
-        result = retime(path, constraints, gridpoints=gridpoints, v_start=v_start,
-                        v_end=v_end, parametrizer=parametrizer, mu=mu,
-                        backend=backend, return_data=return_data)
-
-        def checked(r):
-            if r.trajectory is None:
-                return r
-            report = verify_between_nodes(r.trajectory.path, r.trajectory, constraints, method=certify)
-            return replace(r, diagnostics=replace(r.diagnostics, internode=report))
-
-        return [checked(r) for r in result] if isinstance(result, list) else checked(result)
-
     batch = isinstance(path, (list, tuple))
     paths = [_geometry(p) for p in path] if batch else [_geometry(path)]
     if batch and not paths:
@@ -621,70 +620,144 @@ def retime(
         raise NotImplementedError(f"unsupported backend {backend}")
     if parametrizer not in ("const_accel", "spline"):
         raise NotImplementedError(f"unsupported parametrizer {parametrizer}")
+    margin = validate_margin(safety_margin, mu)
+    constraints = tuple(constraints)
+
+    def invalid(error):
+        result = RetimeResult(
+            RetimeStatus.InvalidInput,
+            None,
+            None,
+            Diagnostics(mu, backend, message=str(error), safety_margin=margin),
+        )
+        return [result for _ in paths] if batch else result
+
     try:
-        constraints = tuple(constraints)
-        if (
-            not constraints
-            or not np.isfinite([mu, v_start, v_end]).all()
-            or min(mu, v_start, v_end) < 0
-        ):
-            raise ValueError(
-                "expected paths, constraints and finite nonnegative speeds and mu"
+        start, end = parse_speed(v_start), parse_speed(v_end)
+    except ValueError as error:
+        return invalid(error)
+    if mu > 0 and not (start.is_point and end.is_point):
+        raise ValueError("interval/free endpoint speeds require mu=0")
+
+    if certify is not None:
+        from .validation import _physical_constraints, verify_between_nodes
+
+        if certify not in ("sample", "enclose") or parametrizer != "const_accel":
+            raise ValueError("expected sample or enclose with constant acceleration")
+        _physical_constraints(constraints)
+
+    try:
+        result = _solve(
+            paths,
+            batch,
+            constraints,
+            gridpoints,
+            start,
+            end,
+            parametrizer,
+            mu,
+            backend,
+            return_data,
+            margin,
+        )
+    except MarginError:
+        raise
+    except (ValueError, OverflowError, FloatingPointError) as error:
+        return invalid(error)
+
+    if certify is not None:
+        verification = constraints
+        if margin:
+            from copy import copy
+            from .toppra.constraint import JointVelocityConstraintVarying
+
+            verification = tuple(
+                copy(c) if type(c) is JointVelocityConstraintVarying else c
+                for c in constraints
             )
-        if any(v > 0 and float(v) ** 2 == 0 for v in (v_start, v_end)):
-            raise ValueError("squared endpoint speed underflow")
-        grid = _grid(paths[0], gridpoints)
-        for other in paths[1:]:
-            _grid(other, grid)
-        _validate_constraints(constraints)
-        if batch and mu:
-            raise NotImplementedError("use a single path for positive mu")
-        if any(map(_is_conic, constraints)):
-            results = [
-                _conic(
-                    p,
-                    constraints,
-                    grid,
-                    float(v_start),
-                    float(v_end),
-                    mu,
-                    backend,
-                    parametrizer,
-                    return_data,
-                )
-                for p in paths
-            ]
-            return results if batch else results[0]
-        if mu == 0:
-            results = _exact(
-                paths,
+
+        def checked(r):
+            if r.trajectory is None:
+                return r
+            report = verify_between_nodes(
+                r.trajectory.path, r.trajectory, verification, method=certify
+            )
+            return replace(r, diagnostics=replace(r.diagnostics, internode=report))
+
+        return (
+            [checked(r) for r in result]
+            if isinstance(result, list)
+            else checked(result)
+        )
+
+    return result
+
+
+def _solve(
+    paths,
+    batch,
+    constraints,
+    gridpoints,
+    start,
+    end,
+    parametrizer,
+    mu,
+    backend,
+    return_data,
+    margin,
+):
+    from .toppra.parametrizer import _tracing
+    from .toppra.constraint.constraint import _validate_constraints, _is_conic
+
+    if not constraints or not np.isfinite(mu) or mu < 0:
+        raise ValueError("expected constraints and finite nonnegative mu")
+    if margin:
+        constraints = tighten(constraints, margin)
+    grid = _grid(paths[0], gridpoints)
+    for other in paths[1:]:
+        _grid(other, grid)
+    _validate_constraints(constraints)
+    if batch and mu:
+        raise NotImplementedError("use a single path for positive mu")
+    if any(map(_is_conic, constraints)):
+        results = [
+            _conic(
+                p,
                 constraints,
                 grid,
-                float(v_start),
-                float(v_end),
+                start,
+                end,
+                mu,
                 backend,
                 parametrizer,
                 return_data,
             )
-            return results if batch else results[0]
-        s, packed, valid, message, raw = _smooth(
-            paths[0], constraints, grid, v_start, v_end, mu, backend
+            for p in paths
+        ]
+        return results if batch else results[0]
+    if mu == 0:
+        results = _exact(
+            paths,
+            constraints,
+            grid,
+            start,
+            end,
+            backend,
+            parametrizer,
+            return_data,
+            margin,
         )
-        diagnostics = Diagnostics(mu, backend, message=message, converged=valid)
-        data = raw if return_data else None
-        if not _tracing(valid) and not bool(valid):
-            status = (
-                RetimeStatus.Infeasible
-                if message in ("Infeasible", "Phase(Infeasible)")
-                else RetimeStatus.SolverFailure
-            )
-            return RetimeResult(status, None, None, diagnostics, data)
-        return _result(paths[0], s, packed, parametrizer, diagnostics, data)
-    except (ValueError, OverflowError, FloatingPointError) as error:
-        invalid = RetimeResult(
-            RetimeStatus.InvalidInput,
-            None,
-            None,
-            Diagnostics(mu, backend, message=str(error)),
+        return results if batch else results[0]
+    s, packed, valid, message, raw = _smooth(
+        paths[0], constraints, grid, start.lo, end.lo, mu, backend
+    )
+    diagnostics = Diagnostics(mu, backend, message=message, converged=valid)
+    data = raw if return_data else None
+    if not _tracing(valid) and not bool(valid):
+        status = (
+            RetimeStatus.Infeasible
+            if message in ("Infeasible", "Phase(Infeasible)")
+            else RetimeStatus.SolverFailure
         )
-        return [invalid for _ in paths] if batch else invalid
+        return RetimeResult(status, None, None, diagnostics, data)
+    return _result(paths[0], s, packed, parametrizer, diagnostics, data)
