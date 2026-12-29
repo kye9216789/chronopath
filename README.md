@@ -93,6 +93,11 @@ python -c "import toppra; assert toppra.__chronopath_compat__"
 
 ## Quickstart
 
+Use `chronopath.__version__` to record the installed release.
+`chronopath.retime` stays callable even after a dotted import. It also exposes
+`retime`, `Profile`, `RetimeResult`, `RetimeStatus` and `Diagnostics`. For the
+full module, use `from chronopath import retime_module as rt`.
+
 ### Retime a two-joint spline
 
 The path coordinate runs from 0 to 1. For revolute joints use radians, rad/s
@@ -113,6 +118,18 @@ if result.trajectory is None:
     raise RuntimeError(result.diagnostics)
 print(result.profile.T, result.trajectory(result.profile.T / 2))
 ```
+
+`v_start` and `v_end` are path speeds (ds/dt), each defaulting to zero.
+For example, `cp.retime(path, limits, v_start=0.2, v_end=(0., 0.5))` starts
+at a measured speed and lets the solver choose a finish up to 0.5.
+Use `(lo, None)` for no upper bound or `"free"` for `(0., None)`.
+All constraints still apply. Only exact retiming (`mu=0`) accepts nonpoint
+intervals. Positive `mu` and `TOPPRAsd` require point speeds.
+
+For exact solves, `safety_margin=m` with `0 <= m < 1` scales both sides of
+joint velocity (including varying) and acceleration limits by `1 - m`.
+A nonzero margin requires unmodified limits containing zero. Certification
+checks the original limits. Headroom alone gives no inter-node guarantee.
 
 With the drop-in wheel you can replace the `ta` import above with
 `import toppra as ta`. Omit the solver name or select `"chronopath"`.
@@ -156,6 +173,17 @@ When a solver rounds squared speeds and accelerations independently, the
 verifier checks that their rounding intervals admit a common profile with
 the given endpoints. Use `cp.refine_grid` for polynomial joint limits and
 check its time-gap budget separately from physical feasibility.
+
+For canonical `LinearConstraint` and `ConicConstraint` rows, supply
+`continuous_params(path, s)` on custom constraints to evaluate the original
+unpaired fields at arbitrary points (seven linear fields or six conic fields).
+For enclosure of varying fields, `continuous_bounds(path, a, b)` must give
+an outward (lower, upper) pair per field over the entire interval, without
+the node axis, and `None` for absent fields. Constant linear rows need no
+callback. For `JointVelocityConstraintVarying(vlim_func, vlim_interval=bounds)`,
+`bounds(a, b)` returns two `(dof, 2)` arrays L and U enclosing both columns
+of the limits, including jumps. The caller guarantees these bounds. Point
+samples alone cannot prove a varying limit safe.
 
 For SciPy `PPoly` and native `PiecewisePolynomialPath`, verification compares
 one-sided positions exactly at every crossed knot, including knots inside a
@@ -261,6 +289,54 @@ time, (dp, dw) = jax.jit(jax.value_and_grad(loss, (0, 1)))(p, w)
 assert jnp.isfinite(time) & jnp.isfinite(dp).all()
 p = p.at[:, 1:-1].add(-.005 * dp[:, 1:-1])
 ```
+
+### Cache a fixed grid for training
+
+[Run the complete example](examples/cached_training.py) with
+`python examples/cached_training.py`. This FP64 cubic uses 29 nodes, six
+joints and fixed stops. Each stage packs six acceleration rows at the left
+node followed by six at the right. The loop builds fresh coefficients for
+one immutable `Problem` and makes zero calls to `compile_constraints`.
+
+```python
+import numpy as np
+import torch
+import chronopath as cp
+import chronopath.torch as ct
+from chronopath.nurbs import DynamicNurbsPath
+
+device = "cuda" if torch.cuda.is_available() and cp.has_cuda() else "cpu"
+ctrl = torch.nn.Parameter(
+    torch.linspace(.05, .85, 24, device=device, dtype=torch.float64).reshape(4, 6)
+)
+knots = ctrl.new_tensor([0.] * 4 + [1.] * 4)
+path = DynamicNurbsPath(knots, 3, ctrl)
+optimizer = torch.optim.SGD([ctrl], lr=1e-4)
+nodes = tuple(np.linspace(0., 1., 29))
+grid = ctrl.new_tensor(nodes)
+kinds = ("stop",) + ("free",) * 27 + ("stop",)
+rows = tuple((i, right) for i in range(28) for right in (False, True) for _ in range(6))
+spec = cp.Problem(nodes, kinds, rows, mu=.004, backend=device)
+
+for _ in range(50):
+    optimizer.zero_grad(set_to_none=True)
+    _, a, b = path.jets(grid, 2)
+    limits = torch.stack((a, b, torch.full_like(a, -2.), torch.full_like(a, 2.)), -1)
+    p = torch.cat((limits[:-1], limits[1:]), 1).reshape(-1)
+    y, ok = ct.solve_with_status(spec, p)
+    loss = torch.where(ok, y[..., -1], 0.).sum()
+    loss.backward()
+    if ok.item():
+        optimizer.step()
+```
+
+`DynamicNurbsPath` holds the leaf `ctrl` by reference. SGD updates it in place,
+so recompute the jets and autograd graph each step. Rebuild the path too if
+controls are derived tensors. This demo moves every control. Fix the task
+endpoints in real training. Mask failed lanes before nonlinear loss operations
+so their cotangent is zero. The single-lane `ok.item()` synchronizes on CUDA.
+Use `resident.solve` for extra batch axes or terminal masks. In JAX, enable
+x64 and close over `spec` inside a `jax.jit` function.
 
 ### Differentiate a moving sample time
 

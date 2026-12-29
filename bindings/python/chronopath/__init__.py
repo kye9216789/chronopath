@@ -1,4 +1,5 @@
 """Host arrays for fixed-grid ChronoPath."""
+import importlib.metadata
 from dataclasses import dataclass
 from numbers import Real
 import numpy as np
@@ -14,6 +15,34 @@ from .validation import (
     verify_between_nodes as verify_between_nodes,
     refine_grid as refine_grid,
 )
+
+
+def _package_version():
+    try:
+        return importlib.metadata.version("chronopath")
+    except importlib.metadata.PackageNotFoundError:
+        import tomllib
+        from pathlib import Path
+
+        try:
+            with (Path(__file__).resolve().parents[2] / "pyproject.toml").open("rb") as f:
+                project = tomllib.load(f).get("project")
+        except (OSError, ValueError):
+            return "0+unknown"
+        if isinstance(project, dict) and project.get("name") == "chronopath":
+            version = project.get("version")
+            if isinstance(version, str) and version.strip():
+                return version
+        return "0+unknown"
+
+
+__version__ = _package_version()
+retime_module = importlib.import_module(".retime", __name__)
+retime.retime = retime
+retime.Profile = retime_module.Profile
+retime.RetimeResult = RetimeResult
+retime.RetimeStatus = RetimeStatus
+retime.Diagnostics = retime_module.Diagnostics
 
 has_metal = _native.has_metal
 stats = _native.stats
