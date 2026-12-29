@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import NamedTuple
 from enum import Enum
 import numpy as np
@@ -22,6 +23,19 @@ class JerkConstraint:
     j_lim: object
 
 
+@lru_cache(maxsize=64)
+def _validated_grid(data):
+    grid = np.frombuffer(data, dtype=float)
+    if (
+        grid.size < 3
+        or grid[0] != 0
+        or grid[-1] != 1
+        or not np.all(np.diff(grid) > 0)
+    ):
+        raise ValueError("expected strictly increasing grid from 0 to 1")
+    return tuple(grid.tolist())
+
+
 @dataclass(frozen=True)
 class Spec:
     gridpoints: tuple
@@ -36,15 +50,9 @@ class Spec:
 
     def __post_init__(self):
         grid = np.asarray(self.gridpoints, float)
-        if (
-            grid.ndim != 1
-            or grid.size < 3
-            or grid[0] != 0
-            or grid[-1] != 1
-            or not np.all(np.diff(grid) > 0)
-        ):
+        if grid.ndim != 1:
             raise ValueError("expected strictly increasing grid from 0 to 1")
-        object.__setattr__(self, "gridpoints", tuple(grid.tolist()))
+        object.__setattr__(self, "gridpoints", _validated_grid(grid.tobytes()))
         object.__setattr__(self, "stops", tuple(self.stops))
         if (
             any(
@@ -271,10 +279,19 @@ def _tensor_path(
 
     def array(a):
         if torch:
+            if ref.is_cuda and isinstance(a, (int, float)):
+                return xp.full((), a, device=ref.device, dtype=ref.dtype)
             return xp.as_tensor(a, device=ref.device, dtype=ref.dtype)
         return xp.asarray(a, dtype=ref.dtype)
 
-    grid = array(gridpoints)
+    d = ref.shape[-1] if rational or ref.ndim > 2 else 1
+    spec = Spec(gridpoints, d, stops, model, mu, fraction, backend)
+    if torch and ref.is_cuda:
+        from ._jerk_torch import _path_grid
+
+        grid = _path_grid(spec.gridpoints, ref.device, ref.dtype)
+    else:
+        grid = array(gridpoints)
     if rational:
         k = path.knots[path.degree + 1 : -path.degree - 1]
         gap = path.degree - 2
@@ -302,7 +319,6 @@ def _tensor_path(
         jets = tuple(a[..., None] for a in jets)
     shape = jets[0].shape
     batch = shape[:-2]
-    spec = Spec(gridpoints, shape[-1], stops, model, mu, fraction, backend)
     limits = [
         xp.broadcast_to(array(a), batch + (spec.d,))
         for a in (constraint.v_lim, constraint.a_lim, constraint.j_lim)

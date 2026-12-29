@@ -57,6 +57,16 @@ def test_transforms(dtype):
         )
 
 
+def test_reverse_over_forward():
+    spec, host = data(device)
+    p = torch.tensor(host[:1], device=device, requires_grad=True)
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(p, torch.ones_like(p))
+        dy = torch.autograd.forward_ad.unpack_dual(jerk.solve(spec, dual).values).tangent
+    with pytest.raises(NotImplementedError, match="first-order"):
+        torch.autograd.grad(dy.sum() + p.sum(), p)
+
+
 def test_product_errors():
     spec, host = data(device)
     p = torch.tensor(host, device=device, requires_grad=True)
@@ -120,3 +130,48 @@ if device == "cuda":
                 assert not torch.equal(old, out)
                 torch.testing.assert_close(out, ref)
         assert _native.jerk_counts()[0] == before[0]
+
+    @pytest.fixture
+    def deterministic_reductions():
+        previous = torch.get_deterministic_debug_mode()
+        torch.use_deterministic_algorithms(True)
+        try:
+            yield
+        finally:
+            torch.set_deterministic_debug_mode(previous)
+
+    def test_nurbs_graph_replay(deterministic_reductions):
+        stream = torch.cuda.Stream()
+        grid = np.linspace(0, 1, 13)
+        with torch.cuda.stream(stream):
+            c = torch.tensor(
+                [[0.0], [0.2], [0.7], [1.0]],
+                dtype=torch.float64,
+                device=device,
+                requires_grad=True,
+            )
+            k = torch.tensor([0.0] * 4 + [1.0] * 4, dtype=c.dtype, device=device)
+            w = torch.ones(2, dtype=c.dtype, device=device)
+
+            def run():
+                r = jerk.retime_jerk(
+                    DynamicNurbsPath(k, 3, c),
+                    jerk.JerkConstraint(2.0, 3.0, 20.0),
+                    gridpoints=grid,
+                    backend=device,
+                )
+                loss = w[0] * r.duration + w[1] * r.sample.sum()
+                return r.duration, r.sample, torch.autograd.grad(loss, c)[0]
+
+            first = run()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                saved = run()
+            with torch.no_grad():
+                c[1].add_(0.04)
+                w[0].mul_(2)
+                w[1].neg_()
+            graph.replay()
+            for old, out, ref in zip(first, saved, run()):
+                assert not torch.equal(old, out)
+                torch.testing.assert_close(out, ref, rtol=0, atol=0)

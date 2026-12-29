@@ -430,6 +430,9 @@ duration = jax.jit(lambda row: jerk.solve(spec, row).duration)
 print(jax.grad(duration)(p)[:3])
 ```
 
+PyTorch supports `torch.autograd.grad`, `torch.autograd.forward_ad` and
+`torch.vmap` of the solve. `torch.func.grad` and `torch.func.jvp` are unsupported.
+
 Torch and JAX support first derivatives on CPU and CUDA. Enable JAX x64
 even for FP32 I/O. Solves use FP64 internally. Warm the Torch layout before
 CUDA Graph capture. Tensor status codes 0–4 mean Ok, InvalidInput,

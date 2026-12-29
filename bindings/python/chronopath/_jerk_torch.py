@@ -5,19 +5,47 @@ from .jerk import _CPU
 
 
 @lru_cache(maxsize=64)
+def _grid(points, device, dtype):
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("warm up jerk CUDA before capture")
+    return torch.tensor(points, dtype=dtype, device=device)
+
+
+@lru_cache(maxsize=64)
 def _layout(spec, device):
     from . import has_cuda
 
     if torch.cuda.is_current_stream_capturing() or not has_cuda():
         raise RuntimeError("warm up jerk CUDA before capture")
-    return torch.tensor(
-        spec.gridpoints, dtype=torch.float64, device=device
-    ), torch.tensor(spec.fixed, dtype=torch.int32, device=device)
+    return _grid(spec.gridpoints, device, torch.float64), torch.tensor(
+        spec.fixed, dtype=torch.int32, device=device
+    )
+
+
+def _retain(*items):
+    from . import _cuda
+
+    stream = torch.cuda.current_stream()
+    for item in items:
+        item.record_stream(stream)
+    capture = _native.cuda_capture_info()
+    if capture is not None:
+        graph = _cuda._active_graphs.get(capture)
+        for item in items:
+            if graph is None:
+                _cuda._unmanaged_layouts[item.data_ptr()] = item
+            else:
+                graph.retain_object(item, synchronize_before_release=True)
+
+
+def _path_grid(points, device, dtype):
+    with torch.cuda.device(device):
+        grid = _grid(points, device, dtype)
+        _retain(grid)
+        return grid
 
 
 def _launch(spec, mode, seed, *saved):
-    from . import _cuda
-
     with torch.cuda.device(seed.device):
         seed = seed.detach().contiguous().reshape(-1, seed.shape[-1])
         b = len(seed)
@@ -32,8 +60,7 @@ def _launch(spec, mode, seed, *saved):
             args = [seed, *saved, y, code, empty(1), scratch]
         else:
             grid, fixed = _layout(spec, seed.device)
-            for item in (grid, fixed):
-                item.record_stream(torch.cuda.current_stream())
+            _retain(grid, fixed)
             state = empty(spec.p + 7 * spec.n + 1)
             diag = empty(16)
             args = [seed, grid, fixed, y, state, code, diag, scratch]
@@ -46,14 +73,6 @@ def _launch(spec, mode, seed, *saved):
             if code.any().item():
                 raise ValueError("invalid jerk product or unavailable sensitivities")
             return y
-        capture = _native.cuda_capture_info()
-        if capture is not None:
-            graph = _cuda._active_graphs.get(capture)
-            for item in (grid, fixed):
-                if graph is None:
-                    _cuda._unmanaged_layouts[item.data_ptr()] = item
-                else:
-                    graph.retain_object(item, synchronize_before_release=True)
         return y, state, code, diag
 
 
@@ -61,7 +80,7 @@ def _product(ctx, seed, mode):
     if (torch.is_grad_enabled() and mode == 2) or (mode == 1 and seed.requires_grad):
         raise NotImplementedError("jerk supports first-order differentiation only")
     if ctx.spec.backend == "cuda":
-        return _launch(ctx.spec, mode, seed, *ctx.saved_tensors)
+        return _launch(ctx.spec, mode, seed, *ctx.saved_tensors[-2:])
     out = ctx.batch.product(
         "jvp" if mode == 1 else "vjp", seed.detach().double().numpy()
     )
@@ -69,6 +88,16 @@ def _product(ctx, seed, mode):
     if not result.isfinite().all():
         raise ValueError("jerk product overflow")
     return result
+
+
+class _FirstOrder(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, result, primal, tangent):
+        return result.detach()
+
+    @staticmethod
+    def backward(ctx, grad):
+        raise NotImplementedError("jerk supports first-order differentiation only")
 
 
 class _Solve(torch.autograd.Function):
@@ -95,7 +124,7 @@ class _Solve(torch.autograd.Function):
             ctx.batch = state.batch
         ctx.mark_non_differentiable(state, status, diag)
         ctx.save_for_backward(state, status)
-        ctx.save_for_forward(state, status)
+        ctx.save_for_forward(inputs[0], state, status)
         ctx.set_materialize_grads(False)
 
     @staticmethod
@@ -104,7 +133,11 @@ class _Solve(torch.autograd.Function):
 
     @staticmethod
     def jvp(ctx, v, unused):
-        return _product(ctx, v, 1), None, None, None
+        primal = ctx.saved_tensors[0]
+        result = _product(ctx, v, 1)
+        if torch.is_grad_enabled() and (primal.requires_grad or v.requires_grad):
+            result = _FirstOrder.apply(result, primal, v)
+        return result, None, None, None
 
     @staticmethod
     def vmap(info, dims, params, spec):
