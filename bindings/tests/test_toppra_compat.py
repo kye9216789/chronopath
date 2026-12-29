@@ -53,7 +53,7 @@ def test_duration_interval_status(monkeypatch, count, status):
     solver = TOPPRAsd([VEL, ACC], PATH, GRID)
     solver.set_desired_duration(3)
     expected = solver.compute_controllable_sets(0, 0)
-    raw = dict(status=status, unresolved_predicates=count, controllable=expected)
+    raw = {"status": status, "unresolved_predicates": count, "controllable": expected}
     monkeypatch.setattr(algorithm, "_reach", lambda *args: (raw,))
     assert solver.compute_trajectory().duration == pytest.approx(3)
     data = solver.problem_data
@@ -86,7 +86,7 @@ def test_duration_requires_valid_controllable_sets(monkeypatch, bad, status):
     solver.set_desired_duration(3)
     bounds = solver.compute_controllable_sets(0, 0).tolist()
     bounds[1] = bad
-    raw = dict(status=status, unresolved_predicates=1, controllable=bounds)
+    raw = {"status": status, "unresolved_predicates": 1, "controllable": bounds}
     monkeypatch.setattr(algorithm, "_reach", lambda *args: (raw,))
     assert solver.compute_parameterization(0, 0, True) == (None,) * 4
     assert (
@@ -128,7 +128,7 @@ def test_nonuniform_duration(backend, mode, start, end, cubic, target):
     solver.set_desired_duration(target)
     curve = solver.compute_trajectory(start, end)
     data = solver.problem_data
-    if cubic and backend == "cpu" and (start or target < 1):
+    if cubic and backend == "cpu" and not start and target < 1:
         assert data.duration_status == data.diagnostics.status == "UnresolvedPredicate"
         assert data.controllable_status is None
         assert data.return_code == ta.ParameterizationReturnCode.ErrForwardPassFail
@@ -137,7 +137,7 @@ def test_nonuniform_duration(backend, mode, start, end, cubic, target):
     assert isinstance(curve, mode)
     assert data.return_code == ta.ParameterizationReturnCode.Ok
     assert data.controllable_status == data.diagnostics.status == "Ok"
-    if cubic and backend == "cpu":
+    if cubic and backend == "cpu" and not start:
         assert data.duration_status == "UnresolvedPredicate"
         assert data.stopped_profile_status == "Ok"
     u, sd, _, k = solver.compute_parameterization(start, end, True)
@@ -1003,3 +1003,127 @@ def test_parabolic_terminal_projection(backend):
             [TerminalRows([row]), *constraints], PATH, GRID, backend=backend
         )
         np.testing.assert_array_equal(solver.compute_feasible_sets()[-1], [0, upper])
+
+
+def _quadratic_duration_solver(coefficients, n, backend="cpu"):
+    path = ta.PolynomialPath([[0, 1], coefficients])
+    limits = [
+        c.JointVelocityConstraint([1, 1]),
+        c.JointAccelerationConstraint([2, 2], c.DiscretizationType.Interpolation),
+    ]
+    return TOPPRAsd(limits, path, np.linspace(0, 1, n + 1), backend=backend)
+
+
+@pytest.mark.parametrize("n", [4, 16, 64])
+@pytest.mark.parametrize("speed,target", [(0.5, 1.5), (0, 0.8)])
+def test_reversing_joint_duration(n, speed, target):
+    solver = _quadratic_duration_solver([0.125 * 0.375**2, -0.25 * 0.375, 0.125], n)
+    solver.set_desired_duration(target)
+    curve = solver.compute_trajectory(speed, speed)
+    assert curve.duration == pytest.approx(1.5, abs=1e-12)
+    np.testing.assert_allclose(solver.problem_data.sd_vec[[0, -1]], speed)
+    data = solver.problem_data
+    assert data.sd_vec.max() <= 1 + 1e-12
+    assert np.abs(data.sdd_vec).max() <= 2 + 1e-12
+    for side in (slice(None, -1), slice(1, None)):
+        dq = 0.25 * (solver.gridpoints[side] - 0.375)
+        assert (
+            np.abs(dq * data.sdd_vec + 0.25 * data.sd_vec[side] ** 2).max() <= 2 + 1e-12
+        )
+
+
+@pytest.mark.parametrize("backend", ["cpu", "cuda64"] if cp.has_cuda() else ["cpu"])
+@pytest.mark.parametrize(
+    "start,end,target,expected",
+    [
+        (0, 0, 1.2, 1.5),
+        (0.2, 0, 2.1153330622992534, 2.1153330622992534),
+        (0.2, 0.2, 1.980666124598506, 1.980666124598506),
+    ],
+)
+def test_arch_duration(backend, start, end, target, expected):
+    solver = _quadratic_duration_solver([0, 0.8, -0.8], 32, backend)
+    solver.set_desired_duration(target)
+    assert solver.compute_trajectory(start, end).duration == pytest.approx(
+        expected, abs=1e-12
+    )
+    np.testing.assert_allclose(solver.problem_data.sd_vec[[0, -1]], [start, end])
+
+
+def test_random_stopped_duration():
+    pytest.importorskip("scipy.interpolate")
+    rng = np.random.default_rng(99)
+    grid = np.linspace(0, 1, 33)
+    limits = [
+        c.JointVelocityConstraint([1.2, 1.5, 0.9, 1.8]),
+        c.JointAccelerationConstraint(
+            [2.4, 3, 1.8, 3.6], c.DiscretizationType.Interpolation
+        ),
+    ]
+    for _ in range(50):
+        points = rng.normal(0, 0.2, (5, 4)).cumsum(axis=0)
+        path = ta.SplineInterpolator(np.linspace(0, 1, 5), points)
+        target = cp.retime(path, limits, gridpoints=grid, return_data=True).data[
+            "seconds"
+        ]
+        solver = TOPPRAsd(limits, path, grid)
+        solver.set_desired_duration(target)
+        assert solver.compute_trajectory().duration == pytest.approx(target, abs=1e-12)
+        assert solver.problem_data.stopped_profile_status == "Ok"
+
+
+def test_conflicting_extrema_duration():
+    coupled = c.LinearConstraint([0.5], [2], [0], [[1]], [1.25], xbound=[0, 1])
+    solver = TOPPRAsd([coupled], PATH, GRID[::2])
+    solver.set_desired_duration(0.5)
+    assert solver.compute_trajectory(0.2, 0) is None
+    assert solver.problem_data.duration_status == "UnresolvedPredicate"
+    assert (
+        solver.problem_data.return_code
+        == ta.ParameterizationReturnCode.ErrForwardPassFail
+    )
+
+
+def test_stopped_rows():
+    from chronopath.toppra.algorithm._duration import _satisfies, solve_stopped_profile
+
+    grid = np.array([0, 0.5, 1])
+    rows = np.tile([[(0.0, 1, 0, 1), (1, 0, -1, 1)]], (3, 1, 1))
+    rows[-1] = [(1, 0, 1, 2), (-1, 0, -3, -2)]
+    result = solve_stopped_profile(grid, rows, 2, "cpu", None)
+    assert result.seconds == pytest.approx(2)
+    rows[-1][-1] = (-1, 0, -4, -3)
+    assert not _satisfies(rows, result)
+    assert solve_stopped_profile(grid, rows, 2, "cpu", None) is None
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("x", -1e-15),
+        ("x", np.nan),
+        ("u", np.inf),
+        ("spans", 0),
+        ("spans", np.inf),
+    ],
+)
+def test_stopped_rows_invalid_profile(field, value):
+    from chronopath.toppra.algorithm._duration import _satisfies
+
+    grid = np.array([0, 0.5, 1])
+    rows = [[], [(0, 1, 0, 1)], []]
+    result = solve_duration(grid, rows, 2)
+    assert _satisfies(rows, result)
+    getattr(result, field)[0] = value
+    assert not _satisfies(rows, result)
+
+
+def test_stopped_rows_tolerance():
+    from chronopath.toppra.algorithm._duration import _satisfies
+
+    grid = np.array([0, 0.5, 1])
+    result = solve_duration(grid, [[], [(0, 1, 0, 1)], []], 2)
+    rows = [[(1, 0, 0, 1 - 5e-10)], [], []]
+    assert _satisfies(rows, result)
+    rows[0][0] = (1, 0, 0, 1 - 2e-9)
+    assert not _satisfies(rows, result)

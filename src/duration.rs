@@ -292,13 +292,6 @@ pub fn solve_duration(
     {
         return r;
     }
-    if g.stages
-        .iter()
-        .zip(h)
-        .any(|(rows, &span)| rows.iter().any(|r| r.a != 0. && span * r.b / r.a > 1.))
-    {
-        return r;
-    }
     let fast = extreme_controls(g, &r.fast, true);
     let slow = extreme_controls(g, &r.slow, false);
     if !feasible(g, &r.fast, &fast)
