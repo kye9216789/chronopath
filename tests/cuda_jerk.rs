@@ -65,7 +65,7 @@ impl Device {
     }
     fn put<T>(&mut self, x: &[T]) -> *mut T {
         let p = self.alloc(x.len());
-        upload(p, x);
+        self.upload(p, x);
         p
     }
     fn sync(&self) {
@@ -75,26 +75,30 @@ impl Device {
             self.stream
         );
     }
-}
-fn upload<T>(p: *mut T, x: &[T]) {
-    driver!(
-        "cuMemcpyHtoD_v2",
-        extern "C" fn(Ptr, *const c_void, usize) -> i32,
-        p.cast(),
-        x.as_ptr().cast(),
-        size_of_val(x)
-    );
-}
-fn get<T: Default + Copy>(p: *const T, n: usize) -> Vec<T> {
-    let mut v = vec![T::default(); n];
-    driver!(
-        "cuMemcpyDtoH_v2",
-        extern "C" fn(Ptr, *const c_void, usize) -> i32,
-        v.as_mut_ptr().cast(),
-        p.cast(),
-        n * size_of::<T>()
-    );
-    v
+    fn upload<T>(&self, p: *mut T, x: &[T]) {
+        driver!(
+            "cuMemcpyHtoDAsync_v2",
+            extern "C" fn(Ptr, *const c_void, usize, Ptr) -> i32,
+            p.cast(),
+            x.as_ptr().cast(),
+            size_of_val(x),
+            self.stream
+        );
+        self.sync();
+    }
+    fn get<T: Default + Copy>(&self, p: *const T, n: usize) -> Vec<T> {
+        let mut v = vec![T::default(); n];
+        driver!(
+            "cuMemcpyDtoHAsync_v2",
+            extern "C" fn(Ptr, *const c_void, usize, Ptr) -> i32,
+            v.as_mut_ptr().cast(),
+            p.cast(),
+            n * size_of::<T>(),
+            self.stream
+        );
+        self.sync();
+        v
+    }
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -169,13 +173,14 @@ impl<T: Copy + Default> Run<T> {
         unsafe { self.dev.gpu.forward(self.c, self.f).unwrap() }
     }
     fn status(&self) -> Vec<i32> {
-        get(self.f.status, self.b)
+        self.dev.get(self.f.status, self.b)
     }
     fn diag(&self) -> Vec<f64> {
-        get(self.f.diagnostics, self.b * 16)
+        self.dev.get(self.f.diagnostics, self.b * 16)
     }
     fn out(&self) -> Vec<T> {
-        get(self.f.output.cast(), self.b * self.c.output_len())
+        self.dev
+            .get(self.f.output.cast(), self.b * self.c.output_len())
     }
     fn product(&self, mode: JerkMode, x: &[T]) -> Vec<T> {
         assert_eq!(
@@ -187,12 +192,11 @@ impl<T: Copy + Default> Run<T> {
                     self.c.output_len()
                 }
         );
-        upload(self.g.seed.cast_mut().cast(), x);
+        self.dev.upload(self.g.seed.cast_mut().cast(), x);
         unsafe {
             self.dev.gpu.products(self.c, self.g, mode).unwrap();
         }
-        self.dev.sync();
-        get(
+        self.dev.get(
             self.g.output.cast(),
             match mode {
                 JerkMode::Jvp => self.b * self.c.output_len(),
@@ -202,7 +206,7 @@ impl<T: Copy + Default> Run<T> {
         )
     }
     fn errors(&self) -> Vec<i32> {
-        get(self.g.errors, self.b)
+        self.dev.get(self.g.errors, self.b)
     }
 }
 const MODELS: [Model; 3] = [Model::A, Model::B, Model::CThenB];
@@ -366,7 +370,7 @@ fn differential() {
             ..Default::default()
         };
         let r = compare(&s, 3, &[6], o, &p);
-        upload(r.input, &vec![f64::NAN; p.len()]);
+        r.dev.upload(r.input, &vec![f64::NAN; p.len()]);
         for seed in 103..109 {
             let d = draw(p.len(), seed);
             let w = draw(r.c.output_len(), 2 * seed);
@@ -393,6 +397,94 @@ fn differential() {
         }
     }
 }
+#[test]
+fn fifth_condition_iteration() {
+    let p: [f64; 56] = [
+        2.0,
+        83.25449821247456,
+        1493.1747746439107,
+        0.0,
+        0.0,
+        0.9128055024391288,
+        0.8116948412204067,
+        0.4906949494849461,
+        1.0673064012696438,
+        0.7331346460860765,
+        1.0369474451874887,
+        0.4726992448894023,
+        1.0874601714630114,
+        0.8015486175455527,
+        0.6335307454705988,
+        0.5016263854807769,
+        0.4366896761799589,
+        1.0517184319053499,
+        0.35299172576974536,
+        0.7156177289196894,
+        0.3199218390797207,
+        0.320473269951397,
+        -4.254464620729415,
+        1.850659628762389,
+        6.532730114280963,
+        0.4464183484274876,
+        3.6523061481203505,
+        -4.415764898142287,
+        7.445628742966967,
+        2.8201670441234787,
+        3.113762058300142,
+        5.721303520975958,
+        -7.77764621044277,
+        0.8764146530287478,
+        -2.7275107525550792,
+        -4.678024070880943,
+        5.903576863555346,
+        1.259526597806918,
+        -7.6839315182790155,
+        -83.70079217257506,
+        -32.11275982932541,
+        23.130363324297463,
+        137.37957800585934,
+        74.77199694519487,
+        -67.58124721403689,
+        -83.64567755675523,
+        95.92056181740654,
+        18.76927109065265,
+        67.34583963950256,
+        111.33437521592407,
+        49.833321156389395,
+        107.47719354106003,
+        140.33772969357588,
+        -117.32535353786207,
+        121.65794327701475,
+        -128.77363658387586,
+    ];
+    let r = Run::new(&grid(17, 1.), 1, &[], Options::default(), &p);
+    assert_eq!(r.status(), [0]);
+    let diag = r.diag();
+    assert_eq!(diag[7], 1.6845249153907282e-15);
+    assert_eq!(diag[12], 12.599091625319014);
+    assert_eq!(diag[13], 6.52929401993426);
+}
+
+#[test]
+fn failed_forward_cleanup() {
+    let s = grid(3, 1.);
+    let r = Run::new(&s, 1, &[], Options::default(), &data(&s, 1, [0.; 2]));
+    assert_eq!(r.status(), [0]);
+    for (speed, expected) in [(-1., 2), (2., 3), (f64::MAX, 4)] {
+        let mut p = data(&s, 1, [speed, 0.]);
+        if speed == f64::MAX {
+            p[5] = 0.;
+        }
+        r.dev.upload(r.input, &p);
+        r.dev.upload(r.f.state, &[1.; 36]);
+        r.dev.upload(r.f.output.cast::<f64>(), &[1.; 8]);
+        r.launch();
+        assert_eq!(r.status(), [expected]);
+        assert_eq!(r.out(), [0.; 8]);
+        assert_eq!(r.dev.get(r.f.state, r.c.state_len()), [0.; 36]);
+    }
+}
+
 #[test]
 fn scalar() {
     let s = grid(3, 1.);
@@ -457,7 +549,7 @@ fn scalar() {
         &p,
     );
     assert!(r.diag()[5] > 0.);
-    let res = get(r.g.residual, 1)[0];
+    let res = r.dev.get(r.g.residual, 1)[0];
     println!("shifted backward {res:e}");
     assert!(res <= 128. * f64::EPSILON);
 }
@@ -623,7 +715,7 @@ fn timings() {
             }
             assert_eq!(r.status(), vec![0; b]);
             let seed = draw(p.len(), 103).repeat(b);
-            upload(r.g.seed.cast_mut().cast(), &seed);
+            r.dev.upload(r.g.seed.cast_mut().cast(), &seed);
             let mut times = [0.; 3];
             for (k, t) in times.iter_mut().enumerate() {
                 let launch = || {
@@ -688,6 +780,8 @@ fn precision_and_mask() {
     let x = p.iter().map(|&v| v as f32).collect::<Vec<_>>();
     let a = Run::new(&s, 1, &[], Options::default(), &x);
     assert_eq!(a.status(), [4]);
+    assert!(a.diag()[12] > 0.);
+    assert_eq!(a.dev.get(a.f.state, a.c.state_len()), [0.; 36]);
     assert_eq!(a.out(), [0.; 8]);
     assert_eq!(a.product(JerkMode::Jvp, &[f32::NAN; 14]), [0.; 8]);
     assert_eq!(a.errors(), [0]);

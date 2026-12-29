@@ -464,6 +464,7 @@ struct Work : Path {
             EACH(i, n) y[i] = i == idx ? (scaled ? 1 : scale[i]) : 0;
         }
         if (count > 1) {
+            __syncwarp();
             if (!threadIdx.x) {
                 int k = 0;
                 for (int i = 0; i < n; i++) {
@@ -855,6 +856,7 @@ extern "C" __global__ void jerk_forward(Layout c, Forward f, int) {
     int status = w.run(z);
     if (!status && !w.replay(out))
         status = Accuracy;
+    __syncwarp();
     if (status) {
         EACH(i, c.Y()) out[i] = 0;
         EACH(i, c.state()) state[i] = 0;
