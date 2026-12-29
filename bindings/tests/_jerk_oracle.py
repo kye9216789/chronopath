@@ -95,6 +95,13 @@ class JerkProblem:
             ]
         )
 
+    def continuous_samples(self, duration):
+        half = np.linspace(0, duration / 2, len(self.s) // 2 + 1)
+        times = np.r_[half, duration / 2 + half]
+        sides = np.full(len(times), "right")
+        sides[[len(half) - 1, -1]] = "left"
+        return zip(times, sides, strict=True)
+
     def parameters(self):
         return np.r_[
             self.v_lim,
@@ -158,6 +165,8 @@ class JerkSolution:
         return self.status is JerkStatus.Ok
 
     def outputs(self):
+        if self.x is None or self.u is None or self.j is None or self.sample is None:
+            raise ValueError("differentiable outputs require x, u, j and sample")
         return np.r_[self.duration, self.x, self.u, self.j.ravel(), self.sample]
 
 
@@ -755,9 +764,12 @@ class DenseSolver:
                     abs(v * v - w * w) > 2 * A
                     or (
                         p.mode == "continuous"
-                        and a == 0
-                        and w == 0
-                        and 2 * v * np.sqrt(2 * v / J) / 3 > 1
+                        and any(
+                            accel == 0
+                            and end == 0
+                            and 2 * start * np.sqrt(2 * start / J) / 3 > 1
+                            for start, accel, end in ((v, a, w), (w, b, v))
+                        )
                     )
                 ):
                     return JerkSolution(JerkStatus.Infeasible)

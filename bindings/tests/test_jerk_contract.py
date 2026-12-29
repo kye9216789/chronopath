@@ -196,6 +196,26 @@ def trajectory_state(traj, fraction):
     return clock(local), clock.deriv()(local)
 
 
+def check_continuous_outputs(p, result):
+    rows = (result.x, result.u, result.j)
+    if result.sensitivities is None and all(row is None for row in rows):
+        return
+    assert all(row is not None for row in rows), "incomplete continuous outputs"
+    traj = result.traj
+    states = []
+    for time, side in p.continuous_samples(result.duration):
+        i = np.searchsorted(traj.knots_t, time, side=side) - 1
+        clock = traj.local_seconds[i]
+        local = time - traj.knots_t[i]
+        states.append([clock.deriv(order)(local) for order in range(4)])
+    s, v, a, j = np.array(states).T
+    _, q, r, k = polynomial_jets(p.path, s)
+    physical = q * j[:, None] + 3 * r * (v * a)[:, None] + k * v[:, None] ** 3
+    for actual, expected in zip(rows, (v * v, a, physical), strict=True):
+        assert actual.shape == expected.shape
+        assert_allclose(actual, expected, atol=1e-10, rtol=1e-10)
+
+
 def check_solution(p, result, model):
     assert result.status is JerkStatus.Ok
     assert np.isfinite(result.duration) and result.duration > 0
@@ -210,15 +230,16 @@ def check_solution(p, result, model):
         verify_continuous_jerk(
             p.path, traj, p.v_lim, p.a_lim, p.j_lim, boundary=p.boundary
         )
+        check_continuous_outputs(p, result)
         s, _ = trajectory_state(traj, 0.37)
         expected = polynomial_jets(p.path, s, 0)[0]
         assert result.sample.shape == expected.shape
         assert_allclose(result.sample, expected, atol=1e-10, rtol=1e-10)
         if p.path == LINE and not any(p.boundary):
             optimum = s_curve(*p.limits[:, 0])[0].knots_t[-1]
-            assert optimum - 1e-6 <= result.duration <= (1 + MAX_LINE_GAP) * optimum, (
-                "duration gap"
-            )
+            assert (
+                optimum - 1e-6 <= result.duration <= (1 + MAX_LINE_GAP) * optimum
+            ), "duration gap"
         return
     assert not any(p.boundary[1::2]) and regular_joins(p.path)
     assert np.isfinite(result.outputs()).all()
@@ -256,22 +277,10 @@ def check_solution(p, result, model):
 def check_reference(p, result, model):
     check_solution(p, result, model)
     if model == "D":
+        assert result.x is not None
         times = result.traj.knots_t
         assert_allclose(times, [0, result.duration / 2, result.duration], rtol=1e-13)
-        local = np.linspace(0, result.duration / 2, len(p.s) // 2 + 1)
-        left, right = result.traj.local_seconds
-        s, v, a, j = [
-            np.r_[left.deriv(k)(local), right.deriv(k)(local)] for k in range(4)
-        ]
-        _, q, r, k = polynomial_jets(p.path, s)
-        physical = q * j[:, None] + 3 * r * (v * a)[:, None] + k * v[:, None] ** 3
-        for actual, expected in [
-            (result.x, v * v),
-            (result.u, a),
-            (result.j, physical),
-        ]:
-            assert actual.shape == expected.shape
-            assert_allclose(actual, expected, atol=1e-10, rtol=1e-10)
+        right = result.traj.local_seconds[1]
         z = np.array(
             [
                 result.duration,
@@ -372,10 +381,12 @@ def test_implicit(candidate, model, dof):
 def check_forward_vjp(solver, p, result):
     rng = np.random.default_rng(183)
     d = rng.normal(size=len(p.parameters()))
+    controls = len(d) - p.controls.size
+    boundary = d[controls - len(p.boundary) : controls]
     if p.mode == "sampled":
-        d[[4, 6]] = 0
+        boundary[1::2] = 0
     if not any(p.boundary):
-        d[3:7] = 0
+        boundary[:] = 0
     d /= np.linalg.norm(d)
     w = rng.normal(size=len(result.outputs()))
     w /= np.linalg.norm(w)
@@ -499,6 +510,7 @@ def test_multistart(n, power, dof, stop):
         ((1.8, 0, 0, 0), 1.0, 20.0),
         ((0, 0, 1.8, 0), 1.0, 20.0),
         ((1.0, 0, 0, 0), 3.0, 0.25),
+        ((0, 0, 1.0, 0), 3.0, 0.25),
     ],
 )
 def test_infeasible_mutant(candidate, boundary, A, J):
@@ -514,14 +526,14 @@ def test_infeasible_mutant(candidate, boundary, A, J):
         check_solution(p, valid, "D")
 
 
-def check_batch(solver: JerkSolver, problems, width):
+def check_batch(solver: JerkSolver, problems, width, model):
     serial = [solver.solve(p) for p in problems]
     lanes = solver.batch(problems)
     size = len(problems[0].parameters())
     rng = np.random.default_rng(103)
     weights = []
     expected = np.zeros(size)
-    for lane, ref in zip(lanes, serial, strict=True):
+    for p, lane, ref in zip(problems, lanes, serial, strict=True):
         assert lane.status is ref.status
         if not ref.feasible:
             assert lane.duration == 0 and lane.sensitivities is None
@@ -531,6 +543,7 @@ def check_batch(solver: JerkSolver, problems, width):
             )
             weights.append(None)
             continue
+        check_solution(p, lane, model)
         assert_allclose(
             lane.outputs(), ref.outputs(), atol=1e-11, rtol=1e-11, equal_nan=False
         )
@@ -542,8 +555,10 @@ def check_batch(solver: JerkSolver, problems, width):
         weights.append(rng.normal(size=len(ref.outputs())))
         expected += ref.sensitivities.vjp(weights[-1])
 
-    weights = np.array([np.full(width, np.nan) if w is None else w for w in weights])
-    check_gradient(solver.batch_reduce(problems, weights), expected)
+    masked = np.array([np.full(width, np.nan) if w is None else w for w in weights])
+    finite = np.array([rng.normal(size=width) if w is None else w for w in weights])
+    check_gradient(solver.batch_reduce(problems, masked), expected)
+    check_gradient(solver.batch_reduce(problems, finite), expected)
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -555,8 +570,29 @@ def test_batch(candidate, model):
     valid = solver.solve(p)
     assert valid.feasible and solver.solve(replace(p, j_lim=18.0)).feasible
     width = len(valid.outputs())
-    check_batch(solver, [p, bad, replace(p, j_lim=18.0)], width)
-    check_batch(solver, [bad, bad], width)
+    check_batch(solver, [p, bad, replace(p, j_lim=18.0)], width, model)
+    check_batch(solver, [bad, bad], width, model)
+
+
+def test_batch_mutants():
+    class MissingTrajectory(DenseSolver):
+        def batch(self, problems):
+            return [replace(lane, traj=None) for lane in super().batch(problems)]
+
+    class FiniteWeightLeak(DenseSolver):
+        def batch_reduce(self, problems, weights):
+            gradient = super().batch_reduce(problems, weights)
+            for lane, w in zip(self.batch(problems), weights, strict=True):
+                if not lane.feasible and np.isfinite(w).all():
+                    gradient += w[0]
+            return gradient
+
+    p = curved(2, "D")
+    problems = [p, replace(p, boundary=(3.0, 0, 0, 0))]
+    width = len(DenseSolver("D").solve(p, False).outputs())
+    for mutant in (MissingTrajectory, FiniteWeightLeak):
+        with pytest.raises(AssertionError):
+            check_batch(mutant("D"), problems, width, "D")
 
 
 def test_nan_mask_mutant():
@@ -584,9 +620,9 @@ def test_nan_mask_mutant():
         replace(p, j_lim=18.0),
     ]
     width = len(DenseSolver("D").solve(p, False).outputs())
-    check_batch(DenseSolver("D"), problems, width)
+    check_batch(DenseSolver("D"), problems, width, "D")
     with pytest.raises(AssertionError):
-        check_batch(Leaky("D"), problems, width)
+        check_batch(Leaky("D"), problems, width, "D")
 
 
 @pytest.mark.parametrize("model", ["C->B", "D"])
@@ -657,6 +693,20 @@ def test_counterfeit_profile_mutant(model):
     check_reference(p, result, model)
     with pytest.raises(AssertionError):
         check_reference(p, replace(result, j=np.zeros_like(result.j)), model)
+
+
+def test_continuous_counterfeit(candidate):
+    p = curved(2, "D")
+    result = candidate("D").solve(p)
+    check_solution(p, result, "D")
+    for bad in (
+        replace(result, j=np.zeros_like(result.j)),
+        replace(result, x=None),
+        replace(result, u=result.u[:-1]),
+        replace(result, x=None, u=None, j=None),
+    ):
+        with pytest.raises(AssertionError):
+            check_solution(p, bad, "D")
 
 
 def test_reversal_mutant():
@@ -816,6 +866,27 @@ def test_line_quality(candidate, limits, mu):
                 check_solution(p, profile, "D")
 
 
+def test_seven_span_outputs():
+    limits = (0.5, 1.0, 4.0)
+    p = JerkProblem(LINE, np.linspace(0, 1, 23), *limits, mode="continuous")
+    traj, _ = s_curve(*limits)
+    speed = np.r_[0, 1, 4, 8, 12, 15, np.full(6, 16)] / 32
+    accel = np.r_[0, 0.5, 1, 1, 1, 0.5, np.zeros(6)]
+    jerk = np.repeat([4, 0, -4, 0, -4, 0, 4], [2, 2, 2, 11, 2, 2, 3])
+    result = JerkSolution(
+        JerkStatus.Ok,
+        2.75,
+        np.r_[speed, speed[::-1]] ** 2,
+        np.r_[accel, -accel[::-1]],
+        jerk[:, None],
+        traj,
+        sample=np.array([trajectory_state(traj, 0.37)[0]]),
+    )
+    check_solution(p, result, "D")
+    with pytest.raises(AssertionError):
+        check_solution(p, replace(result, j=np.roll(result.j, 1, axis=0)), "D")
+
+
 def test_continuous_stop_mutant(candidate):
     p = JerkProblem(LINE, np.linspace(0, 1, 13), 2.0, 3.0, 20.0, mode="continuous")
     solver = candidate("D")
@@ -825,6 +896,14 @@ def test_continuous_stop_mutant(candidate):
     assert solver.solve(stop).status is JerkStatus.Unresolved
     with pytest.raises(AssertionError, match="stops"):
         check_solution(stop, result, "D")
+
+
+@pytest.mark.parametrize("model", MODELS[:-1])
+@pytest.mark.parametrize("case", ["stop", "graded"])
+def test_sampled_grid(candidate, model, case):
+    p = curved(2, model)
+    problem = replace(p, stops=(6,)) if case == "stop" else replace(p, s=p.s**1.6)
+    check_solution(problem, candidate(model).solve(problem, False), model)
 
 
 def test_sampled_braking(candidate):
@@ -881,8 +960,12 @@ def test_multiknot(candidate, model):
     p = JerkProblem(
         spline(7), np.linspace(0, 1, 13), 2.0, 3.0, 20.0, mode=curved(2, model).mode
     )
-    check_solution(p, candidate(model).solve(p), model)
-    check_reference(p, DenseSolver(model).solve(p, False), model)
+    result = candidate(model).solve(p)
+    check_solution(p, result, model)
+    ref = DenseSolver(model).solve(p, False)
+    check_reference(p, ref, model)
+    if model == "D":
+        assert result.duration <= 1.40 * ref.duration
 
 
 @pytest.mark.filterwarnings("error::RuntimeWarning")
@@ -903,6 +986,10 @@ def test_axes(candidate, model):
             )
             result = solver.solve(p)
             check_solution(p, result, model)
+            if model == "D":
+                ref = DenseSolver(model).solve(p, False)
+                check_reference(p, ref, model)
+                assert result.duration <= 1.40 * ref.duration
             times.append(result.duration)
         assert_allclose(*times, atol=1e-10, rtol=0)
 
@@ -916,17 +1003,29 @@ def heterogeneous(model):
     )
 
 
+def check_vector_sensitivities(solver, p, result, require_limit_effect):
+    size = len(p.parameters())
+    controls = size - p.controls.size
+    limits = controls - len(p.boundary)
+    check_adjoint(result.sensitivities, size, len(result.outputs()))
+    check_forward_vjp(solver, p, result)
+    for i, d in enumerate(np.eye(size)):
+        if limits <= i < controls:
+            continue
+        fd = centered(solver, p, d, 1e-5 if i < limits else 2e-6)
+        if require_limit_effect and i < limits:
+            assert abs(fd[0]) > 1e-7
+        check_gradient(result.sensitivities.jvp(d), fd, 2e-6)
+        check_weighted(result.sensitivities, d, fd)
+
+
 @pytest.mark.parametrize("model", MODELS)
 def test_heterogeneous(candidate, model):
     p = heterogeneous(model)
     solver = candidate(model)
     result = solver.solve(p)
     check_solution(p, result, model)
-    for d in np.eye(len(p.parameters()))[:6]:
-        fd = centered(solver, p, d, 1e-5)
-        assert abs(fd[0]) > 1e-7
-        check_gradient(result.sensitivities.jvp(d), fd, 2e-6)
-        check_weighted(result.sensitivities, d, fd)
+    check_vector_sensitivities(solver, p, result, require_limit_effect=True)
     flipped = p.controls[:, ::-1]
     permuted = replace(
         p,
@@ -952,12 +1051,10 @@ def test_controlling_joint(candidate, model):
     assert set(limits.argmax(axis=1)) == {0, 1}
     if model == "A":
         assert_allclose(Sampled(p, model).cap, np.min(1 / limits**2, axis=1))
-    result = candidate(model).solve(p)
+    solver = candidate(model)
+    result = solver.solve(p)
     check_solution(p, result, model)
-    for d in np.eye(len(p.parameters()))[:6]:
-        fd = centered(candidate(model), p, d, 1e-5)
-        check_gradient(result.sensitivities.jvp(d), fd, 2e-6)
-        check_weighted(result.sensitivities, d, fd)
+    check_vector_sensitivities(solver, p, result, require_limit_effect=False)
 
 
 @pytest.mark.parametrize("model", MODELS)
