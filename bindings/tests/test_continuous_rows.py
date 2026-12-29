@@ -201,3 +201,44 @@ def test_constant_row_dependency():
         cp.verify_between_nodes(PATH, ([0, 1], [0.25, 4]), [row], depth=0).verdict
         == "proven"
     )
+
+
+def test_incoming_box_checks_outgoing_switch_sample():
+    path = ta.PolynomialPath([0, 1], 0, 2)
+    trajectory = ta.ParametrizeConstAccel(
+        path, np.array([0.0, 0.5, 1.0]), np.array([10.0, 1.0, 1.0])
+    )
+
+    def raw(path, s):
+        low = np.where(s >= 0.5, 0.0, -110.0)
+        return (None,) * 5 + (np.stack((low, np.full_like(s, 110.0)), axis=1), None)
+
+    row = c.LinearConstraint(raw)
+    row.continuous_bounds = lambda p, a, b: fixed(
+        (None,) * 5 + ([0.0 if a >= 0.5 else -110.0, 110.0], None)
+    )
+    with pytest.raises(ValueError, match="inconsistent"):
+        cp.verify_between_nodes(path, trajectory, [row])
+
+
+@pytest.mark.parametrize(
+    "row, expected",
+    [
+        (c.LinearConstraint(ubound=[-5, 5]), 2.0),
+        (c.LinearConstraint(ubound=[-5, 5], xbound=[0, 4]), 0.0),
+        (c.LinearConstraint([0], [0], [1], [[1], [1]], [5, 1.25]), 0.25),
+    ],
+)
+def test_tightest_feasible_margin(row, expected):
+    report = cp.verify_between_nodes(PATH, ([0, 0.5, 1], [1, 4, 1]), [row])
+    assert report.stages[0].sampled_margin == pytest.approx(expected)
+    assert report.worst_sampled_margin == pytest.approx(expected)
+
+
+def test_negative_overflow_is_a_bound_violation():
+    row = c.LinearConstraint(ubound=[1e308, np.inf])
+    with np.errstate(over="raise"):
+        report = cp.verify_between_nodes(PATH, ([0.0, 0.5], [1e308, 0.0]), [row])
+    assert report.verdict == "violated"
+    assert report.worst_sampled_margin == -np.inf
+    assert report.witness == 0.0

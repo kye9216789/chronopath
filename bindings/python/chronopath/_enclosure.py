@@ -112,11 +112,11 @@ def state(grid, values, u, execution, left, right):
 
 def prove(path, poly, grid, values, rate, execution, right, z, fields, row, depth):
     def visit(left, right, remaining):
-        mask = (z >= left) & (z <= right)
+        selection = slice(z.searchsorted(left), z.searchsorted(right, side="right"))
         if row.conic is None:
-            band = checked_box(row.bounds(left, right), fields[mask], bound=True)
+            band = checked_box(row.bounds(left, right), fields[selection], bound=True)
         else:
-            raw = boxes(row, path, left, right, fields, mask)
+            raw = boxes(row, path, left, right, fields, selection)
         u = point(rate)
         x = state(grid, values, u, execution, left, right)
         if row.conic is None:

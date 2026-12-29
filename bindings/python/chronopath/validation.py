@@ -822,7 +822,7 @@ def _sample(path, poly, s, x, u, limits, samples):
             values = np.moveaxis(values, getattr(path, "axis", 0), 0)
         return values.reshape(len(grid), -1)
 
-    tangent = jet(1)
+    tangent = np.asarray(jet(1), dtype=float)
     margin = np.full(len(grid), np.inf)
 
     extended = []
@@ -834,7 +834,8 @@ def _sample(path, poly, s, x, u, limits, samples):
         b = np.asarray(_host(b), dtype=float)
         if (not varying and not np.isfinite(b).all()) or not np.isfinite(y).all():
             raise ValueError("nonfinite physical sample or joint limits")
-        gaps = np.minimum(y - b[..., 0], b[..., 1] - y)
+        with np.errstate(over="ignore"):
+            gaps = np.minimum(y - b[..., 0], b[..., 1] - y)
         if velocity or (acceleration and poly is not None):
             bounds = np.broadcast_to(b, y.shape + (2,))
             candidates = gaps < 0
@@ -971,6 +972,8 @@ def _coverage(path, poly, pieces, limits, s, x, clock, i, rate, z, row, fields, 
             execution = _outward(lo, -inf), _outward(hi, inf)
         except (OverflowError, FloatingPointError):
             return "uncertain clock enclosure"
+        if right > s[-1]:
+            return "clock outside profile domain"
         if right > poly[0][-1]:
             return "clock outside path domain"
         if right > grid[1] and any(
@@ -1091,11 +1094,6 @@ def verify_between_nodes(
         for row, fields, gaps in extended:
             selection = slice(i * z.shape[1], (i + 1) * z.shape[1])
             if method == "enclose":
-                subset = (
-                    fields[selection]
-                    if row.conic is None
-                    else tuple(None if v is None else v[selection] for v in fields)
-                )
                 reason = _coverage(
                     path,
                     poly,
@@ -1106,9 +1104,9 @@ def verify_between_nodes(
                     clock,
                     i,
                     rates[i],
-                    z[i],
+                    z.ravel(),
                     row,
-                    subset,
+                    fields,
                     depth,
                 )
                 if reason:
@@ -1117,9 +1115,9 @@ def verify_between_nodes(
                 local = values[selection]
                 if np.isnan(local).any() or np.isneginf(local).any():
                     reasons.append(f"{name}: nonfinite evaluation")
-                valid = np.where(np.isfinite(local), local, np.inf)
+                valid = np.where(np.isnan(local), np.inf, local)
                 k = valid.argmin()
-                if valid[k] < 0 <= worst or worst == np.inf:
+                if worst >= 0 and valid[k] < worst:
                     worst, j, label = float(valid[k]), k, name
         witness = None
         if exact is not None:

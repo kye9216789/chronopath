@@ -182,6 +182,8 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
     L <= vlim_func(s) <= U by column throughout [a, b], including jump limits.
     Use extrema over all touched cells, polynomial hulls or outward bounds
     from a certified Lipschitz constant. Samples alone cannot certify a band.
+    Offline checks retain one-sided limits. Host solves can discard an infinite
+    side only where the tangent sign and nonnegative path speed imply it.
     """
 
     def __init__(self, vlim_func, *, vlim_interval=None):
@@ -202,13 +204,24 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
         return self.dof
 
     def limits(self, grid, tangent, *, one_sided=False):
+        host = _namespace(tangent) is np
         bounds = np.stack([
-            _limits(self.vlim_func(s), one_sided=one_sided) for s in grid
+            _limits(self.vlim_func(s), one_sided=one_sided or host) for s in grid
         ])
         if bounds.shape[:-1] != tangent.shape:
             raise ValueError("varying velocity limit dimension mismatch")
         self.dof = bounds.shape[1]
-        bounds = _like(bounds, tangent)
+        if host:
+            tangent = np.asarray(tangent, dtype=float)
+            bounds = np.asarray(bounds, dtype=float)
+            if not one_sided and not np.isfinite(bounds).all():
+                lo, hi = bounds[..., 0], bounds[..., 1]
+                lo[np.isneginf(lo) & (tangent >= 0)] = 0.0
+                hi[np.isposinf(hi) & (tangent <= 0)] = 0.0
+                if not np.isfinite(bounds).all():
+                    raise ValueError("invalid joint limits")
+        else:
+            bounds = _like(bounds, tangent)
         return tangent, bounds[..., 0], bounds[..., 1]
 
 

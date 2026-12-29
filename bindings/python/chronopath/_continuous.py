@@ -245,7 +245,7 @@ def checked_box(pair, samples, *, bound=False):
     return lo, hi
 
 
-def boxes(row, path, left, right, fields, mask):
+def boxes(row, path, left, right, fields, selection):
     if row.bounds is None:
         return [None if v is None else (v[0], v[0]) for v in fields]
     supplied = tuple(row.bounds(path, left, right))
@@ -258,6 +258,6 @@ def boxes(row, path, left, right, fields, mask):
         result.append(
             None
             if v is None
-            else checked_box(pair, v[mask], bound=j >= len(fields) - 2)
+            else checked_box(pair, v[selection], bound=j >= len(fields) - 2)
         )
     return result

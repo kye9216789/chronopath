@@ -124,3 +124,87 @@ def test_contact_execution(backend):
     assert result.status == "Ok"
     assert result.diagnostics.internode.verdict == "proven"
     assert cp.verify_between_nodes(PATH, result.trajectory, [row]).verdict == "proven"
+
+
+def test_varying_box_checks_outgoing_switch_sample():
+    def band(s):
+        return [[-11.0, 12.0 if s >= 0.5 else 11.0]]
+
+    row = Varying(band, vlim_interval=lambda a, b: (band(a), band(a)))
+    with pytest.raises(ValueError, match="inconsistent"):
+        cp.verify_between_nodes(
+            ta.PolynomialPath([0, 1]), ([0, 0.5, 1], [1, 1, 1]), [row]
+        )
+
+
+@pytest.mark.parametrize("end", [0.21, 1.0])
+def test_clock_excursion_outside_profile(end):
+    if end == 0.21:
+        array = np.array
+    else:
+        torch = pytest.importorskip("torch")
+
+        def array(values):
+            return torch.tensor(values, dtype=torch.float32)
+
+    path = ta.PolynomialPath([0, 1], 0, 2)
+    trajectory = ta.ParametrizeConstAccel(path, array([0.0, end]), array([1.0, 0.0]))
+
+    def unexpected(*args):
+        pytest.fail(f"excursion cannot be clipped or sent to a provider: {args}")
+
+    linear = LinearConstraint(lambda p, s: (None,) * 5 + ([-5, 5], None))
+    linear.continuous_bounds = unexpected
+    varying = Varying(lambda s: [2], vlim_interval=unexpected)
+    report = cp.verify_between_nodes(path, trajectory, [linear, varying])
+    assert report.verdict == "sampled"
+    assert len(report.stages[0].reasons) == 2
+    assert all("outside profile" in reason for reason in report.stages[0].reasons)
+
+
+@pytest.mark.parametrize(
+    "slope, band", [(1, [-1.75, 1.75]), (1, [-np.inf, 1.75]), (-1, [-1.75, np.inf])]
+)
+def test_integer_tangent_preserves_physical_limits(slope, band):
+    class Path:
+        path_interval = (0.0, 1.0)
+
+        def __call__(self, s, order):
+            return (
+                slope * s if order == 0 else np.full(len(s), slope if order == 1 else 0)
+            )
+
+    path = Path()
+    row = Varying(lambda s: [band])
+    with np.errstate(invalid="raise"):
+        report = cp.verify_between_nodes(path, ([0, 1], [2.25, 2.25]), [row])
+        result = cp.retime(
+            path, [row], gridpoints=[0, 1], v_start=1.5, v_end=1.5, certify="enclose"
+        )
+    assert result.status == "Ok"
+    for check in (report, result.diagnostics.internode):
+        assert check.verdict == "sampled"
+        assert check.worst_sampled_margin == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize(
+    "path, rows",
+    [
+        (ta.PolynomialPath([[0, 1], [0, 1]]), [Varying(lambda s: [11, 1.01])]),
+        (ta.PolynomialPath([0, 1]), [Fixed([10]), Varying(lambda s: [1.01])]),
+    ],
+)
+def test_tightest_joint_margin(path, rows):
+    report = cp.verify_between_nodes(path, ([0, 1], [1, 1]), rows)
+    assert report.stages[0].sampled_margin == pytest.approx(0.01)
+    assert report.worst_sampled_margin == pytest.approx(0.01)
+
+
+def test_varying_negative_overflow_is_a_violation():
+    row = Varying(lambda s: [[1e308, np.inf]])
+    with np.errstate(over="raise"):
+        report = cp.verify_between_nodes(
+            ta.PolynomialPath([0, -1e308]), ([0, 1], [1, 1]), [row]
+        )
+    assert report.verdict == "violated"
+    assert report.worst_sampled_margin == -np.inf
