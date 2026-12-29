@@ -1,4 +1,3 @@
-from math import isfinite
 from numbers import Real
 
 import numpy as np
@@ -9,10 +8,15 @@ class MarginError(ValueError):
 
 
 def validate_margin(value, mu):
-    if isinstance(value, bool) or not isinstance(value, Real) or not 0 <= value < 1:
+    if not isinstance(value, Real) or isinstance(
+        value, (bool, np.bool_, np.timedelta64, np.datetime64)
+    ):
         raise MarginError("expected 0 <= safety_margin < 1")
-    margin = float(value)
-    if not isfinite(margin) or margin >= 1:
+    try:
+        margin = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise MarginError("expected 0 <= safety_margin < 1") from error
+    if not 0 <= margin < 1 or not 0 <= value < 1:
         raise MarginError("expected 0 <= safety_margin < 1")
     if margin and mu:
         raise MarginError("safety_margin requires mu=0")

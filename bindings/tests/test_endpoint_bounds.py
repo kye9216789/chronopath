@@ -96,6 +96,10 @@ def test_status_and_batch(backend):
     [
         True,
         np.bool_(False),
+        np.datetime64("2026-01-01"),
+        np.timedelta64(1, "s"),
+        (0, np.timedelta64(1, "s")),
+        np.timedelta64(1, "ns"),
         None,
         [],
         [0, 1],
@@ -216,3 +220,25 @@ def test_facade_and_duration():
             duration.compute_parameterization(0, speed)
     duration.set_desired_duration(0.1)
     assert duration.compute_trajectory((0, 0), (0, 0)).duration == pytest.approx(2)
+
+
+@pytest.mark.parametrize("pair", [False, True])
+@pytest.mark.parametrize(
+    "speed, target",
+    [(1.509, t) for t in (0.1, 0.7, 0.8, 1.0, 1.2)] + [(2.759, 0.8)],
+)
+def test_duration_singleton_membership(speed, target, pair):
+    solver = ta.algorithm.TOPPRAsd(
+        [c.JointAccelerationConstraint([5]), c.JointVelocityConstraint([3])],
+        LINE,
+        [0, 0.5, 1],
+    )
+    solver.set_desired_duration(target)
+    curve = solver.compute_trajectory(
+        (0, 0) if pair else 0, (speed, speed) if pair else speed
+    )
+    data = solver.problem_data
+    assert data.return_code == ta.ParametrizationReturnCode.Ok
+    np.testing.assert_array_equal(data.K[-1], [speed * speed] * 2)
+    assert curve.duration == pytest.approx(data.diagnostics.seconds)
+    assert curve.evald(curve.duration) == pytest.approx(speed)

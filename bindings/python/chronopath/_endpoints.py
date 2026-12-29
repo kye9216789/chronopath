@@ -3,6 +3,8 @@ from math import inf, isfinite
 from numbers import Real
 from typing import Literal
 
+import numpy as np
+
 Speed = float | tuple[float, float | None] | Literal["free"]
 
 
@@ -20,10 +22,14 @@ class Endpoint:
 def _bound(value, *, upper=False):
     if upper and value is None:
         return inf, inf
-    if isinstance(value, bool) or not isinstance(value, Real):
+    if not isinstance(value, Real) or isinstance(
+        value, (bool, np.bool_, np.timedelta64, np.datetime64)
+    ):
         raise ValueError("expected a real endpoint speed")
     try:
         speed = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError("expected a real endpoint speed") from error
     except OverflowError as error:
         raise ValueError("endpoint speed overflow") from error
     if upper and value == inf:

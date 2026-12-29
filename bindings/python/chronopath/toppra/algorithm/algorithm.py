@@ -255,7 +255,7 @@ class TOPPRAsd(ReachabilityAlgorithm):
         """The native duration solver controls precision independently of atol."""
         return super().compute_parameterization(sd_start, sd_end, return_data)
 
-    def _duration_bounds(self, raw, start, end):
+    def _duration_bounds(self, raw, x_start, x_end):
         if raw["status"] not in ("Ok", "GreedyStop"):
             return None
         try:
@@ -267,8 +267,8 @@ class TOPPRAsd(ReachabilityAlgorithm):
             or not np.isfinite(bounds).all()
             or (bounds[:, 0] < 0).any()
             or (bounds[:, 0] > bounds[:, 1]).any()
-            or not bounds[0, 0] <= start**2 <= bounds[0, 1]
-            or not bounds[-1, 0] <= end**2 <= bounds[-1, 1]
+            or not bounds[0, 0] <= x_start <= bounds[0, 1]
+            or not bounds[-1, 0] <= x_end <= bounds[-1, 1]
         ):
             return None
         return bounds
@@ -333,7 +333,7 @@ class TOPPRAsd(ReachabilityAlgorithm):
             return None
         data.controllable_status = raw["status"]
         data.controllable_unresolved_predicates = raw["unresolved_predicates"]
-        data.K = self._duration_bounds(raw, start, end)
+        data.K = self._duration_bounds(raw, first.x[0], last.x[0])
         if data.K is None:
             data.return_code = (
                 code.FailUncontrollable

@@ -112,7 +112,23 @@ def test_varying_callback(backend):
 
 
 @pytest.mark.parametrize(
-    "bad", [True, False, np.bool_(False), -1, 1, 1.1, np.inf, np.nan, None, ".1", []]
+    "bad",
+    [
+        True,
+        False,
+        np.bool_(False),
+        np.datetime64("2026-01-01"),
+        np.timedelta64(0, "s"),
+        np.timedelta64(0, "ns"),
+        -1,
+        1,
+        1.1,
+        np.inf,
+        np.nan,
+        None,
+        ".1",
+        [],
+    ],
 )
 def test_bad_margin(bad):
     with pytest.raises(ValueError, match="safety_margin"):
