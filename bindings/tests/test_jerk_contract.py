@@ -315,6 +315,7 @@ def test_sampled_claim_mutant(candidate):
 
 
 def check_gradient(actual, reference, tol=1e-8):
+    assert np.shape(actual) == np.shape(reference)
     assert np.isfinite(actual).all() and np.isfinite(reference).all()
     assert_allclose(actual, reference, atol=tol, rtol=0)
 
@@ -557,8 +558,10 @@ def check_batch(solver: JerkSolver, problems, width, model):
 
     masked = np.array([np.full(width, np.nan) if w is None else w for w in weights])
     finite = np.array([rng.normal(size=width) if w is None else w for w in weights])
-    check_gradient(solver.batch_reduce(problems, masked), expected)
-    check_gradient(solver.batch_reduce(problems, finite), expected)
+    masked_gradient = np.copy(solver.batch_reduce(problems, masked))
+    finite_gradient = solver.batch_reduce(problems, finite)
+    check_gradient(masked_gradient, expected)
+    check_gradient(finite_gradient, expected)
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -575,6 +578,15 @@ def test_batch(candidate, model):
 
 
 def test_batch_mutants():
+    class EmptySum(DenseSolver):
+        def batch_reduce(self, problems, weights):
+            grads = [
+                r.sensitivities.vjp(w)
+                for r, w in zip(self.batch(problems), weights, strict=True)
+                if r.feasible
+            ]
+            return np.asarray(np.sum(grads, axis=0))
+
     class MissingTrajectory(DenseSolver):
         def batch(self, problems):
             return [replace(lane, traj=None) for lane in super().batch(problems)]
@@ -593,6 +605,13 @@ def test_batch_mutants():
     for mutant in (MissingTrajectory, FiniteWeightLeak):
         with pytest.raises(AssertionError):
             check_batch(mutant("D"), problems, width, "D")
+
+    for model in MODELS:
+        p = curved(2, model)
+        bad = replace(p, boundary=(3.0, 0, 0, 0))
+        width = len(DenseSolver(model).solve(p, False).outputs())
+        with pytest.raises(AssertionError):
+            check_batch(EmptySum(model), [bad, bad], width, model)
 
 
 def test_nan_mask_mutant():
