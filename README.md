@@ -68,7 +68,9 @@ On Linux x86-64, omit `--features cuda` for CPU only. For CUDA, run
 maturin develop --release --locked -m bindings/Cargo.toml --features cuda
 ```
 
-The PyTorch extra requires PyTorch 2.4 or later. The JAX extra requires
+The PyTorch extra requires PyTorch 2.4 or later on CPU and CUDA. Metal (MPS)
+requires PyTorch 2.7 or later for `torch.mps.compile_shader`.
+The JAX extra requires
 JAX 0.12.0 or later and limits jaxlib to 0.12.0 through 0.12.2. The native
 bindings accept XLA FFI 0.5 and 0.6. Earlier jaxlib 0.11.2 exposes FFI 0.4.
 

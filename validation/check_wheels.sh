@@ -45,6 +45,12 @@ esac
 d=$(mktemp -d "${TMPDIR:-/tmp}/chronopath.XXXXXXXX")
 trap 'rm -rf "$d"' EXIT
 check_linkage() {
+    if [[ $accelerator == metal ]]; then
+        otool -L "$1" | awk >&2 '{print}
+            NR > 1 && /libpython/ {exit 1}
+            END {if (NR < 2) exit 1}'
+        return
+    fi
     ldd "$1" | awk >&2 '{print; sub(/^.*\//,"",$1)}
         $1 !~ /^(linux-vdso\.so\.1|libgcc_s\.so\.1|libm\.so\.6|libc\.so\.6|ld-linux-x86-64\.so\.2)$/ || /not found/ {exit 1}
         END {if (!NR) exit 1}'
@@ -229,9 +235,7 @@ else:
     import toppra
     assert toppra.__chronopath_compat__
 PY
-        if [[ $accelerator == cuda ]]; then
-            check_linkage "$("$py" -I -c 'import chronopath._native as n; print(n.__file__)')"
-        fi
+        check_linkage "$("$py" -I -c 'import chronopath._native as n; print(n.__file__)')"
         if [[ $mode == core ]]; then
             "$py" -I "$root/bindings/example.py"
         else
@@ -277,10 +281,7 @@ import importlib.util
 assert importlib.util.find_spec('toppra') is None
 assert has_metal() == ('$backend' == 'metal')
 assert has_cuda() == ('$backend' == 'cuda')"
-    if [[ $accelerator == cuda ]]; then
-        so=$("$python" -I -c 'import chronopath._native as n; print(n.__file__)')
-        check_linkage "$so"
-    fi
+    check_linkage "$("$python" -I -c 'import chronopath._native as n; print(n.__file__)')"
     "$python" -I "$root/bindings/example.py"
     set --
     if [[ $backend == cuda ]]; then
