@@ -120,7 +120,7 @@ fn pack(g: &ConeGrid, start: Interval, end: Interval, lane: &mut [f64]) -> Resul
     lane[..4].copy_from_slice(&[start.lo, start.hi, end.lo, end.hi]);
     let (nodes, rows) = lane[7..].split_at_mut(4 * g.nodes());
     let mut j = 0;
-    for (i, node) in nodes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+    for (i, node) in nodes.chunks_exact_mut(4).enumerate() {
         node[0] = g.spans.get(i).copied().unwrap_or(1.);
         node[1] = j as f64;
         for (at, mut r) in g.faces(i) {
@@ -287,9 +287,7 @@ impl ConeCuda {
                 {
                     let sets = |j: usize| {
                         v[2 + j * 2 * n..2 + (j + 1) * 2 * n]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
+                            .chunks_exact(2)
                             .map(|a| Some(Interval { lo: a[0], hi: a[1] }))
                             .collect()
                     };

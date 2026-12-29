@@ -324,7 +324,7 @@ impl ReachGrid {
         }
         for (stage, values) in grid.stages.iter_mut().zip(data.chunks_exact(width * 4)) {
             stage.reserve(width);
-            for p in values.as_chunks::<4>().0 {
+            for p in values.chunks_exact(4) {
                 stage.push(Row::extended(p[0], p[1], Bounds::extended(p[2], p[3])?)?)
             }
         }
@@ -405,7 +405,7 @@ impl Chain {
         for i in 0..=spans.len() {
             self.offsets.push(self.rows.len());
             let h = spans.get(i).copied().unwrap_or_default();
-            for p in data[i * width * 4..(i + 1) * width * 4].as_chunks::<4>().0 {
+            for p in data[i * width * 4..(i + 1) * width * 4].chunks_exact(4) {
                 let row = Row::extended(p[0], p[1], Bounds::extended(p[2], p[3])?)?;
                 self.rows.push(StageRow::new(row, h, false));
             }
@@ -467,19 +467,18 @@ impl Chain {
         for (i, &h) in spans.iter().enumerate().rev() {
             if let Some(k) = r.controllable[i + 1] {
                 let mut current = self.scratch.project(rows(i), ALL, Some((h, k)))?;
-                if rollout
-                    && k.hi.is_finite()
-                    && let Some(range) = current.as_mut()
-                {
-                    for s in rows(i) {
-                        if s.row.b == 0. && s.left != 0. {
-                            let bound = if s.left > 0. {
-                                s.row.bounds.lower
-                            } else {
-                                s.row.bounds.upper
-                            };
-                            let cap = capped_step(k.hi, h, -bound / s.left);
-                            range.hi = range.hi.min(cap.max(range.lo));
+                if rollout && k.hi.is_finite() {
+                    if let Some(range) = current.as_mut() {
+                        for s in rows(i) {
+                            if s.row.b == 0. && s.left != 0. {
+                                let bound = if s.left > 0. {
+                                    s.row.bounds.lower
+                                } else {
+                                    s.row.bounds.upper
+                                };
+                                let cap = capped_step(k.hi, h, -bound / s.left);
+                                range.hi = range.hi.min(cap.max(range.lo));
+                            }
                         }
                     }
                 }

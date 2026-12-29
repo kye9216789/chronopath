@@ -7,8 +7,8 @@
 </p>
 
 <p>
-  <a href="Cargo.toml"><img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-111827?style=flat-square&labelColor=1f2937"></a>
-  <a href="bindings/pyproject.toml"><img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-111827?style=flat-square&labelColor=1f2937"></a>
+  <a href="Cargo.toml"><img alt="Rust 1.90" src="https://img.shields.io/badge/Rust-1.90-111827?style=flat-square&labelColor=1f2937"></a>
+  <a href="bindings/pyproject.toml"><img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-111827?style=flat-square&labelColor=1f2937"></a>
   <a href="#benchmarks"><img alt="CUDA FP32 and FP64" src="https://img.shields.io/badge/CUDA-FP32%20%2B%20FP64-111827?style=flat-square&labelColor=1f2937"></a>
   <a href="#installation"><img alt="Apple Silicon Metal" src="https://img.shields.io/badge/Apple_Silicon-Metal-111827?style=flat-square&labelColor=1f2937"></a>
 </p>
@@ -42,11 +42,12 @@ The core package `chronopath` requires only NumPy (>=1.26) at runtime.
 It exposes `chronopath.toppra` and leaves the top-level `toppra` namespace
 untouched. The spline examples below also use SciPy.
 
-From this checkout, use an active Python 3.12 virtual environment and a Rust
-toolchain that supports the 2024 edition. Install the Python dependencies first.
+Both packages require CPython 3.12. This checkout pins Rust 1.90.0 and uses
+edition 2021 with a minimum Rust version of 1.86. In a fresh virtual
+environment, install the build and spline dependencies first.
 
 ```sh
-python -m pip install "maturin>=1.10,<2" numpy scipy
+python -m pip install "maturin>=1.7,<2.0" "numpy>=1.26" "scipy>=1.13"
 ```
 
 On macOS arm64, choose Metal or CPU. For Metal, run
@@ -67,6 +68,12 @@ On Linux x86-64, omit `--features cuda` for CPU only. For CUDA, run
 maturin develop --release --locked -m bindings/Cargo.toml --features cuda
 ```
 
+The PyTorch extra requires PyTorch 2.4 or later on CPU and CUDA. Metal (MPS)
+requires PyTorch 2.7 or later for `torch.mps.compile_shader`.
+The JAX extra requires
+JAX 0.12.0 or later and limits jaxlib to 0.12.0 through 0.12.2. The native
+bindings accept XLA FFI 0.5 and 0.6. Earlier jaxlib 0.11.2 exposes FFI 0.4.
+
 CUDA loads the driver and NVRTC dynamically. Set `CHRONOPATH_NVRTC_PATH` to the
 absolute NVRTC library path if discovery fails. Use separate environments for
 CUDA PyTorch (cu132, NVRTC 13) and JAX (CUDA 12, NVRTC 12). Install
@@ -74,7 +81,7 @@ CUDA PyTorch (cu132, NVRTC 13) and JAX (CUDA 12, NVRTC 12). Install
 `XLA_PYTHON_CLIENT_PREALLOCATE=false` before starting Python.
 
 The optional `chronopath-toppra-compat` package requires `chronopath==0.1.0`
-and SciPy. It provides `toppra` with `SplineInterpolator`, `SimplePath`,
+and SciPy 1.13 or later. It provides `toppra` with `SplineInterpolator`, `SimplePath`,
 `UnivariateSpline`, `ParametrizeConstAccel` and `ParametrizeSpline`, plus
 `TOPPRA` and `TOPPRAsd` under `toppra.algorithm`. Install it after the core
 in a **clean environment without upstream toppra**.
@@ -440,8 +447,9 @@ All 16 traces reduced loss with no failed lanes or nonfinite gradients.
 <details>
 <summary>Reproduce the benchmarks</summary>
 
-Use Python 3.11 and 3.12 with maturin 1.17.3 and uv. From the checkout,
-build for the host and install the 3.11 wheel alongside official Seidel.
+The measurements above retain their original interpreter versions. To rerun
+on CPython 3.12, use maturin 1.17.3 and uv to build for the host and install
+alongside official Seidel.
 
 ```sh
 REF=$(mktemp -d)
@@ -450,9 +458,9 @@ case "$(uname -s)" in
   Linux) feature=cuda ;;
 esac
 maturin build --release --locked -m bindings/Cargo.toml --features "$feature" \
-  -i "$(uv python find 3.11)" "$(uv python find 3.12)" -o "$REF/wheels"
+  -i "$(uv python find 3.12)" -o "$REF/wheels"
 bash validation/setup_toppra.sh "$REF" 0.6.2
-uv pip install --python "$REF/env/bin/python" "$REF"/wheels/*cp311*.whl
+uv pip install --python "$REF/env/bin/python" "$REF"/wheels/*cp312*.whl
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONSAFEPATH=1
 "$REF/env/bin/python" validation/bench_cuda_workflow.py --cpu-only
 ```

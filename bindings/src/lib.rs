@@ -131,7 +131,10 @@ impl Layout {
             let c = &p[self.base_inputs()..];
             chronopath::barrier::QuadraticCost {
                 time_weight: c[0],
-                stages: c[1..].as_chunks::<5>().0.to_vec(),
+                stages: c[1..]
+                    .chunks_exact(5)
+                    .map(|row| row.try_into().unwrap())
+                    .collect(),
             }
         })
     }
@@ -155,7 +158,7 @@ impl Layout {
         for (&(i, right), r) in self
             .rows
             .iter()
-            .zip(p[self.moving.len()..self.base_inputs()].as_chunks::<4>().0)
+            .zip(p[self.moving.len()..self.base_inputs()].chunks_exact(4))
         {
             g.add(
                 i,
@@ -185,9 +188,9 @@ impl Layout {
             fixed[i] = x
         }
         let rows = d[self.moving.len()..self.base_inputs()]
-            .as_chunks::<4>()
-            .0
-            .to_vec();
+            .chunks_exact(4)
+            .map(|row| row.try_into().unwrap())
+            .collect();
         Parameters { fixed, rows }
     }
     fn loss(&self, w: &[f64]) -> Profile {
@@ -963,7 +966,7 @@ mod _native {
             } else {
                 4
             };
-            if ptr == 0 || !ptr.is_multiple_of(alignment) {
+            if ptr == 0 || ptr % alignment != 0 {
                 return Err(PyValueError::new_err(format!(
                     "CUDA buffer {i} has invalid pointer"
                 )));

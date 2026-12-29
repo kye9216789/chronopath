@@ -174,16 +174,12 @@ fn unpack(bytes: &[u8], count: usize, metal: bool) -> Vec<Vec<f64>> {
         .chunks_exact(bytes.len() / count)
         .map(|lane| {
             if metal {
-                lane.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&v| f32::from_ne_bytes(v) as f64)
+                lane.chunks_exact(4)
+                    .map(|v| f32::from_ne_bytes(v.try_into().unwrap()) as f64)
                     .collect()
             } else {
-                lane.as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&v| f64::from_ne_bytes(v))
+                lane.chunks_exact(8)
+                    .map(|v| f64::from_ne_bytes(v.try_into().unwrap()))
                     .collect()
             }
         })
@@ -244,9 +240,7 @@ impl FramePrefix {
             return Err("invalid problem settings".into());
         }
         let stages = rows
-            .as_chunks::<2>()
-            .0
-            .iter()
+            .chunks_exact(2)
             .map(|r| match r {
                 [stage, right @ (0 | 1)] if *stage >= 0 => Ok((*stage as usize, *right == 1)),
                 _ => Err("invalid row"),

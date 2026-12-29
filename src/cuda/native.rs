@@ -803,10 +803,8 @@ impl OwnedBatch {
                 QuadraticCost {
                     time_weight: c[0].into(),
                     stages: c[1..]
-                        .as_chunks::<5>()
-                        .0
-                        .iter()
-                        .map(|r| r.map(f64::from))
+                        .chunks_exact(5)
+                        .map(|r| std::array::from_fn(|i| f64::from(r[i])))
                         .collect(),
                 },
             )
@@ -842,10 +840,8 @@ impl OwnedBatch {
                     Parameters {
                         fixed: lane[1..=n].iter().map(|&v| v as f64).collect(),
                         rows: lane[n + 1..n + 1 + 4 * self.counts[i]]
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|r| r.map(f64::from))
+                            .chunks_exact(4)
+                            .map(|r| std::array::from_fn(|i| f64::from(r[i])))
                             .collect(),
                     },
                     &lane[n + 1 + 4 * self.counts[i]..][..self.cost_width],
@@ -1300,10 +1296,8 @@ impl OwnedBatchF64 {
                 QuadraticCost {
                     time_weight: c[0],
                     stages: c[1..]
-                        .as_chunks::<5>()
-                        .0
-                        .iter()
-                        .map(|r| r.map(f64::from))
+                        .chunks_exact(5)
+                        .map(|row| row.try_into().unwrap())
                         .collect(),
                 },
             )
@@ -1333,9 +1327,9 @@ impl OwnedBatchF64 {
                     Parameters {
                         fixed: lane[1..=n].to_vec(),
                         rows: lane[n + 1..n + 1 + 4 * self.counts[i]]
-                            .as_chunks::<4>()
-                            .0
-                            .to_vec(),
+                            .chunks_exact(4)
+                            .map(|row| row.try_into().unwrap())
+                            .collect(),
                     },
                     &lane[lane.len() - 2 * n - self.cost_width..][..self.cost_width],
                 )
@@ -1776,9 +1770,7 @@ fn unpack_reach(lane: &[f64], n: usize) -> Result<Reachability, Error> {
     };
     let sets = |i: usize| {
         lane[6 + 2 * n * i..6 + 2 * n * (i + 1)]
-            .as_chunks::<2>()
-            .0
-            .iter()
+            .chunks_exact(2)
             .map(|p| (p[0] <= p[1]).then_some(Interval { lo: p[0], hi: p[1] }))
             .collect()
     };
@@ -1933,7 +1925,7 @@ impl DurationCuda {
                 r.t_min = Some(lane[1]);
                 r.t_max = Some(lane[2]);
                 r.dwell_limit = lane[2].is_infinite();
-                for pair in lane[6..6 + 2 * n].as_chunks::<2>().0 {
+                for pair in lane[6..6 + 2 * n].chunks_exact(2) {
                     r.slow.push(pair[0]);
                     r.fast.push(pair[1]);
                 }

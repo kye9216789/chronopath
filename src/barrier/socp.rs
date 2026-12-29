@@ -305,14 +305,16 @@ impl ConeGrid {
                         .zip(&y)
                         .map(|((g, b), c)| g * (c - b))
                         .sum::<f64>();
-                if slope < 0.
-                    && let Ok(next) = self.evaluate(&y, mu, false)
-                    && (e.change(&next, mu, &x, &y, &self.spans) <= 1e-4 * slope
-                        || res < 1e-5 && next.h.residual().1 < res * 0.5)
-                {
-                    x = y;
-                    accepted = true;
-                    break;
+                if slope < 0. {
+                    if let Ok(next) = self.evaluate(&y, mu, false) {
+                        if e.change(&next, mu, &x, &y, &self.spans) <= 1e-4 * slope
+                            || res < 1e-5 && next.h.residual().1 < res * 0.5
+                        {
+                            x = y;
+                            accepted = true;
+                            break;
+                        }
+                    }
                 }
                 a *= 0.5
             }
@@ -338,10 +340,10 @@ impl PreparedCone {
                 .zip(step.direction)
                 .map(|(x, d)| x + d)
                 .collect();
-            if let Ok(candidate) = grid.finish_cone(x, mu, self.scaled_residual)
-                && candidate.scaled_residual < self.scaled_residual
-            {
-                return candidate;
+            if let Ok(candidate) = grid.finish_cone(x, mu, self.scaled_residual) {
+                if candidate.scaled_residual < self.scaled_residual {
+                    return candidate;
+                }
             }
         }
         self

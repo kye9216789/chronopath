@@ -427,7 +427,7 @@ fn owned_batch_serializes_shared_scratch() {
         .unwrap();
     let product = |i: usize| {
         let scale = (i + 1) as f64;
-        if i.is_multiple_of(2) {
+        if i % 2 == 0 {
             let seed = Parameters {
                 rows: vec![[0., 0., 0., scale]; 16],
                 fixed: vec![0.; 17],

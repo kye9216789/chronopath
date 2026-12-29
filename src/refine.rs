@@ -124,26 +124,28 @@ impl PiecewisePath {
                 for (j, a) in span.segment.axes.iter().enumerate() {
                     let [t, c] = span.jets(a, &s);
                     let tangent = number(&t).map_err(|_| Error::Numerical)?;
-                    if let Some(b) = a.velocity
-                        && let Some(r) = physical::velocity_row(tangent, b, fixed[n] == Some(0.))?
-                    {
-                        let v = &mut velocity[n];
-                        if v.len() <= j {
-                            v.resize(j + 1, None)
-                        }
-                        let b = v[j].get_or_insert(r.bounds);
-                        b.lower = b.lower.max(r.bounds.lower);
-                        b.upper = b.upper.min(r.bounds.upper);
-                        if b.lower > b.upper {
-                            return Err(Error::Infeasible);
+                    if let Some(b) = a.velocity {
+                        if let Some(r) = physical::velocity_row(tangent, b, fixed[n] == Some(0.))? {
+                            let v = &mut velocity[n];
+                            if v.len() <= j {
+                                v.resize(j + 1, None)
+                            }
+                            let b = v[j].get_or_insert(r.bounds);
+                            b.lower = b.lower.max(r.bounds.lower);
+                            b.upper = b.upper.min(r.bounds.upper);
+                            if b.lower > b.upper {
+                                return Err(Error::Infeasible);
+                            }
                         }
                     }
-                    if collocated && let Some(b) = a.acceleration {
-                        rows.push(Row::new(
-                            tangent,
-                            number(&c).map_err(|_| Error::Numerical)?,
-                            b,
-                        )?)
+                    if collocated {
+                        if let Some(b) = a.acceleration {
+                            rows.push(Row::new(
+                                tangent,
+                                number(&c).map_err(|_| Error::Numerical)?,
+                                b,
+                            )?)
+                        }
                     }
                 }
                 if collocated {
