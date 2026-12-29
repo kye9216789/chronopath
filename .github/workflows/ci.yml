@@ -52,6 +52,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -109,6 +111,6 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.90.0
         with:
-          components: clippy
+          components: rustfmt, clippy
       - run: cargo clippy --locked --all-targets --features metal -- -D warnings
       - run: cargo test --locked

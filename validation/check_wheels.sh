@@ -47,7 +47,7 @@ trap 'rm -rf "$d"' EXIT
 check_linkage() {
     if [[ $accelerator == metal ]]; then
         otool -L "$1" | awk >&2 '{print}
-            NR > 1 && /libpython/ {exit 1}
+            NR > 1 && /libpython|Python\.framework/ {exit 1}
             END {if (NR < 2) exit 1}'
         return
     fi
