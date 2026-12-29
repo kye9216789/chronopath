@@ -358,6 +358,112 @@ params = np.array([1., 0., -2., 2.] * 2 + [1.] + [.1, 0., .1, 0., 0.] * 2)
 print(spec.solve(params).require()[-1])
 ```
 
+## Differentiable jerk
+
+Use a positive barrier parameter `mu` to differentiate a sampled retiming
+problem on a fixed grid. The default model `"A"` uses a conservative convex
+jerk bound. Model `"B"` solves the sampled nonlinear problem locally.
+`"C->B"` warms the same problem with convex subproblems. Both nonlinear
+selectors differentiate the final B solution. Neither guarantees a global
+optimum.
+
+```python
+import numpy as np
+import chronopath as cp
+from chronopath.paths import PolynomialPath
+
+line = PolynomialPath([0, 1])
+limits = cp.JerkConstraint(2.0, 3.0, 20.0)
+result = cp.retime_jerk(line, limits, gridpoints=np.linspace(0, 1, 13))
+assert result.feasible and result.sensitivities is not None
+d_duration = result.sensitivities.jvp(np.array([0., 0., 1., 0., 0., 0., 0.]))[0]
+print(result.duration, result.sample, d_duration)
+```
+
+Limits may be scalars or per-joint vectors. The boundary is
+`(v0, a0, v1, a1)`. Zero acceleration entries are placeholders. Nonzero
+accelerations, adjacent fixed nodes and paths without established C² joins
+return `Unresolved`. Stops are sorted interior node indices. At a knot the
+third derivative uses the right piece. The sample is the joint position at
+`fraction * duration` (default 0.37), including the moving-time derivative.
+
+Host JVP inputs follow the original velocity, acceleration and jerk limit
+shapes, then the four boundary slots and, for a `DynamicNurbsPath`, flattened
+control points with fixed weights. Outputs follow duration, squared speeds
+`x`, segment accelerations `u`, interior joint jerks `j` and sample, in row-major
+order. VJP reverses these layouts. Check `diagnostics["reason"]` on failure.
+Sensitivities can be unavailable at a tied cap or with poor conditioning.
+
+For resident arrays use `cp.jerk.solve(spec, params)`. Leading axes batch
+independent paths. The last axis packs three length-d limit vectors, two
+endpoint speeds and three flattened (n, d) arrays of path derivatives of
+orders 1 through 3. Supplying jets asserts C² regularity. The last packed
+output is the scalar path coordinate `sigma`. Evaluate the path there or
+pass a tensor-backed path to `retime_jerk` for automatic sample gradients.
+
+```python
+import numpy as np
+import torch
+from chronopath import jerk
+
+grid = np.linspace(0, 1, 13)
+spec = jerk.Spec(grid, 1, backend="cuda")
+row = np.r_[2., 3., 20., .1, .1, np.ones(13), np.zeros(26)]
+p = torch.tensor(row, device="cuda", requires_grad=True)
+r = jerk.solve(spec, p)
+assert r.feasible.item()
+print(torch.autograd.grad(r.duration, p)[0][:3])
+```
+
+With JAX, put `spec` in the closure of the compiled function.
+
+```python
+import numpy as np
+import jax
+import jax.numpy as jnp
+from chronopath import jerk
+
+jax.config.update("jax_enable_x64", True)
+spec = jerk.Spec(np.linspace(0, 1, 13), 1, backend="cuda")
+p = jnp.asarray(np.r_[2., 3., 20., .1, .1, np.ones(13), np.zeros(26)])
+duration = jax.jit(lambda row: jerk.solve(spec, row).duration)
+print(jax.grad(duration)(p)[:3])
+```
+
+PyTorch supports `torch.autograd.grad`, `torch.autograd.forward_ad` and
+`torch.vmap` of the solve. `torch.func.grad` and `torch.func.jvp` are unsupported.
+
+Torch and JAX support first derivatives on CPU and CUDA. Enable JAX x64
+even for FP32 I/O. Solves use FP64 internally. Warm the Torch layout before
+CUDA Graph capture. Tensor status codes 0–4 mean Ok, InvalidInput,
+Infeasible, Unresolved and InsufficientAccuracy. Failed lanes have zero
+outputs and products. A product error on a successful lane raises in eager
+execution or produces a nonfinite product during CUDA graph replay or
+compiled CUDA execution. Check gradients before applying updates.
+
+The bounds apply only to the sampled stencil. Segment acceleration can
+jump and the stencil loses launch jerk at rest. This does not certify
+continuous motion, intersample limits, smooth stops or torque feasibility.
+Metal is unavailable for jerk.
+
+
+### Sampled jerk timings
+
+Median milliseconds for 256 identical one-joint lines on 49 uniform nodes.
+Each entry lists forward, saved JVP and saved VJP in that order.
+
+| Model | M1 Pro CPU | RTX 4090 Torch graph | RTX 4090 JAX jit |
+|---|---:|---:|---:|
+| A | 11.887 / 0.929 / 1.075 | 4.728 / 0.499 / 0.387 | 4.490 / 1.264 / 1.238 |
+| C->B | 227.873 / 1.246 / 1.308 | 72.308 / 0.239 / 0.231 | 71.654 / 1.229 / 1.234 |
+
+These are five warmed, synchronized FP64 measurements on the installed
+wheels. Limits were (2, 3, 100000), both endpoint speeds were 0.1 and
+`mu=0.01`. This loose jerk limit exercises the solver with little jerk
+pressure. Timings exclude compilation, uploads and path evaluation. Run
+`python validation/bench_jerk.py cpu`, or select `torch --trace` or
+`jax --trace` on CUDA for driver checks. Use separate framework environments.
+
 ## Benchmarks
 
 Release wheels built from `14c225a7`. Times are wall-clock milliseconds per

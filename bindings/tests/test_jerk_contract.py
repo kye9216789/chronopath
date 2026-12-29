@@ -5,6 +5,7 @@ import pytest
 from chronopath import _native
 from numpy.testing import assert_allclose
 
+from _jerk_candidate import Native
 from _jerk_oracle import (
     jump_penalty_mutant,
     DenseSolver,
@@ -37,6 +38,16 @@ LINE = Path((0, 1), ((Poly([0, 1]),),))
 STEPS = (1e-4, 1e-5, 1e-6)
 MODELS = ("A", "B", "C->B", "D")
 MAX_LINE_GAP = 0.40
+
+
+def paired(models):
+    pairs = [
+        (factory, model)
+        for factory in (DenseSolver, Native)
+        for model in models
+        if factory is DenseSolver or model != "D"
+    ]
+    return pytest.mark.parametrize("candidate,model", pairs, indirect=["candidate"])
 
 
 @pytest.fixture(params=[DenseSolver])
@@ -302,6 +313,7 @@ def check_reference(p, result, model):
     assert np.linalg.eigvalsh(H).min() > 0
 
 
+@pytest.mark.parametrize("candidate", [DenseSolver, Native], indirect=True)
 def test_sampled_claim_mutant(candidate):
     p = curved()
     result = candidate("C->B").solve(p)
@@ -350,7 +362,7 @@ def centered(solver, p, d, h):
     return (solve(h) - solve(-h)) / (2 * h)
 
 
-@pytest.mark.parametrize("model", ["A", "B", "C->B", "D"])
+@paired(["A", "B", "C->B", "D"])
 @pytest.mark.parametrize("dof", [2, 3])
 def test_implicit(candidate, model, dof):
     p = replace(curved(dof, model), boundary=moving_boundary(model))
@@ -564,7 +576,7 @@ def check_batch(solver: JerkSolver, problems, width, model):
     check_gradient(finite_gradient, expected)
 
 
-@pytest.mark.parametrize("model", MODELS)
+@paired(MODELS)
 def test_batch(candidate, model):
     p = curved(2, model)
     bad = replace(p, boundary=(3.0, 0, 0, 0))
@@ -644,7 +656,7 @@ def test_nan_mask_mutant():
         check_batch(Leaky("D"), problems, width, "D")
 
 
-@pytest.mark.parametrize("model", ["C->B", "D"])
+@paired(["C->B", "D"])
 @pytest.mark.parametrize("dof", [2, 3])
 def test_external_mutant(candidate, model, dof):
     pytest.importorskip("scipy")
@@ -742,6 +754,7 @@ def test_reversal_mutant():
         )
 
 
+@pytest.mark.parametrize("candidate", [DenseSolver, Native], indirect=True)
 def test_invalid_inputs(candidate):
     p = curved()
     for invalid in (
@@ -757,7 +770,7 @@ def test_invalid_inputs(candidate):
     )
 
 
-@pytest.mark.parametrize("model", ["A", "B", "C->B", "D"])
+@paired(["A", "B", "C->B", "D"])
 def test_one_joint(candidate, model):
     p = JerkProblem(
         LINE,
@@ -785,7 +798,7 @@ def test_s_curve_mutant():
         check_curve(traj, grad * 0, limits, 2.75, [-3.0, -0.25, -1 / 16])
 
 
-@pytest.mark.parametrize("model", MODELS)
+@paired(MODELS)
 @pytest.mark.parametrize("dof", [2, 3])
 def test_rest_sensitivities(candidate, model, dof):
     solver = candidate(model)
@@ -917,7 +930,7 @@ def test_continuous_stop_mutant(candidate):
         check_solution(stop, result, "D")
 
 
-@pytest.mark.parametrize("model", MODELS[:-1])
+@paired(MODELS[:-1])
 @pytest.mark.parametrize("case", ["stop", "graded"])
 def test_sampled_grid(candidate, model, case):
     p = curved(2, model)
@@ -925,6 +938,7 @@ def test_sampled_grid(candidate, model, case):
     check_solution(problem, candidate(model).solve(problem, False), model)
 
 
+@pytest.mark.parametrize("candidate", [DenseSolver, Native], indirect=True)
 def test_sampled_braking(candidate):
     p = JerkProblem(
         LINE, np.array([0.0, 0.5, 1.0]), 2.0, 3.0, 0.25, boundary=(1.0, 0.0, 0.0, 0.0)
@@ -934,7 +948,7 @@ def test_sampled_braking(candidate):
     assert_allclose(result.x[1], 0.5750297677216659, atol=1e-10, rtol=0)
 
 
-@pytest.mark.parametrize("model", MODELS[:-1])
+@paired(MODELS[:-1])
 def test_sampled_unsupported(candidate, model):
     p = curved(2, model)
     solver = candidate(model)
@@ -974,7 +988,7 @@ def test_nonlinear_clock(kind):
         assert_allclose(clock(error.value.time), 0.31, atol=1e-12)
 
 
-@pytest.mark.parametrize("model", MODELS)
+@paired(MODELS)
 def test_multiknot(candidate, model):
     p = JerkProblem(
         spline(7), np.linspace(0, 1, 13), 2.0, 3.0, 20.0, mode=curved(2, model).mode
@@ -988,7 +1002,7 @@ def test_multiknot(candidate, model):
 
 
 @pytest.mark.filterwarnings("error::RuntimeWarning")
-@pytest.mark.parametrize("model", MODELS)
+@paired(MODELS)
 def test_axes(candidate, model):
     s = Poly([0, 1])
     solver = candidate(model)
@@ -1038,7 +1052,7 @@ def check_vector_sensitivities(solver, p, result, require_limit_effect):
         check_weighted(result.sensitivities, d, fd)
 
 
-@pytest.mark.parametrize("model", MODELS)
+@paired(MODELS)
 def test_heterogeneous(candidate, model):
     p = heterogeneous(model)
     solver = candidate(model)
@@ -1060,7 +1074,7 @@ def test_heterogeneous(candidate, model):
     assert_allclose(swapped.j[:, ::-1], result.j, atol=1e-9)
 
 
-@pytest.mark.parametrize("model", MODELS)
+@paired(MODELS)
 def test_controlling_joint(candidate, model):
     p = heterogeneous(model)
     c = p.controls * [1, 0.3]
