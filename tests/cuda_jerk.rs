@@ -1,0 +1,748 @@
+#![cfg(all(feature = "cuda", target_os = "linux"))]
+use chronopath::{cuda::*, jerk::*};
+use std::{
+    ffi::{c_char, c_void},
+    ptr::null_mut,
+    time::Instant,
+};
+type Ptr = *mut c_void;
+unsafe extern "C" {
+    fn dlopen(name: *const c_char, flags: i32) -> Ptr;
+    fn dlsym(lib: Ptr, name: *const c_char) -> Ptr;
+}
+macro_rules! driver {
+($name:literal,$ty:ty,$($arg:expr),*)=>{{
+unsafe{
+static LIB:std::sync::OnceLock<usize>=std::sync::OnceLock::new();
+let lib=*LIB.get_or_init(||dlopen(c"libcuda.so.1".as_ptr(),2) as usize) as Ptr;
+let sym=dlsym(lib,concat!($name,"\0").as_ptr().cast());
+assert!(!sym.is_null());
+let f=std::mem::transmute::<Ptr,$ty>(sym);
+assert_eq!(f($($arg),*),0,$name);
+}
+}}
+}
+struct Device {
+    stream: Ptr,
+    alloc: Vec<Ptr>,
+    gpu: JerkCuda,
+}
+impl Device {
+    fn new(fp32: bool) -> Self {
+        assert!(has_cuda());
+        let mut ctx = null_mut();
+        driver!(
+            "cuDevicePrimaryCtxRetain",
+            extern "C" fn(&mut Ptr, i32) -> i32,
+            &mut ctx,
+            0
+        );
+        driver!("cuCtxPushCurrent_v2", extern "C" fn(Ptr) -> i32, ctx);
+        let mut stream = null_mut();
+        driver!(
+            "cuStreamCreate",
+            extern "C" fn(&mut Ptr, u32) -> i32,
+            &mut stream,
+            1
+        );
+        let gpu = unsafe { JerkCuda::for_stream(fp32, stream, 0).unwrap() };
+        Self {
+            stream,
+            alloc: vec![],
+            gpu,
+        }
+    }
+    fn alloc<T>(&mut self, n: usize) -> *mut T {
+        let mut p = null_mut();
+        driver!(
+            "cuMemAlloc_v2",
+            extern "C" fn(&mut Ptr, usize) -> i32,
+            &mut p,
+            n * size_of::<T>()
+        );
+        self.alloc.push(p);
+        p.cast()
+    }
+    fn put<T>(&mut self, x: &[T]) -> *mut T {
+        let p = self.alloc(x.len());
+        upload(p, x);
+        p
+    }
+    fn sync(&self) {
+        driver!(
+            "cuStreamSynchronize",
+            extern "C" fn(Ptr) -> i32,
+            self.stream
+        );
+    }
+}
+fn upload<T>(p: *mut T, x: &[T]) {
+    driver!(
+        "cuMemcpyHtoD_v2",
+        extern "C" fn(Ptr, *const c_void, usize) -> i32,
+        p.cast(),
+        x.as_ptr().cast(),
+        size_of_val(x)
+    );
+}
+fn get<T: Default + Copy>(p: *const T, n: usize) -> Vec<T> {
+    let mut v = vec![T::default(); n];
+    driver!(
+        "cuMemcpyDtoH_v2",
+        extern "C" fn(Ptr, *const c_void, usize) -> i32,
+        v.as_mut_ptr().cast(),
+        p.cast(),
+        n * size_of::<T>()
+    );
+    v
+}
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.sync();
+        for &p in &self.alloc {
+            driver!("cuMemFree_v2", extern "C" fn(Ptr) -> i32, p);
+        }
+        driver!("cuStreamDestroy_v2", extern "C" fn(Ptr) -> i32, self.stream);
+        let mut ctx = null_mut();
+        driver!(
+            "cuCtxPopCurrent_v2",
+            extern "C" fn(&mut Ptr) -> i32,
+            &mut ctx
+        );
+        driver!("cuDevicePrimaryCtxRelease_v2", extern "C" fn(i32) -> i32, 0);
+    }
+}
+struct Run<T> {
+    dev: Device,
+    c: JerkLayout,
+    b: usize,
+    f: JerkForward,
+    g: JerkProduct,
+    input: *mut T,
+}
+impl<T: Copy + Default> Run<T> {
+    fn new(s: &[f64], d: usize, stops: &[usize], o: Options, p: &[T]) -> Self {
+        let n = s.len();
+        let b = p.len() / (3 * d * (n + 1) + 2);
+        let c = JerkLayout::new(b, n, d, o).unwrap();
+        assert_eq!(b * c.param_len(), p.len());
+        let mut dev = Device::new(size_of::<T>() == 4);
+        let mut fixed = vec![0; n];
+        fixed[0] = 1;
+        fixed[n - 1] = 1;
+        for &i in stops {
+            fixed[i] = 1;
+        }
+        let input = dev.put(p);
+        let f = JerkForward {
+            grid: dev.put(s),
+            fixed: dev.put(&fixed),
+            params: input.cast(),
+            output: dev.alloc::<T>(b * c.output_len()).cast(),
+            state: dev.alloc(b * c.state_len()),
+            status: dev.alloc(b),
+            diagnostics: dev.alloc(b * 16),
+            scratch: dev.alloc(b * c.scratch_len()),
+        };
+        let g = JerkProduct {
+            state: f.state,
+            status: f.status,
+            seed: dev.alloc::<T>(b * c.param_len()).cast(),
+            output: dev.alloc::<T>(b * c.param_len()).cast(),
+            errors: dev.alloc(b),
+            residual: dev.alloc(b),
+            scratch: f.scratch,
+        };
+        let run = Self {
+            dev,
+            c,
+            b,
+            f,
+            g,
+            input,
+        };
+        run.launch();
+        run.dev.sync();
+        run
+    }
+    fn launch(&self) {
+        unsafe { self.dev.gpu.forward(self.c, self.f).unwrap() }
+    }
+    fn status(&self) -> Vec<i32> {
+        get(self.f.status, self.b)
+    }
+    fn diag(&self) -> Vec<f64> {
+        get(self.f.diagnostics, self.b * 16)
+    }
+    fn out(&self) -> Vec<T> {
+        get(self.f.output.cast(), self.b * self.c.output_len())
+    }
+    fn product(&self, mode: JerkMode, x: &[T]) -> Vec<T> {
+        assert_eq!(
+            x.len(),
+            self.b
+                * if matches!(mode, JerkMode::Jvp) {
+                    self.c.param_len()
+                } else {
+                    self.c.output_len()
+                }
+        );
+        upload(self.g.seed.cast_mut().cast(), x);
+        unsafe {
+            self.dev.gpu.products(self.c, self.g, mode).unwrap();
+        }
+        self.dev.sync();
+        get(
+            self.g.output.cast(),
+            match mode {
+                JerkMode::Jvp => self.b * self.c.output_len(),
+                JerkMode::Vjp => self.b * self.c.param_len(),
+                JerkMode::BatchReduce => self.c.param_len(),
+            },
+        )
+    }
+    fn errors(&self) -> Vec<i32> {
+        get(self.g.errors, self.b)
+    }
+}
+const MODELS: [Model; 3] = [Model::A, Model::B, Model::CThenB];
+fn grid(n: usize, power: f64) -> Vec<f64> {
+    (0..n)
+        .map(|i| (i as f64 / (n - 1) as f64).powf(power))
+        .collect()
+}
+fn data(s: &[f64], d: usize, ends: [f64; 2]) -> Vec<f64> {
+    let mut p = vec![2.; d];
+    p.extend(vec![3.; d]);
+    p.extend(vec![20.; d]);
+    p.extend(ends);
+    for order in 0..3 {
+        for &t in s {
+            for j in 0..d {
+                let jet = if j == 0 {
+                    [1., 0., 0.]
+                } else if d <= 3 {
+                    if j == 1 {
+                        [2. * t, 2., 0.]
+                    } else {
+                        [3. * t * t, 6. * t, 6.]
+                    }
+                } else {
+                    let mut a = [0.3 + 0.08 * j as f64, 0., 0.];
+                    for knot in [0., 0.31, 0.64] {
+                        if t >= knot {
+                            let k = 0.04 * (j as f64 + 3. * knot).sin();
+                            let z = t - knot;
+                            a[0] += 3. * k * z * z;
+                            a[1] += 6. * k * z;
+                            a[2] += 6. * k;
+                        }
+                    }
+                    a
+                };
+                p.push(jet[order]);
+            }
+        }
+    }
+    p
+}
+
+fn inner(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+fn gap(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| {
+            assert!(a.is_finite() && b.is_finite());
+            (a - b).abs() / (1. + b.abs())
+        })
+        .fold(0., f64::max)
+}
+fn draw(n: usize, seed: usize) -> Vec<f64> {
+    (0..n)
+        .map(|i| ((i + seed) as f64 * 1.31).sin() * 0.1)
+        .collect()
+}
+fn case(n: usize, d: usize, power: f64, moving: bool) -> (Vec<f64>, Vec<f64>) {
+    let s = grid(n, power);
+    let mut p = data(&s, d, if moving { [0.1, 0.17] } else { [0.; 2] });
+    for j in 0..d {
+        p[j] += 0.13 * j as f64;
+        p[d + j] += 0.3 * j as f64;
+        p[2 * d + j] += 0.7 * j as f64;
+        if n >= 193 {
+            p[d + j] *= n as f64;
+            p[2 * d + j] *= (n as f64).powi(2);
+        }
+    }
+    (s, p)
+}
+fn compare(s: &[f64], d: usize, stops: &[usize], o: Options, p: &[f64]) -> Run<f64> {
+    let spec = Spec::new(s, d, stops, o).unwrap();
+    let cpu = spec.solve(Inputs::new(p, true)).unwrap();
+    let r = Run::new(s, d, stops, o, p);
+    let diag = r.diag();
+    assert_eq!(
+        r.status(),
+        [cpu.result().status as i32],
+        "{o:?} n={} d={d} gpu={diag:?} cpu={:?}",
+        s.len(),
+        cpu.result().diagnostics
+    );
+    assert!(
+        cpu.result().feasible(),
+        "{o:?} n={} d={d} {diag:?}",
+        s.len()
+    );
+    assert_eq!(cpu.has_sensitivities(), diag[15] == 0.);
+    let forward = gap(&r.out(), &cpu.result().output);
+    let mut a = vec![0.; spec.output_len()];
+    let mut b = vec![0.; p.len()];
+    let dir = draw(b.len(), 103);
+    let w = draw(a.len(), 104);
+    cpu.jvp(&dir, &mut a).unwrap();
+    cpu.vjp(&w, &mut b).unwrap();
+    let j = gap(&r.product(JerkMode::Jvp, &dir), &a);
+    assert_eq!(r.errors(), [0]);
+    let v = gap(&r.product(JerkMode::Vjp, &w), &b);
+    assert_eq!(r.errors(), [0]);
+    println!(
+        "parity {:?} n={} d={d} s1={:.4e} stops={stops:?} forward={forward:e} jvp={j:e} vjp={v:e} residual={:e} condition={:e} iterations={}/{}/{} shifts={}",
+        o.model,
+        s.len(),
+        s[1],
+        diag[7],
+        diag[12],
+        diag[0],
+        diag[1],
+        diag[4],
+        diag[5]
+    );
+    assert!(forward < 1e-10 && j < 1e-10 && v < 1e-10);
+    r
+}
+#[test]
+fn parity() {
+    for model in MODELS {
+        for (n, d) in [
+            (3, 1),
+            (13, 2),
+            (49, 3),
+            (193, 7),
+            (256, 1),
+            (257, 2),
+            (512, 3),
+            (1024, 1),
+        ] {
+            for power in [1., 1.6] {
+                let (s, p) = case(n, d, power, power > 1.);
+                let stops = if n == 13 || n == 193 {
+                    vec![n / 2]
+                } else {
+                    vec![]
+                };
+                compare(
+                    &s,
+                    d,
+                    &stops,
+                    Options {
+                        model,
+                        ..Default::default()
+                    },
+                    &p,
+                );
+            }
+        }
+    }
+}
+#[test]
+fn differential() {
+    for model in MODELS {
+        let (s, p) = case(13, 3, 1.6, true);
+        let o = Options {
+            model,
+            ..Default::default()
+        };
+        let r = compare(&s, 3, &[6], o, &p);
+        upload(r.input, &vec![f64::NAN; p.len()]);
+        for seed in 103..109 {
+            let d = draw(p.len(), seed);
+            let w = draw(r.c.output_len(), 2 * seed);
+            let a = r.product(JerkMode::Jvp, &d);
+            let b = r.product(JerkMode::Vjp, &w);
+            assert_eq!(r.errors(), [0]);
+            let dot = (inner(&a, &w) - inner(&b, &d)).abs();
+            let eval = |h: f64| {
+                let x: Vec<_> = p.iter().zip(&d).map(|(a, b)| a + h * b).collect();
+                let q = Run::new(&s, 3, &[6], o, &x);
+                assert_eq!(q.status(), [0]);
+                q.out()
+            };
+            let h = 1e-5;
+            let fd: Vec<_> = eval(h)
+                .iter()
+                .zip(eval(-h))
+                .map(|(a, b)| (a - b) / (2. * h))
+                .collect();
+            let err = gap(&a, &fd);
+            let weighted = (inner(&fd, &w) - inner(&b, &d)).abs();
+            println!("FD {model:?} seed={seed} jvp={err:e} vjp={weighted:e} dot={dot:e}");
+            assert!(dot < 1e-12 && err < 2e-7 && weighted < 2e-7);
+        }
+    }
+}
+#[test]
+fn scalar() {
+    let s = grid(3, 1.);
+    for model in MODELS {
+        let mut p = data(&s, 1, [0.; 2]);
+        let o = Options {
+            model,
+            ..Default::default()
+        };
+        p[5..8].fill(0.);
+        let r = Run::new(&s, 1, &[], o, &p);
+        assert_ne!(r.status(), [0]);
+        assert_eq!(r.out(), [0.; 8]);
+        p[5..8].fill(1.);
+        p[3] = 1.;
+        p[6] = 3.;
+        assert!(compare(&s, 1, &[], o, &p).diag()[4] > 0.);
+        if model == Model::A {
+            continue;
+        }
+        p[3] = 0.;
+        p[5..8].fill(1e-10);
+        p[2] = 1e6;
+        let r = Run::new(&s, 1, &[], o, &p);
+        assert_eq!(r.status(), [0]);
+        let mut dir = [0.; 14];
+        dir[2] = 1.;
+        let mut w = [0.; 8];
+        w[2] = 1.;
+        let a = r.product(JerkMode::Jvp, &dir)[2];
+        let b = r.product(JerkMode::Vjp, &w)[2];
+        println!("small {model:?} x={} jvp={a} vjp={b}", r.out()[2]);
+        assert!((r.out()[2] / 8_420_730_130.647_243 - 1.).abs() < 1e-8);
+        for v in [a, b] {
+            assert!((v / 2_325.722_15 - 1.).abs() < 1e-5);
+        }
+        for ends in [[0., 1.], [1., 0.]] {
+            let mut p = data(&s, 1, ends);
+            p[2] = 0.25;
+            let r = compare(&s, 1, &[], o, &p);
+            assert!((r.out()[2] - 0.5750297677216659).abs() < 1e-10);
+            p[1] = 1.;
+            p[3] *= 1.8;
+            p[4] *= 1.8;
+            assert_eq!(Run::new(&s, 1, &[], o, &p).status(), [2]);
+        }
+    }
+    let s = grid(4, 1.);
+    let mut p = data(&s, 1, [0.; 2]);
+    let t = 0.3 * s[2] * (1. - s[2]);
+    p[15] = -0.5;
+    p[2] = 1.0001 * t.sqrt() * (0.3 + 0.5 * t);
+    let r = compare(
+        &s,
+        1,
+        &[],
+        Options {
+            model: Model::B,
+            beta: 0.3,
+            ..Default::default()
+        },
+        &p,
+    );
+    assert!(r.diag()[5] > 0.);
+    let res = get(r.g.residual, 1)[0];
+    println!("shifted backward {res:e}");
+    assert!(res <= 128. * f64::EPSILON);
+}
+
+#[test]
+fn mixed() {
+    let s = grid(3, 1.);
+    let o = Options::default();
+    let mut p = data(&s, 2, [0.; 2]);
+    p[11] = 0.7;
+    let valid = Run::new(&s, 2, &[], o, &p);
+    let w = draw(valid.c.output_len(), 103);
+    let grad = valid.product(JerkMode::Vjp, &w);
+    for b in [1, 3, 32, 256, 1024] {
+        let mut x = p.repeat(b);
+        let mut weights = w.repeat(b);
+        let mut expected = vec![];
+        for (i, lane) in x.chunks_exact_mut(p.len()).enumerate() {
+            let status = match i % 4 {
+                0 => 0,
+                1 => {
+                    lane[6] = -1.;
+                    2
+                }
+                2 => {
+                    lane[6] = 2.;
+                    3
+                }
+                _ => {
+                    lane[0] = f64::NAN;
+                    1
+                }
+            };
+            expected.push(status);
+            if status != 0 {
+                weights[i * w.len()..(i + 1) * w.len()].fill(if i % 3 == 1 {
+                    f64::NAN
+                } else {
+                    7.
+                });
+            }
+        }
+        let r = Run::new(&s, 2, &[], o, &x);
+        assert_eq!(r.status(), expected);
+        let g = r.product(JerkMode::Vjp, &weights);
+        let y = r.out();
+        for (i, &status) in expected.iter().enumerate() {
+            let col = &g[i * p.len()..(i + 1) * p.len()];
+            if status == 0 {
+                assert_eq!(col, grad)
+            } else {
+                assert!(
+                    col.iter()
+                        .chain(&y[i * w.len()..(i + 1) * w.len()])
+                        .all(|&v| v == 0.)
+                );
+            }
+        }
+        let out = r.product(JerkMode::BatchReduce, &weights);
+        let total: Vec<_> = grad.iter().map(|a| a * b.div_ceil(4) as f64).collect();
+        assert!(gap(&out, &total) < 1e-13);
+        assert_eq!(r.errors(), vec![0; b]);
+        weights[0] = f64::NAN;
+        r.product(JerkMode::BatchReduce, &weights);
+        assert_eq!(r.errors()[0], 2);
+        for lane in x.chunks_exact_mut(p.len()) {
+            lane[6] = -1.;
+        }
+        let failed = Run::new(&s, 2, &[], o, &x);
+        assert_eq!(
+            failed.product(JerkMode::BatchReduce, &weights),
+            vec![0.; p.len()]
+        );
+        assert_eq!(failed.errors(), vec![0; b]);
+        println!("masked batch={b} ok");
+    }
+    let mut x = p.repeat(3);
+    x[p.len() + 11] = 1.;
+    let r = Run::new(&s, 2, &[], o, &x);
+    assert_eq!(r.status(), [0; 3]);
+    assert_eq!(r.diag()[31], 2.);
+    r.product(JerkMode::Vjp, &w.repeat(3));
+    assert_eq!(r.errors(), [0, 1, 0]);
+}
+#[test]
+fn shapes_and_streams() {
+    let o = Options::default();
+    for (b, n, d) in [
+        (65537, 3, 1),
+        (1, 1025, 2),
+        (1, 3, usize::MAX),
+        (65536, 1024, 7),
+    ] {
+        assert!(JerkLayout::new(b, n, d, o).is_err());
+    }
+    let (s, p) = case(13, 2, 1., false);
+    let a = Run::new(&s, 2, &[], o, &p);
+    let mut q = p.clone();
+    q[0] = 1.5;
+    let b = Run::new(&s, 2, &[], o, &q);
+    assert_ne!(a.dev.stream, b.dev.stream);
+    let first = a.out();
+    let second = b.out();
+    assert_ne!(first, second);
+    for _ in 0..3 {
+        a.launch();
+        b.launch();
+    }
+    b.dev.sync();
+    a.dev.sync();
+    assert_eq!(a.out(), first);
+    assert_eq!(b.out(), second);
+}
+#[test]
+fn quantized() {
+    for model in MODELS {
+        let o = Options {
+            model,
+            ..Default::default()
+        };
+        for n in [3, 13, 49, 257] {
+            let (s, p) = case(n, 2, 1., true);
+            let round = |v: &[f64]| v.iter().map(|&a| a as f32).collect::<Vec<_>>();
+            let widen = |v: &[f32]| v.iter().map(|&a| a as f64).collect::<Vec<_>>();
+            let x = round(&p);
+            let a = Run::new(&s, 2, &[], o, &x);
+            let b = Run::new(&s, 2, &[], o, &widen(&x));
+            assert_eq!(a.status(), b.status());
+            assert_eq!(b.status(), [0]);
+            assert_eq!(a.out(), round(&b.out()));
+            for mode in [JerkMode::Jvp, JerkMode::Vjp] {
+                let dir = round(&draw(
+                    if matches!(mode, JerkMode::Jvp) {
+                        p.len()
+                    } else {
+                        a.c.output_len()
+                    },
+                    103,
+                ));
+                let y = a.product(mode, &dir);
+                let z = b.product(mode, &widen(&dir));
+                assert_eq!(a.errors(), [0]);
+                assert_eq!(b.errors(), [0]);
+                assert_eq!(y, round(&z));
+            }
+            println!("rounded {model:?} n={n} exact f32 casts");
+        }
+    }
+}
+#[test]
+fn timings() {
+    for n in [13, 49, 256] {
+        let (s, p) = case(n, 1, 1., false);
+        for b in [1, 32, 256, 1024] {
+            let r = Run::new(&s, 1, &[], Options::default(), &p.repeat(b));
+            if b == 1 && n == 13 {
+                for k in 0..3 {
+                    println!(
+                        "kernel={k} regs static_shared local {:?}",
+                        r.dev.gpu.attributes(k).unwrap()
+                    );
+                }
+            }
+            assert_eq!(r.status(), vec![0; b]);
+            let seed = draw(p.len(), 103).repeat(b);
+            upload(r.g.seed.cast_mut().cast(), &seed);
+            let mut times = [0.; 3];
+            for (k, t) in times.iter_mut().enumerate() {
+                let launch = || {
+                    if k == 0 {
+                        r.launch()
+                    } else {
+                        unsafe {
+                            r.dev
+                                .gpu
+                                .products(
+                                    r.c,
+                                    r.g,
+                                    if k == 1 { JerkMode::Jvp } else { JerkMode::Vjp },
+                                )
+                                .unwrap()
+                        }
+                    }
+                };
+                launch();
+                r.dev.sync();
+                let start = Instant::now();
+                for _ in 0..5 {
+                    launch();
+                }
+                r.dev.sync();
+                *t = start.elapsed().as_secs_f64() * 2e5;
+                if k != 0 {
+                    assert_eq!(r.errors(), vec![0; b]);
+                }
+            }
+            println!(
+                "timing n={n} B={b} scratch={} dynamic_shared={} us {times:?}",
+                r.c.scratch_len() * b * 8,
+                n * 32
+            );
+        }
+    }
+}
+
+#[test]
+fn stationary_and_reversing() {
+    let s = grid(13, 1.);
+    for model in MODELS {
+        let o = Options {
+            model,
+            ..Default::default()
+        };
+        for reverse in [false, true] {
+            let mut p = data(&s, 2, [0.; 2]);
+            for (i, &t) in s.iter().enumerate() {
+                p[9 + 2 * i] = if reverse { 2. * t - 1. } else { 0. };
+                p[9 + 2 * i + 2 * s.len()] = if reverse { 2. } else { 0. };
+            }
+            compare(&s, 2, &[], o, &p);
+        }
+    }
+}
+#[test]
+fn precision_and_mask() {
+    let s = grid(3, 1.);
+    let p = data(&s, 1, [1e-25, 0.]);
+    let x = p.iter().map(|&v| v as f32).collect::<Vec<_>>();
+    let a = Run::new(&s, 1, &[], Options::default(), &x);
+    assert_eq!(a.status(), [4]);
+    assert_eq!(a.out(), [0.; 8]);
+    assert_eq!(a.product(JerkMode::Jvp, &[f32::NAN; 14]), [0.; 8]);
+    assert_eq!(a.errors(), [0]);
+    let b = Run::new(&s, 1, &[], Options::default(), &p);
+    assert_eq!(b.status(), [0]);
+    let mut seed = [0.; 14];
+    seed[6] = f64::INFINITY;
+    b.product(JerkMode::Jvp, &seed);
+    assert_eq!(b.errors(), [2]);
+    let stops = Run::new(&s, 1, &[1], Options::default(), &p);
+    assert_eq!(stops.status(), [3]);
+    let mut invalid = s.clone();
+    invalid[1] = 1.;
+    assert_eq!(
+        Run::new(&invalid, 1, &[], Options::default(), &p).status(),
+        [1]
+    );
+}
+#[test]
+fn quantized_differences() {
+    let (s, p) = case(13, 2, 1., true);
+    let x = p.iter().map(|&v| v as f32).collect::<Vec<_>>();
+    let dir = draw(p.len(), 103)
+        .iter()
+        .map(|&v| v as f32)
+        .collect::<Vec<_>>();
+    for model in MODELS {
+        let o = Options {
+            model,
+            ..Default::default()
+        };
+        let r = Run::new(&s, 2, &[], o, &x);
+        assert_eq!(r.status(), [0]);
+        let j = r.product(JerkMode::Jvp, &dir);
+        let eval = |h: f32| {
+            let p = x
+                .iter()
+                .zip(&dir)
+                .map(|(a, b)| a + h * b)
+                .collect::<Vec<_>>();
+            let q = Run::new(&s, 2, &[], o, &p);
+            assert_eq!(q.status(), [0]);
+            q.out()
+        };
+        for h in [0.0025, 0.005, 0.01] {
+            let fd = eval(h)
+                .into_iter()
+                .zip(eval(-h))
+                .map(|(a, b)| (a - b) / (2. * h));
+            let e = fd
+                .zip(&j)
+                .map(|(a, b)| (a - b).abs() / (1. + b.abs()))
+                .fold(0f32, f32::max);
+            println!("f32 FD {model:?} h={h} max={e:e}");
+            assert!(e < 0.003);
+        }
+    }
+}
