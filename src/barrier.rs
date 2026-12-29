@@ -312,7 +312,7 @@ impl<'a> Newton<'a> {
                 }
             }
         }
-        for (c, s) in self.rows.iter().zip(slacks[offset..].as_chunks::<2>().0) {
+        for (c, s) in self.rows.iter().zip(slacks[offset..].chunks_exact(2)) {
             for (sign, slack) in [(-1., s[0]), (1., s[1])] {
                 let d = c.derivative.map(|v| v / slack);
                 for (k, &a) in d.iter().enumerate() {
@@ -434,7 +434,7 @@ impl<'a> Newton<'a> {
             }
         }
         let offset = s.len() - 2 * self.rows.len();
-        for (c, pair) in self.rows.iter().zip(s[offset..].as_chunks::<2>().0) {
+        for (c, pair) in self.rows.iter().zip(s[offset..].chunks_exact(2)) {
             let i = c.i;
             let ds = c.derivative[0].mul_add(y[i] - x[i], c.derivative[1] * (y[i + 1] - x[i + 1]));
             change -= self.mu * ((ds / pair[0]).ln_1p() + (-ds / pair[1]).ln_1p());
@@ -729,13 +729,12 @@ impl Grid {
                     iterations += 1;
                     continue;
                 }
-                if solver.mu == options.mu
-                    && matches!(trial, Err(Failure::IllConditioned))
-                    && let Some(seed) = restarts.on_target_failure.take()
-                {
-                    (solver.mu, x, s) = (seed.mu, seed.x, seed.slacks);
-                    centered = None;
-                    continue;
+                if solver.mu == options.mu && matches!(trial, Err(Failure::IllConditioned)) {
+                    if let Some(seed) = restarts.on_target_failure.take() {
+                        (solver.mu, x, s) = (seed.mu, seed.x, seed.slacks);
+                        centered = None;
+                        continue;
+                    }
                 }
                 if solver.mu > options.mu {
                     solver.backoff(options.mu, centered.take(), &mut restarts, &mut x, &mut s);

@@ -10,7 +10,7 @@ mkdir -p "$dir"
 dir=$(cd "$dir" && pwd -P)
 mkdir "$dir/env"
 unset PYTHONPATH PYTHONHOME
-uv venv --python 3.11 "$dir/env"
+uv venv --python 3.12 "$dir/env"
 py="$dir/env/bin/python"
 uv pip install --python "$py" numpy==1.26.4 scipy==1.13.1 matplotlib==3.9.2
 if [[ "$version" == 0.6.2 ]]; then
@@ -20,7 +20,7 @@ if [[ "$version" == 0.6.2 ]]; then
     uv pip install --python "$py" cython==0.29.37 setuptools==75.3.0 wheel==0.45.1
     uv pip install --python "$py" --no-build-isolation --no-deps "$dir/upstream"
 else
-    sha256=ef8d59140999f30658ce3db11d67b15c82215154f5c3403d96f92597596c2924
+    sha256=62051b0b695fbc2738d62083f96b00129546f30443d0b2ae00aebae8a7766adc
     uv pip install --python "$py" --only-binary :all: --no-deps --require-hashes -r - <<< "toppra==$version --hash=sha256:$sha256"
 fi
 "$py" -I -c 'import sys, toppra, importlib.metadata as m

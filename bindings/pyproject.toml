@@ -1,11 +1,11 @@
 [build-system]
-requires = ["maturin>=1.10,<2"]
+requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
 name = "chronopath"
 version = "0.1.0"
-requires-python = ">=3.10"
+requires-python = ">=3.12,<3.13"
 dependencies = ["numpy>=1.26"]
 
 [tool.maturin]
@@ -13,5 +13,5 @@ module-name = "chronopath._native"
 python-source = "python"
 
 [project.optional-dependencies]
-torch = ["torch>=2.2"]
-jax = ["jax==0.12.2"]
+torch = ["torch>=2.4"]
+jax = ["jax>=0.12.0", "jaxlib>=0.12.0,<=0.12.2", "scipy>=1.13"]

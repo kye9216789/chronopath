@@ -1,10 +1,10 @@
 ChronoPath compatibility for toppra
 ===================================
 
-Install `chronopath-toppra-compat` in a fresh environment without upstream
+Install `chronopath-toppra-compat` in a fresh CPython 3.12 environment without upstream
 `toppra` because both packages write to the same namespace. Installation
-requires `chronopath==0.1.0` and pulls in SciPy for spline interpolation.
-The core wheel alone requires only NumPy and exposes `chronopath.toppra`.
+requires `chronopath==0.1.0` and pulls in SciPy 1.13 or later for spline interpolation.
+The core wheel alone requires only NumPy 1.26 or later and exposes `chronopath.toppra`.
 Its torch and jax extras are optional.
 
 Use `import toppra` with the default solver or `solver_wrapper="chronopath"`.

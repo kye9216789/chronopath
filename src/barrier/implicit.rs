@@ -89,10 +89,10 @@ impl Block {
         };
         let selected = endpoint * b;
         let mixed = selected + opposite * signed_da / span;
-        if mixed.loses_bits(selected, CANCELLATION_BITS)
-            && let Some(scaled) = self.scaled_tangent(k, da, db, selected)
-        {
-            return Some(scaled);
+        if mixed.loses_bits(selected, CANCELLATION_BITS) {
+            if let Some(scaled) = self.scaled_tangent(k, da, db, selected) {
+                return Some(scaled);
+            }
         }
         Some(mixed)
     }
@@ -767,10 +767,10 @@ impl OwnedLinearization {
             for (k, &[a, b, low, high]) in block.mixed.iter().enumerate() {
                 let state_term = Wide::of(db) * b;
                 let mut mixed = Wide::of(da) * a + state_term;
-                if mixed.loses_bits(state_term, CANCELLATION_BITS)
-                    && let Some(tangent) = block.endpoint_tangent(k, da, db, span, &self.p.x)
-                {
-                    mixed = tangent;
+                if mixed.loses_bits(state_term, CANCELLATION_BITS) {
+                    if let Some(tangent) = block.endpoint_tangent(k, da, db, span, &self.p.x) {
+                        mixed = tangent;
+                    }
                 }
                 let r = &mut rhs[block.i + k];
                 *r = *r - mixed - Wide::of(dl) * low - Wide::of(du) * high;

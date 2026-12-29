@@ -192,6 +192,7 @@ from importlib import metadata, util
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.tags import sys_tags
 from packaging.utils import parse_wheel_filename
 
@@ -201,14 +202,19 @@ for filename, name in zip(sys.argv[1:], ("chronopath", "chronopath-toppra-compat
     dist, version, _, tags = parse_wheel_filename(wheel.name)
     assert dist == name and str(version) == metadata.version(name)
     assert tags.intersection(sys_tags()), tags
+    assert SpecifierSet(metadata.metadata(name)["Requires-Python"]) == SpecifierSet(">=3.12,<3.13")
     requirements = [Requirement(r) for r in metadata.requires(name)]
     required = {str(r) for r in requirements if not r.marker or r.marker.evaluate({"extra": ""})}
     if name == "chronopath":
+        assert all(t.interpreter == t.abi == "cp312" for t in tags), tags
         assert required == {"numpy>=1.26"}, required
+        extras = {r.name: r.specifier for r in requirements if r.marker and r.marker.evaluate({"extra": "jax"})}
+        assert extras == {"jax": SpecifierSet(">=0.12.0"), "jaxlib": SpecifierSet(">=0.12.0,<=0.12.2"),
+                          "scipy": SpecifierSet(">=1.13")}, extras
         policy = "macosx_15_0_arm64" if platform.system() == "Darwin" else r"manylinux_2_\d+_x86_64"
         assert all(re.fullmatch(policy, t.platform) for t in tags), tags
     else:
-        assert required == {f"chronopath=={core}", "scipy"}, required
+        assert required == {f"chronopath=={core}", "scipy>=1.13"}, required
         assert [str(t) for t in tags] == ["py3-none-any"]
     print(hashlib.sha256(wheel.read_bytes()).hexdigest(), wheel.name)
 if len(sys.argv) == 2:
