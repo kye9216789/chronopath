@@ -1,0 +1,374 @@
+use chronopath::jerk::*;
+const MODELS: [Model; 1] = [Model::A];
+fn grid(n: usize, power: f64) -> Vec<f64> {
+    (0..n)
+        .map(|i| (i as f64 / (n - 1) as f64).powf(power))
+        .collect()
+}
+fn data(s: &[f64], d: usize, ends: [f64; 2]) -> Vec<f64> {
+    let mut p = vec![2.; d];
+    p.extend(vec![3.; d]);
+    p.extend(vec![20.; d]);
+    p.extend(ends);
+    for order in 0..3 {
+        for &t in s {
+            for j in 0..d {
+                let jet = if j == 0 {
+                    [1., 0., 0.]
+                } else if d <= 3 {
+                    if j == 1 {
+                        [2. * t, 2., 0.]
+                    } else {
+                        [3. * t * t, 6. * t, 6.]
+                    }
+                } else {
+                    let mut a = [0.3 + 0.08 * j as f64, 0., 0.];
+                    for knot in [0., 0.31, 0.64] {
+                        if t >= knot {
+                            let k = 0.04 * (j as f64 + 3. * knot).sin();
+                            let z = t - knot;
+                            a[0] += 3. * k * z * z;
+                            a[1] += 6. * k * z;
+                            a[2] += 6. * k;
+                        }
+                    }
+                    a
+                };
+                p.push(jet[order]);
+            }
+        }
+    }
+    p
+}
+fn spec(s: &[f64], d: usize, stops: &[usize], model: Model, beta: f64) -> Spec {
+    Spec::new(
+        s,
+        d,
+        stops,
+        Options {
+            model,
+            beta,
+            ..Options::default()
+        },
+    )
+    .unwrap()
+}
+fn solve(s: &Spec, p: &[f64]) -> Prepared {
+    let sol = s.solve(Inputs::new(p, true)).unwrap();
+    assert!(sol.result().feasible(), "{:?}", sol.result());
+    assert!(sol.result().diagnostics.residual < 1e-9);
+    assert!(sol.result().diagnostics.min_pivot > 0.);
+    sol
+}
+fn close(a: f64, b: f64, tol: f64) {
+    assert!((a - b).abs() <= tol, "{a} vs {b}, tolerance {tol}")
+}
+#[test]
+fn structure_and_stops() {
+    let g = grid(9, 1.);
+    for stops in [&[0, 3], &[2, 2], &[4, 3], &[3, 8]] {
+        assert!(Spec::new(&g, 1, stops, Options::default()).is_err())
+    }
+    for d in [0, usize::MAX] {
+        assert!(Spec::new(&g, d, &[], Options::default()).is_err())
+    }
+    for g in [&[0., 0., 1.], &[0., f64::NAN, 1.], &[0., 1., 2.]] {
+        assert!(Spec::new(g, 1, &[], Options::default()).is_err())
+    }
+    let p = data(&g, 1, [0.; 2]);
+    for stops in [&[1, 4], &[4, 5], &[3, 7]] {
+        assert_eq!(
+            spec(&g, 1, stops, Model::A, 0.05)
+                .solve(Inputs::new(&p, true))
+                .unwrap()
+                .result()
+                .status,
+            Status::Unresolved
+        );
+    }
+    for model in MODELS {
+        let s = spec(&g, 1, &[2, 5], model, 0.05);
+        assert_eq!(
+            s.free_indices(),
+            [
+                None,
+                Some(0),
+                None,
+                Some(1),
+                Some(2),
+                None,
+                Some(3),
+                Some(4),
+                None
+            ]
+        );
+        let sol = solve(&s, &p);
+        for i in [2, 5] {
+            assert_eq!(sol.x().unwrap()[i], 0.);
+            assert_eq!(sol.result().output[18 + i - 1], 0.);
+        }
+        for k in 0..p.len() {
+            let mut bad = p.clone();
+            bad[k] = f64::NAN;
+            assert!(matches!(
+                s.solve(Inputs::new(&bad, true)),
+                Err(JerkError::InvalidInput(_))
+            ))
+        }
+    }
+}
+#[test]
+fn multistart() {
+    for n in [13, 25, 49] {
+        for power in [1., 1.6] {
+            for d in [2, 3, 7] {
+                for stop in [false, true] {
+                    let g = grid(n, power);
+                    let p = data(&g, d, if stop { [0.; 2] } else { [0.1; 2] });
+                    let stops = if stop { vec![n / 2] } else { vec![] };
+                    for model in MODELS {
+                        let run = |beta| solve(&spec(&g, d, &stops, model, beta), &p);
+                        println!("case {n} {power} {d} {stop} {model:?}");
+                        let a = run(0.05);
+                        let b = run(0.3);
+                        let diag = &a.result().diagnostics;
+                        let mut max = 0.0_f64;
+                        for (u, v) in a.result().output.iter().zip(&b.result().output) {
+                            max = max.max((u - v).abs());
+                        }
+                        println!(
+                            "result {} {:.3e} {:.3e} {:.3e} {:.3e} {} {}",
+                            a.result().duration(),
+                            diag.residual,
+                            diag.condition,
+                            diag.scaled_condition,
+                            max,
+                            diag.shifts,
+                            diag.anchors
+                        );
+                        close(a.result().duration(), b.result().duration(), 1e-9);
+                        assert!(max < 1e-8);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn inner(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+fn products(s: &Spec, p: &[f64], d: usize) {
+    let sol = solve(s, p);
+    let mut seed = 103u64;
+    let mut draw = |n: usize| {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((seed >> 11) as f64) * 2_f64.powi(-52) - 1.
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut jvp = vec![0.; s.output_len()];
+    let mut vjp = vec![0.; p.len()];
+    let mut gap = 0.0_f64;
+    let mut weights = Vec::new();
+    for _ in 0..6 {
+        let dir = draw(p.len());
+        weights = draw(jvp.len());
+        assert!(sol.jvp(&dir, &mut jvp).unwrap() <= 128. * f64::EPSILON);
+        assert!(sol.vjp(&weights, &mut vjp).unwrap() <= 128. * f64::EPSILON);
+        gap = gap.max((inner(&jvp, &weights) - inner(&dir, &vjp)).abs());
+    }
+    assert!(gap < 1e-12, "{gap:e}");
+    let mut max = 0.0_f64;
+    let mut weighted = 0.0_f64;
+    for col in 0..p.len() {
+        let mut dir = vec![0.; p.len()];
+        dir[col] = 1.;
+        sol.jvp(&dir, &mut jvp).unwrap();
+        let shifted = |delta| {
+            let mut q = p.to_vec();
+            q[col] += delta;
+            solve(s, &q)
+        };
+        let right = (3 * d..3 * d + 2).contains(&col) && p[col] == 0.;
+        let mut coarse = vec![0.; jvp.len()];
+        for h in [1e-5, 2e-6] {
+            let plus = shifted(h);
+            let other = shifted(if right { 2. * h } else { -h });
+            let third = right.then(|| shifted(3. * h));
+            let fd = plus
+                .result()
+                .output
+                .iter()
+                .zip(&other.result().output)
+                .zip(&sol.result().output)
+                .enumerate()
+                .map(|(i, ((&a, &b), &v))| {
+                    if let Some(c) = &third {
+                        (18. * (a - v) - 9. * (b - v) + 2. * (c.result().output[i] - v)) / (6. * h)
+                    } else {
+                        (a - b) / (2. * h)
+                    }
+                })
+                .collect::<Vec<_>>();
+            for (row, (&a, &b)) in jvp.iter().zip(&fd).enumerate() {
+                let err = (a - b).abs();
+                max = max.max(err);
+                assert!(
+                    err < 2e-7 + 2e-6 * b.abs(),
+                    "column {col} row {row} {a} {b}"
+                );
+                if h == 1e-5 {
+                    coarse[row] = b
+                } else if row == 0 || row == fd.len() - 1 {
+                    let scale = if right { 125. } else { 25. };
+                    close(a, b + (b - coarse[row]) / (scale - 1.), 1e-8)
+                }
+            }
+            if h != 1e-5 {
+                let b = inner(&weights, &fd);
+                let a = inner(&weights, &coarse);
+                let scale = if right { 125. } else { 25. };
+                weighted = weighted.max((b + (b - a) / (scale - 1.) - vjp[col]).abs());
+            }
+        }
+    }
+    assert!(weighted < 5e-7);
+    println!(
+        "derivatives {:?} {d} {:?} {:?} {max:e} {weighted:e} {gap:e}",
+        sol.result().model,
+        &p[3 * d..3 * d + 2],
+        s.free_indices()
+    );
+}
+#[test]
+fn every_column() {
+    for model in MODELS {
+        for d in [1, 2] {
+            for stops in [vec![], vec![3]] {
+                for ends in [[0., 0.], [0.08, 0.09]] {
+                    let g = grid(7, 1.6);
+                    let mut p = data(&g, d, ends);
+                    if d == 2 {
+                        p[1] = 0.55;
+                        p[3] = 1.2;
+                        p[5] = 6.;
+                    }
+                    products(&spec(&g, d, &stops, model, 0.05), &p, d);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cap_switch_stationary_and_reversal() {
+    let g = grid(13, 1.);
+    let mut p = data(&g, 2, [0.; 2]);
+    let s = spec(&g, 2, &[], Model::A, 0.05);
+    for i in 0..g.len() {
+        p[8 + 2 * i + 1] = 1.;
+    }
+    let tied = solve(&s, &p);
+    assert!(!tied.has_sensitivities());
+    assert!(
+        s.prepare_batch(&[Inputs::new(&p, true)])
+            .unwrap()
+            .batch_reduce(&vec![0.; s.output_len()])
+            .is_err()
+    );
+    p[8 + 12] = 0.;
+    p[8 + 13] = 0.;
+    assert_eq!(
+        s.solve(Inputs::new(&p, true)).unwrap().result().status,
+        Status::InsufficientAccuracy
+    );
+    for model in MODELS {
+        for reverse in [false, true] {
+            let mut p = data(&g, 2, [0.; 2]);
+            for (i, &t) in g.iter().enumerate() {
+                p[9 + 2 * i] = if reverse { 2. * t - 1. } else { 0. };
+                p[9 + 2 * g.len() + 2 * i] = if reverse { 2. } else { 0. };
+            }
+            let s = spec(&g, 2, &[], model, 0.05);
+            let before = solve(&s, &p);
+            for pair in p[8..].chunks_exact_mut(2) {
+                pair.swap(0, 1)
+            }
+            let after = solve(&s, &p);
+            close(before.result().duration(), after.result().duration(), 1e-10);
+        }
+    }
+}
+
+#[test]
+fn restoration_snapshot_and_sample_motion() {
+    let g = grid(3, 1.);
+    for model in MODELS {
+        let s = spec(&g, 1, &[], model, 0.05);
+        let mut p = data(&g, 1, [1., 0.]);
+        p[6] = 3.;
+        let sol = solve(&s, &p);
+        assert!(sol.result().diagnostics.restoration_iterations > 0);
+        let mut dir = vec![0.; p.len()];
+        dir[3] = 1.;
+        let mut dy = vec![0.; s.output_len()];
+        sol.jvp(&dir, &mut dy).unwrap();
+        let h = 1e-5;
+        p[3] += h;
+        let plus = solve(&s, &p);
+        p[3] -= 2. * h;
+        let minus = solve(&s, &p);
+        let end = dy.len() - 1;
+        close(
+            dy[end],
+            (plus.result().output[end] - minus.result().output[end]) / (2. * h),
+            1e-8,
+        );
+        let tau = 0.37 * sol.result().duration();
+        let frozen = tau + 0.5 * tau * tau * dy[4];
+        assert!((frozen - dy[end]).abs() > 1e-4);
+        p.fill(f64::NAN);
+        let mut again = vec![0.; dy.len()];
+        sol.jvp(&dir, &mut again).unwrap();
+        assert_eq!(dy, again);
+    }
+}
+#[test]
+fn full_two_span_and_moving_cap() {
+    let g = grid(3, 1.);
+    for model in MODELS {
+        let s = spec(&g, 1, &[], model, 0.05);
+        let mut p = data(&g, 1, [0.; 2]);
+        p[2] = 1.;
+        products(&s, &p, 1);
+    }
+    let s = spec(&g, 2, &[], Model::A, 0.05);
+    let mut p = data(&g, 2, [0.; 2]);
+    p[1] = 0.8;
+    let sol = solve(&s, &p);
+    let mut dir = vec![0.; p.len()];
+    dir[1] = 1.;
+    let mut y = vec![0.; s.output_len()];
+    sol.jvp(&dir, &mut y).unwrap();
+    let h = 1e-5;
+    p[1] += h;
+    let plus = solve(&s, &p);
+    p[1] -= 2. * h;
+    let minus = solve(&s, &p);
+    close(
+        y[0],
+        (plus.result().duration() - minus.result().duration()) / (2. * h),
+        1e-8,
+    );
+    let t = sol.x().unwrap()[1];
+    let velocity_only = 0.02 * 0.8 / (0.8_f64.powi(2) - t).powi(2);
+    let mut velocity_seed = vec![0.; p.len()];
+    velocity_seed[0] = 1.;
+    let mut other = vec![0.; y.len()];
+    sol.jvp(&velocity_seed, &mut other).unwrap();
+    let frozen = other[0] * velocity_only / (0.04 / (4. - t).powi(2));
+    assert!((y[0] - frozen).abs() > 1e-5);
+}
