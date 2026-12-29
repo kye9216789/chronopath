@@ -7,7 +7,14 @@ jax_python=
 qualify_only=false
 regressions=false
 strict_cuda=false
-if [[ ${1:-} == --qualify ]]; then
+jerk_only=false
+if [[ ${1:-} == --jerk-check ]]; then
+    [[ $# == 3 ]] || { echo "Expected --jerk-check PYTHON BACKEND" >&2; exit 2; }
+    jerk_only=true
+    interpreter=$2
+    jerk_backend=$3
+    set --
+elif [[ ${1:-} == --qualify ]]; then
     if [[ $# == 5 && $5 == --with-regressions ]]; then
         regressions=true
     elif [[ $# != 4 ]]; then
@@ -147,12 +154,37 @@ for module in modules:
     names = {name for path, name in passed if path == module}
     assert names, f"No passed calls in {module}"
     print(f"{module.name}: {len(names)} passed")
+    if module.name == "test_jerk_contract.py":
+        import hashlib
+        digest = hashlib.sha256(("\n".join(sorted(names))+"\n").encode()).hexdigest()
+        assert len(names) == 216 and sum("Native" in n for n in names) == 44
+        assert digest == "fef38b60ad221460cbd5947086490b69e45e45dc673704bdffb854259fdf575c", digest
+    if module.name == "test_jerk_torch.py" and framework == "torch":
+        assert "test_graph_replay" in names
+    if module.name == "test_jerk_jax.py":
+        assert "test_jit_transforms" in names
     if module.name == "test_resident_torch.py":
         assert "test_capture" in names and any(n.startswith("test_steps[cuda-") for n in names)
     if module.name == "test_resident_jax.py":
         assert any(n.startswith("test_steps[") for n in names)
 PY
 }
+jerk_tests=("$root"/bindings/tests/test_jerk_{contract,native}.py)
+jerk_check() {
+    local python=$1 backend=$2
+    local suites=("${jerk_tests[@]}")
+    case "$backend" in
+        cpu) ;;
+        torch-cpu|jax-cpu) suites+=("$root/bindings/tests/test_jerk_${backend%-cpu}.py") ;;
+        *) echo "Unsupported CPU jerk backend" >&2; return 2 ;;
+    esac
+    CP_JERK_BACKEND="$backend" JAX_ENABLE_X64=1 JAX_PLATFORMS=cpu CUDA_VISIBLE_DEVICES="" \
+        require_tests "$python" cpu "${suites[@]}"
+}
+if $jerk_only; then
+    jerk_check "$interpreter" "$jerk_backend"
+    exit
+fi
 qualify() (
     local interpreter=$1 target=$2 core compat mode py
     "$interpreter" -I -S - "$target" "$3" <<'PY'
@@ -245,6 +277,7 @@ PY
                 "$py" -I -m pip check
                 JAX_PLATFORMS=cpu CUDA_VISIBLE_DEVICES="" \
                     require_tests "$py" cpu "${regression_tests[@]}"
+                jerk_check "$py" cpu
             fi
         fi
     done
@@ -287,7 +320,8 @@ assert has_cuda() == ('$backend' == 'cuda')"
     if [[ $backend == cuda ]]; then
         local suites=("$root/bindings/tests/test_cuda_$name.py" "$root/bindings/tests/test_resident_$name.py" "${regression_tests[@]}")
         if [[ $name == torch ]]; then suites=("$root/bindings/tests/test_cuda.py" "${suites[@]}"); fi
-        require_tests "$python" "$name" "${suites[@]}"
+        suites+=("${jerk_tests[@]}" "$root/bindings/tests/test_jerk_$name.py")
+        CP_JERK_BACKEND="$name-cuda" JAX_ENABLE_X64=1 require_tests "$python" "$name" "${suites[@]}"
         if $strict_cuda; then exit 0; fi
         for file in "${suites[@]}" "$root/bindings/tests/test_cuda.py"; do set -- "$@" --ignore="$file"; done
     fi
