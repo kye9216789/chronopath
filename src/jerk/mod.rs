@@ -12,6 +12,8 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
     A,
+    B,
+    CThenB,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {

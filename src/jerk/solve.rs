@@ -167,19 +167,33 @@ impl<'a> Solver<'a> {
             .map(|(&v, k)| k.map_or(v, |i| eta.mul_add(step[i], v)))
             .collect()
     }
-    fn direction(&mut self, pt: Point, sys: System) -> Result<(Vec<f64>, f64), Failure> {
+    fn direction(&mut self, pt: Point, mut sys: System) -> Result<(Vec<f64>, f64), Failure> {
+        let size = sys.h.norm();
+        let min = sys.h.0.iter().map(|r| r[0]).fold(0., f64::min);
         let rhs = sys.g.iter().map(|v| -v).collect::<Vec<_>>();
-        let shift = 0.;
-        if let Some(f) = sys.h.factor(shift) {
-            let (step, res) = f
-                .solve(&rhs, |v, y| pt.apply(None, shift, v, y))
-                .ok_or(ACCURACY)?;
-            let slope = sys.g.iter().zip(&step).map(|(a, b)| a * b).sum::<f64>();
-            if slope < 0. && slope.is_finite() {
-                *self.scratch = f.into_bands();
-                self.diag.linear_residual = res;
-                return Ok((step, slope));
+        let mut shift = 0.;
+        for _ in 0..12 {
+            if let Some(f) = sys.h.factor(shift) {
+                let (step, res) = f
+                    .solve(&rhs, |v, y| pt.apply(None, shift, v, y))
+                    .ok_or(ACCURACY)?;
+                let slope = sys.g.iter().zip(&step).map(|(a, b)| a * b).sum::<f64>();
+                if slope < 0. && slope.is_finite() {
+                    *self.scratch = f.into_bands();
+                    self.diag.linear_residual = res;
+                    return Ok((step, slope));
+                }
             }
+            if !matches!(pt.stage, Stage::Exact) || shift > size {
+                return Err(ACCURACY);
+            }
+            shift = if shift == 0. {
+                1e-8 * size - min
+            } else {
+                shift * 10.
+            };
+            self.diag.shifts += 1;
+            sys = pt.system(None, Bands::default()).ok_or(ACCURACY)?;
         }
         Err(ACCURACY)
     }
@@ -252,6 +266,28 @@ impl<'a> Solver<'a> {
         let options = self.s.options;
         let stage = Stage::target(options.model);
         let mut x = self.seed(stage)?;
+        if options.model == Model::CThenB {
+            for _ in 0..40 {
+                let anchor = x.clone();
+                if self
+                    .point(&x, Stage::Exact)
+                    .system(None, Bands::default())
+                    .ok_or(ACCURACY)?
+                    .residual()
+                    <= 1e-5
+                {
+                    break;
+                }
+                self.diag.anchors += 1;
+                let inner = self.newton(&mut x, Stage::Frozen(&anchor), 1e-10);
+                if inner.is_err() {
+                    self.diag.inexact_anchors += 1;
+                }
+                if x == anchor {
+                    break;
+                }
+            }
+        }
         let tol = options
             .tolerance
             .unwrap_or(if self.s.count > 15 { 1e-10 } else { 2e-12 });

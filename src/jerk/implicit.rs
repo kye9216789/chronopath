@@ -84,18 +84,36 @@ impl Point<'_> {
                 let l = st.coefficients(jet);
                 let limit = 2 * s.d + j;
                 let mut column = |param: usize, da: f64, dl: Triple, dj: f64, dalpha: f64| {
-                    let shape = 0.5 * alpha * (3. - t * alpha * alpha);
-                    let db = shape * dj + 1.5 * p[limit] * (1. - t * alpha * alpha) * dalpha;
-                    let dc = -0.5 * alpha.powi(2) * (alpha * dj + 3. * p[limit] * dalpha);
-                    for sign in [-1., 1.] {
+                    if matches!(stage, Stage::Exact) {
+                        let c = combine(-a * a, E, -2. * t * a, l);
+                        let dc = combine(
+                            -2. * a * da,
+                            E,
+                            1.,
+                            combine(-2. * t * da, l, -2. * t * a, dl),
+                        );
                         slack(
                             i - 1,
-                            p[limit] * shape + sign * a,
-                            combine(-0.5 * p[limit] * alpha.powi(3), E, sign, l),
+                            p[limit].powi(2) - t * a * a,
+                            c,
                             param,
-                            db + sign * da,
-                            combine(dc, E, sign, dl),
+                            2. * p[limit] * dj - 2. * t * a * da,
+                            dc,
                         );
+                    } else {
+                        let shape = 0.5 * alpha * (3. - t * alpha * alpha);
+                        let db = shape * dj + 1.5 * p[limit] * (1. - t * alpha * alpha) * dalpha;
+                        let dc = -0.5 * alpha.powi(2) * (alpha * dj + 3. * p[limit] * dalpha);
+                        for sign in [-1., 1.] {
+                            slack(
+                                i - 1,
+                                p[limit] * shape + sign * a,
+                                combine(-0.5 * p[limit] * alpha.powi(3), E, sign, l),
+                                param,
+                                db + sign * da,
+                                combine(dc, E, sign, dl),
+                            );
+                        }
                     }
                 };
                 column(limit, 0., [0.; 3], 1., 0.);

@@ -1,5 +1,5 @@
 use chronopath::jerk::*;
-const MODELS: [Model; 1] = [Model::A];
+const MODELS: [Model; 3] = [Model::A, Model::B, Model::CThenB];
 fn grid(n: usize, power: f64) -> Vec<f64> {
     (0..n)
         .map(|i| (i as f64 / (n - 1) as f64).powf(power))
@@ -62,6 +62,43 @@ fn solve(s: &Spec, p: &[f64]) -> Prepared {
 }
 fn close(a: f64, b: f64, tol: f64) {
     assert!((a - b).abs() <= tol, "{a} vs {b}, tolerance {tol}")
+}
+#[test]
+fn braking_and_status() {
+    let g = grid(3, 1.);
+    let s = spec(&g, 1, &[], Model::B, 0.05);
+    for ends in [[1., 0.], [0., 1.]] {
+        let mut p = data(&g, 1, ends);
+        p[2] = 0.25;
+        let sol = solve(&s, &p);
+        close(sol.x().unwrap()[1], 0.5750297677216659, 1e-10);
+        p[1] = 1.;
+        p[3] *= 1.8;
+        p[4] *= 1.8;
+        let mut input = Inputs::new(&p, true);
+        assert_eq!(s.solve(input).unwrap().result().status, Status::Infeasible);
+        for a in [[1., 0.], [0., -1.]] {
+            input.accelerations = a;
+            assert_eq!(s.solve(input).unwrap().result().status, Status::Unresolved);
+        }
+        assert_eq!(
+            s.solve(Inputs::new(&p, false)).unwrap().result().status,
+            Status::Unresolved
+        );
+    }
+    for (v, status) in [
+        (-0.1, Status::Infeasible),
+        (2., Status::Unresolved),
+        (2.1, Status::Infeasible),
+    ] {
+        assert_eq!(
+            s.solve(Inputs::new(&data(&g, 1, [v, 0.]), true))
+                .unwrap()
+                .result()
+                .status,
+            status
+        );
+    }
 }
 #[test]
 fn structure_and_stops() {
@@ -155,6 +192,33 @@ fn multistart() {
     }
 }
 
+#[test]
+
+fn shifted() {
+    let g = grid(4, 1.);
+    let mut p = data(&g, 1, [0.; 2]);
+    let t = 0.3 * g[2] * (1. - g[2]);
+    p[15] = -0.5;
+    p[2] = 1.0001 * t.sqrt() * (0.3 + 0.5 * t);
+    let s = spec(&g, 1, &[], Model::B, 0.3);
+    let sol = solve(&s, &p);
+    assert!(sol.result().diagnostics.shifts > 0);
+    let mut w = vec![0.; s.output_len()];
+    w[0] = 1.;
+    let mut grad = vec![0.; p.len()];
+    let residual = sol.vjp(&w, &mut grad).unwrap();
+    assert!(residual <= 128. * f64::EPSILON);
+    let h = 1e-6;
+    p[2] += h;
+    let a = solve(&s, &p).result().duration();
+    p[2] -= 2. * h;
+    let b = solve(&s, &p).result().duration();
+    close(grad[2], (a - b) / (2. * h), 1e-7);
+    println!(
+        "shift count {} backward residual {residual:e}",
+        sol.result().diagnostics.shifts
+    );
+}
 fn inner(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -264,6 +328,78 @@ fn every_column() {
 }
 
 #[test]
+fn mask_and_parallel_parity() {
+    let g = grid(13, 1.);
+    let s = spec(&g, 1, &[], Model::B, 0.05);
+    let p = data(&g, 1, [0.; 2]);
+    let mut bad = p.clone();
+    bad[3] = -1.;
+    let mut invalid = p.clone();
+    invalid[0] = f64::NAN;
+    let lanes = [
+        Inputs::new(&p, true),
+        Inputs::new(&bad, true),
+        Inputs::new(&p, false),
+        Inputs::new(&invalid, true),
+    ]
+    .repeat(8);
+    let batch = s.prepare_batch(&lanes).unwrap();
+    let y = s.output_len();
+    let mut weights = vec![f64::NAN; y * lanes.len()];
+    let mut directions = vec![f64::NAN; p.len() * lanes.len()];
+    let mut reference = vec![0.; p.len()];
+    for (i, sol) in batch.lanes().iter().enumerate() {
+        assert_eq!(
+            sol.result().status,
+            [
+                Status::Ok,
+                Status::Infeasible,
+                Status::Unresolved,
+                Status::InvalidInput
+            ][i % 4]
+        );
+        if i % 4 != 3 {
+            assert_eq!(
+                sol.result().output,
+                s.solve(lanes[i]).unwrap().result().output
+            )
+        }
+        if i % 4 == 0 {
+            weights[i * y..(i + 1) * y].fill(1.);
+            directions[i * p.len()..(i + 1) * p.len()].fill(1.);
+            sol.vjp(&vec![1.; y], &mut reference).unwrap();
+        } else {
+            assert_eq!(sol.result().output, vec![0.; y]);
+            if i % 4 == 1 {
+                weights[i * y..(i + 1) * y].fill(123.);
+            }
+        }
+    }
+    let j = batch.jvp(&directions).unwrap();
+    let v = batch.vjp(&weights).unwrap();
+    for (i, lane) in batch.lanes().iter().enumerate() {
+        let mut jref = vec![1.; y];
+        let mut vref = vec![1.; p.len()];
+        lane.jvp(&directions[i * p.len()..(i + 1) * p.len()], &mut jref)
+            .unwrap();
+        lane.vjp(&weights[i * y..(i + 1) * y], &mut vref).unwrap();
+        assert_eq!(j[i * y..(i + 1) * y], jref);
+        assert_eq!(v[i * p.len()..(i + 1) * p.len()], vref);
+    }
+    assert_eq!(
+        batch.batch_reduce(&weights).unwrap(),
+        reference.iter().map(|v| 8. * v).collect::<Vec<_>>()
+    );
+    weights[0] = f64::NAN;
+    assert!(batch.batch_reduce(&weights).is_err());
+    let failed = s.prepare_batch(&lanes[1..4]).unwrap();
+    assert_eq!(
+        failed.batch_reduce(&weights[y..4 * y]).unwrap(),
+        vec![0.; p.len()]
+    );
+    assert!(failed.batch_reduce(&[]).is_err());
+}
+#[test]
 fn cap_switch_stationary_and_reversal() {
     let g = grid(13, 1.);
     let mut p = data(&g, 2, [0.; 2]);
@@ -285,6 +421,7 @@ fn cap_switch_stationary_and_reversal() {
         s.solve(Inputs::new(&p, true)).unwrap().result().status,
         Status::InsufficientAccuracy
     );
+    solve(&spec(&g, 2, &[], Model::B, 0.05), &p);
     for model in MODELS {
         for reverse in [false, true] {
             let mut p = data(&g, 2, [0.; 2]);
