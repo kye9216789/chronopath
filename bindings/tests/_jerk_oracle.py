@@ -1,5 +1,6 @@
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import lru_cache
 from typing import Literal, Protocol
 
 import numpy as np
@@ -74,9 +75,9 @@ class Trajectory:
 class JerkProblem:
     path: Path
     s: np.ndarray
-    v_lim: float
-    a_lim: float
-    j_lim: float
+    v_lim: float | np.ndarray
+    a_lim: float | np.ndarray
+    j_lim: float | np.ndarray
     boundary: tuple = (0.0, 0.0, 0.0, 0.0)
     mode: Literal["sampled", "continuous"] = "sampled"
     mu: float = 0.01
@@ -84,6 +85,15 @@ class JerkProblem:
     controls: np.ndarray | None = None
     torque_limits: tuple | None = None
     rnea: object | None = None
+
+    @property
+    def limits(self):
+        return np.stack(
+            [
+                np.broadcast_to(limit, (len(self.path.pieces[0]),))
+                for limit in (self.v_lim, self.a_lim, self.j_lim)
+            ]
+        )
 
     def parameters(self):
         return np.r_[
@@ -95,20 +105,33 @@ class JerkProblem:
         ]
 
     def perturb(self, p):
-        controls = None if self.controls is None else p[7:].reshape(self.controls.shape)
+        i = 0
+        limits = []
+        for value in (self.v_lim, self.a_lim, self.j_lim):
+            end = i + np.size(value)
+            limits.append(p[i:end] if np.ndim(value) else p[i])
+            i = end
+        controls = (
+            None if self.controls is None else p[i + 4 :].reshape(self.controls.shape)
+        )
         return replace(
             self,
-            v_lim=p[0],
-            a_lim=p[1],
-            j_lim=p[2],
-            boundary=tuple(p[3:7]),
+            v_lim=limits[0],
+            a_lim=limits[1],
+            j_lim=limits[2],
+            boundary=tuple(p[i : i + 4]),
             controls=controls,
             path=self.path if controls is None else bezier(controls),
         )
 
 
+class JerkSensitivities(Protocol):
+    def jvp(self, tangent: np.ndarray) -> np.ndarray: ...
+    def vjp(self, cotangent: np.ndarray) -> np.ndarray: ...
+
+
 @dataclass(frozen=True)
-class JerkSensitivities:
+class DenseSensitivities:
     parameters: np.ndarray
     jacobian: np.ndarray
 
@@ -141,6 +164,9 @@ class JerkSolution:
 class JerkSolver(Protocol):
     def solve(self, problem: JerkProblem, backward: bool = True) -> JerkSolution: ...
     def batch(self, problems: list[JerkProblem]) -> list[JerkSolution]: ...
+    def batch_reduce(
+        self, problems: list[JerkProblem], weights: np.ndarray
+    ) -> np.ndarray: ...
 
 
 def roots_in(poly, width):
@@ -315,13 +341,15 @@ def implicit(H, mixed, outputs, z, p, shift=0.0):
         raise np.linalg.LinAlgError("conditioning")
     dz = np.linalg.solve(H + shift * np.eye(len(z)), -mixed)
     direct = complex_jacobian(lambda a: outputs(z, a), p)
-    return JerkSensitivities(
+    return DenseSensitivities(
         p, direct + complex_jacobian(lambda y: outputs(y, p), z) @ dz
     )
 
 
 class Sampled:
     def __init__(self, p, model):
+        if any(np.real(p.boundary[1::2])):
+            raise NotImplementedError("sampled endpoint accelerations")
         self.p, self.model = p, model
         h = np.diff(p.s)
         eye = np.eye(len(p.s))
@@ -341,7 +369,14 @@ class Sampled:
         self.joints = q1.shape[1]
         self.C = np.repeat(eye[self.free], self.joints, axis=0)
         self.R = self.L[self.free - 1].reshape(-1, len(eye))
-        self.cap = p.v_lim**2 / q1[self.free, 0] ** 2
+        V, A, J = p.limits
+        self.J = np.tile(J, len(self.free))
+        if model == "A":
+            ratios = (q1[self.free] / V) ** 2
+            peak = ratios[np.arange(len(self.free)), ratios.real.argmax(axis=1)]
+            if np.any(peak.real == 0):
+                raise ArithmeticError("unbounded speed anchor")
+            self.cap = 1 / peak
         velocity = rows(q1**2, eye)
         accel = np.concatenate(
             [
@@ -357,10 +392,9 @@ class Sampled:
                 -accel.reshape(-1, len(eye)),
             ]
         )
-        self.bounds = np.repeat(
-            [0, p.v_lim**2, p.a_lim, p.a_lim],
-            [len(self.free), len(eye) * self.joints, *([len(h) * 2 * self.joints] * 2)],
-        )
+        self.bounds = np.r_[
+            np.zeros(len(self.free)), np.tile(V**2, len(eye)), np.tile(A, 4 * len(h))
+        ]
         self.h = h
         self.W = (eye[1:] + eye[:-1])[:, self.free]
 
@@ -405,10 +439,12 @@ class Sampled:
         if self.model == "A" or anchor is not None:
             y = np.repeat(self.cap if self.model == "A" else anchor, self.joints)
             for sign in (-1, 1):
-                d = tangent(p.j_lim, t, y) + sign * linear
+                d = tangent(self.J, t, y) + sign * linear
                 if d.real.min() <= 0:
                     return None
-                G = (sign * R - p.j_lim * C / (2 * y[:, None] ** 1.5)) / d[:, None]
+                G = (sign * R - self.J[:, None] * C / (2 * y[:, None] ** 1.5)) / d[
+                    :, None
+                ]
                 value -= mu * np.log(d).sum()
                 g -= mu * G.sum(axis=0)
                 H += mu * G.T @ G
@@ -417,7 +453,7 @@ class Sampled:
                 g -= mu * C.T @ (1 / t)
                 H += mu * (C.T / t**2) @ C
         else:
-            d = p.j_lim**2 - t * linear**2
+            d = self.J**2 - t * linear**2
             if d.real.min() <= 0:
                 return None
             G = (linear[:, None] ** 2 * C + (2 * t * linear)[:, None] * R) / d[:, None]
@@ -448,11 +484,11 @@ class Sampled:
                 if np.linalg.norm(self.system(z)[1], np.inf) < 1e-5:
                     break
         z = newton(self.system, z, tol)
+        np.linalg.cholesky(self.system(z)[2])
         result = self.profile(z)
         if not backward:
             return result
         H = self.system(z, z if frozen else None)[2]
-        np.linalg.cholesky(H)
         params = p.parameters()
 
         def at(a):
@@ -494,16 +530,27 @@ def basis(t):
     )
 
 
+def span_count(p):
+    intervals = np.clip(np.ceil(1.2 / np.sqrt(p.mu)), 12, 120)
+    return max(len(p.s) // 2, int(intervals))
+
+
+@lru_cache(maxsize=8)
+def collocation(count):
+    B = basis(np.linspace(0, 0.5, count + 1))
+    mat = np.zeros((4, 2 * (count + 1), 12))
+    mat[:, : count + 1, :6] = B
+    mat[:, count + 1 :, 6:] = B
+    return mat
+
+
 class Hermite:
     def __init__(self, p, mat=None):
         self.p = p
         if mat is not None:
             self.mat = mat
             return
-        self.B = basis(np.linspace(0, 0.5, len(p.s) // 2 + 1))
-        self.mat = np.zeros((4, 2 * len(self.B[0]), 12))
-        self.mat[:, : len(self.B[0]), :6] = self.B
-        self.mat[:, len(self.B[0]) :, 6:] = self.B
+        self.mat = collocation(span_count(p))
 
     def states(self, z):
         T = z[0]
@@ -523,7 +570,7 @@ class Hermite:
         y = np.stack([q * v, r * v**2 + q * a, k * v**3 + 3 * r * v * a + q * j])
         powers = np.arange(1, 4)[:, None, None]
         y = y / T**powers
-        lim = np.array([p.v_lim, p.a_lim, p.j_lim])[:, None, None]
+        lim = p.limits[:, None, :]
         slack = lim**2 - y**2
         if slack.real.min() <= 0:
             return None
@@ -572,7 +619,7 @@ class Hermite:
             Poly(_HERMITE @ y / T ** np.arange(6)) for y in np.split(states, 2)
         )
         traj = Trajectory(np.array([0, T / 2, T]), pieces)
-        s, v, a, j = self.mat @ states
+        s, v, a, j = collocation(len(self.p.s) // 2) @ states
         _, q, r, k = self.p.path.jets(s)
         jerk = (q * j[:, None] + 3 * r * (v * a)[:, None] + k * v[:, None] ** 3) / T**3
         sample = self.p.path.jets(pieces[0](0.37 * T), 0)[0]
@@ -582,12 +629,26 @@ class Hermite:
 
     def solve(self, backward=True, shift=0.0):
         p = self.p
-        z = np.array([4.0, 0.5, 1.875, 0.0])
+        _, q, r, k = p.path.jets(p.s)
+        V, A, J = p.limits
+        speed = 1.875 * abs(q)
+        peak_acceleration = 10 / np.sqrt(3)
+        acceleration = peak_acceleration * abs(q) + 1.875**2 * abs(r)
+        jerk = 60 * abs(q) + 3 * 1.875 * peak_acceleration * abs(r) + 1.875**3 * abs(k)
+        scale = max(
+            np.max(speed / V),
+            np.sqrt(np.max(acceleration / A)),
+            np.cbrt(np.max(jerk / J)),
+        )
+        if scale == 0:
+            return JerkSolution(JerkStatus.InsufficientAccuracy)
+        z = np.array([1.2 * scale, 0.5, 1.875, 0.0])
         if self.system(_SHARE @ z) is None:
             return JerkSolution(JerkStatus.Unresolved)
-        full = _SHARE @ newton(self.reduced, z)
+        full = _SHARE @ newton(self.reduced, z, 1e-10 if p.mu < 0.001 else 2e-12)
         result = self.profile(full)
         if not backward:
+            np.linalg.cholesky(self.reduced(full[:4])[2])
             return result
         params = p.parameters()
         H = complex_jacobian(lambda y: self.system(y)[1], full)
@@ -626,17 +687,13 @@ def scalar(J=1.0, mu=0.1, frozen=False, shift=0.0):
     return x, 96 * mu * J * x**2 / D**2 / (H + shift)
 
 
-def masked(lanes, width, leak=False):
-    ok = np.array([lane.feasible for lane in lanes])
-    values = np.array(
-        [
-            np.r_[lane.duration, lane.sensitivities.jacobian[0]]
-            if lane.feasible
-            else np.full(width + 1, np.nan)
-            for lane in lanes
-        ]
+def regular_joins(path):
+    return all(
+        abs(a.deriv(order)(t) - b.deriv(order)(t)) <= 1e-10
+        for t, left, right in zip(path.breaks[1:-1], path.pieces, path.pieces[1:])
+        for a, b in zip(left, right, strict=True)
+        for order in range(3)
     )
-    return values * ok[:, None] if leak else np.where(ok[:, None], values, 0.0)
 
 
 @dataclass(frozen=True)
@@ -660,7 +717,9 @@ class DenseSolver:
             or p.s.ndim != 1
             or len(p.s) < 3
             or not np.isfinite(p.parameters()).all()
-            or min(p.v_lim, p.a_lim, p.j_lim, p.mu) <= 0
+            or not np.isfinite(p.mu)
+            or p.mu <= 0
+            or np.any(p.limits <= 0)
             or not np.isfinite(p.s).all()
             or not np.all(np.diff(p.s) > 0)
             or p.s[0] != 0
@@ -674,22 +733,34 @@ class DenseSolver:
             or p.stops[-1] >= len(p.s) - 1
         ):
             raise ValueError("invalid interior stops")
-        if p.mode == "sampled" and np.any(np.diff([0, *p.stops, len(p.s) - 1]) < 2):
+        if p.mode == "sampled" and (
+            a
+            or b
+            or not regular_joins(p.path)
+            or np.any(np.diff([0, *p.stops, len(p.s) - 1]) < 2)
+        ):
             return JerkSolution(JerkStatus.Unresolved)
         _, q, r, _ = p.path.jets(np.array([0.0, 1.0]))
         speed = q * np.array([[v], [w]])
         accel = q * np.array([[a], [b]]) + r * np.array([[v * v], [w * w]])
         if (
             min(v, w) < 0
-            or np.max(abs(speed)) > p.v_lim
-            or np.max(abs(accel)) > p.a_lim
+            or np.any(abs(speed) > p.v_lim)
+            or (p.mode == "continuous" and np.any(abs(accel) > p.a_lim))
         ):
             return JerkSolution(JerkStatus.Infeasible)
-        if len(p.path.pieces) == 1 and np.array_equal(p.path.pieces[0][0].coef, [0, 1]):
-            if v * v - w * w > 2 * p.a_lim or (
-                a == 0 and w == 0 and 2 * v * np.sqrt(2 * v / p.j_lim) / 3 > 1
-            ):
-                return JerkSolution(JerkStatus.Infeasible)
+        if len(p.path.pieces) == 1:
+            for axis, A, J in zip(p.path.pieces[0], *p.limits[1:], strict=True):
+                if np.array_equal(axis.coef, [0, 1]) and (
+                    abs(v * v - w * w) > 2 * A
+                    or (
+                        p.mode == "continuous"
+                        and a == 0
+                        and w == 0
+                        and 2 * v * np.sqrt(2 * v / J) / 3 > 1
+                    )
+                ):
+                    return JerkSolution(JerkStatus.Infeasible)
         try:
             if self.model == "D":
                 if (
@@ -720,13 +791,34 @@ class DenseSolver:
     def batch(self, problems):
         return [self.solve(p) for p in problems]
 
+    def batch_reduce(self, problems, weights):
+        gradient = np.zeros(len(problems[0].parameters()))
+        for lane, weight in zip(self.batch(problems), weights, strict=True):
+            if lane.feasible:
+                gradient += lane.sensitivities.vjp(weight)
+        return gradient
 
-def independent_sampled(p, x, model):
+
+def polynomial_jets(path, s, order=3):
+    s = np.asarray(s)
+    index = np.searchsorted(path.breaks[1:-1], s.real, side="right")
+    jets = np.empty((order + 1, s.size, len(path.pieces[0])))
+    for i, piece in enumerate(path.pieces):
+        mask = index.ravel() == i
+        for joint, axis in enumerate(piece):
+            for r in range(order + 1):
+                jets[r, mask, joint] = axis.deriv(r)(s.ravel()[mask])
+    return jets.reshape((order + 1,) + s.shape + (-1,))
+
+
+def independent_sampled(p, x, model, geometry=None):
+    if any(p.boundary[1::2]):
+        raise NotImplementedError("sampled endpoint accelerations")
     v = np.sqrt(x)
     h = np.diff(p.s)
     dt = 2 * h / (v[:-1] + v[1:])
     u = np.diff(x) / (2 * h)
-    _, q, r, k = p.path.jets(p.s)
+    _, q, r, k = polynomial_jets(p.path, p.s) if geometry is None else geometry
     acc = [
         q[i] * u[:, None] + r[i] * x[i, None] for i in (slice(None, -1), slice(1, None))
     ]
@@ -736,58 +828,139 @@ def independent_sampled(p, x, model):
         + 3 * r[1:-1] * (h[1:] * u[:-1] + h[:-1] * u[1:])[:, None]
     ) / (h[1:] + h[:-1])[:, None] + k[1:-1] * x[1:-1, None]
     jerk = v[1:-1, None] * L
-    rows = [x[interior], (p.v_lim**2 - q * q * x[:, None]).ravel()]
+    rows = [x[interior], (np.square(p.v_lim) - q * q * x[:, None]).ravel()]
     for a in acc:
         rows.extend([(p.a_lim - a).ravel(), (p.a_lim + a).ravel()])
     if model == "A":
-        cap = (p.v_lim / q[interior, 0]) ** 2
-        bound = p.j_lim * (1.5 - 0.5 * x[interior] / cap) / np.sqrt(cap)
-        rows.extend(
-            [(bound[:, None] + sign * L[interior - 1]).ravel() for sign in (-1, 1)]
-        )
+        slope = np.max(np.abs(q[interior]) / p.v_lim, axis=1)
+        if np.any(slope == 0):
+            raise ArithmeticError("unbounded speed anchor")
+        bound = p.j_lim * ((1.5 - 0.5 * x[interior] * slope**2) * slope)[:, None]
+        rows.extend([(bound + sign * L[interior - 1]).ravel() for sign in (-1, 1)])
     else:
-        rows.append((p.j_lim**2 - jerk[interior - 1] ** 2).ravel())
+        rows.append((np.square(p.j_lim) - jerk[interior - 1] ** 2).ravel())
     return dt, u, jerk, np.concatenate(rows)
 
 
 def external_minimum(p, model):
     from scipy.optimize import minimize
-    from scipy.interpolate import BPoly
+    from scipy.interpolate import BPoly, PPoly
 
+    V, A, J = p.limits
+    v0, a0, v1, a1 = p.boundary
     if model == "D":
+        if p.stops:
+            raise NotImplementedError("interior stops require more spans")
         initial = [4.0, 0.5, 1.875, 0.0]
+        if p.controls is not None:
+            path = BPoly(p.controls[:, None, :], [0, 1])
+        else:
+            degree = max(axis.degree() for piece in p.path.pieces for axis in piece)
+            coefficients = np.zeros((degree + 1, len(p.path.pieces), len(V)))
+            for i, piece in enumerate(p.path.pieces):
+                for j, axis in enumerate(piece):
+                    c = axis(Poly([p.path.breaks[i], 1])).coef
+                    coefficients[-len(c) :, i, j] = c[::-1]
+            path = PPoly(coefficients, p.path.breaks)
+
+        def clock(z):
+            T, s, v, a = z
+            return BPoly.from_derivatives(
+                [0, T / 2, T], [[0, v0, a0], [s, v / T, a / T**2], [1, v1, a1]]
+            )
 
         def objective(z):
-            T, s, v, a = z
+            T = z[0]
             if T <= 0:
                 return 1e10
-            time = BPoly.from_derivatives(
-                [0, T / 2, T], [[0, 0, 0], [s, v / T, a / T**2], [1, 0, 0]]
-            )
-            path = BPoly(p.controls[:, None, :], [0, 1])
+            time = clock(z)
             rows = []
             for i in (0, 1):
                 span = BPoly(time.c[:, i : i + 1], time.x[i : i + 2])
-                grid = np.linspace(*span.x, len(p.s) // 2 + 1)
+                grid = np.linspace(*span.x, span_count(p) + 1)
                 x, w, b, c = [span(grid, nu=r)[:, None] for r in range(4)]
+                if w.min() < -1e-10 or x.min() < -1e-10 or x.max() > 1 + 1e-10:
+                    return 1e10
                 q, r, k = [path(x[:, 0], nu=n) for n in (1, 2, 3)]
                 rows.extend(
                     [
-                        (p.v_lim**2 - (q * w) ** 2).ravel(),
-                        (p.a_lim**2 - (q * b + r * w * w) ** 2).ravel(),
-                        (p.j_lim**2 - (q * c + 3 * r * w * b + k * w**3) ** 2).ravel(),
+                        (V**2 - (q * w) ** 2).ravel(),
+                        (A**2 - (q * b + r * w * w) ** 2).ravel(),
+                        (J**2 - (q * c + 3 * r * w * b + k * w**3) ** 2).ravel(),
                     ]
                 )
             slack = np.concatenate(rows)
             return T - p.mu * np.log(slack).sum() if slack.min() > 0 else 1e10
+
+        for _ in range(8):
+            if objective(initial) < 1e10:
+                break
+            initial[0] *= 1.5
     else:
-        initial = 0.8 * p.s[1:-1] * (1 - p.s[1:-1])
+        if a0 or a1 or not regular_joins(p.path):
+            raise NotImplementedError("sampled boundary or join")
+        h = np.diff(p.s)
+        fixed = np.array([0, *p.stops, len(h)])
+        free = np.setdiff1d(np.arange(len(p.s)), fixed)
+        base = np.zeros_like(p.s, dtype=float)
+        base[[0, -1]] = v0**2, v1**2
+        knots = p.s[fixed]
+        grid = p.s[free]
+        right = np.searchsorted(knots, grid)
+        initial = np.interp(grid, knots, base[fixed]) + 0.8 * (
+            grid - knots[right - 1]
+        ) * (knots[right] - grid)
+        _, q, r, k = polynomial_jets(p.path, p.s)
+        if model == "A":
+            envelope = np.min(
+                np.divide(
+                    V,
+                    abs(q[free]),
+                    out=np.full_like(q[free], np.inf),
+                    where=q[free] != 0,
+                ),
+                axis=1,
+            )
+            if not np.isfinite(envelope).all():
+                raise ArithmeticError("unbounded speed anchor")
+
+        def profile(z):
+            x = base.copy()
+            x[free] = z
+            return x
 
         def objective(z):
             if z.min() <= 0:
                 return 1e10
-            dt, _, _, slack = independent_sampled(p, np.r_[0, z, 0], model)
-            return dt.sum() - p.mu * np.log(slack).sum() if slack.min() > 0 else 1e10
+            x = profile(z)
+            speed = np.sqrt(x)
+            u = np.diff(x) / (2 * h)
+            rows = [z, (V**2 - (q * speed[:, None]) ** 2).ravel()]
+            for offset in (0, 1):
+                i = np.arange(len(h)) + offset
+                acc = q[i] * u[:, None] + r[i] * x[i, None]
+                rows.append((A**2 - acc**2).ravel())
+            left = free - 1
+            weight = h[left] / (h[left] + h[free])
+            avg = u[left] + weight * (u[free] - u[left])
+            slope = 2 * (u[free] - u[left]) / (h[left] + h[free])
+            linear = (
+                q[free] * slope[:, None]
+                + 3 * r[free] * avg[:, None]
+                + k[free] * z[:, None]
+            )
+            if model == "A":
+                bound = (
+                    J
+                    * (3 - z[:, None] / envelope[:, None] ** 2)
+                    / (2 * envelope[:, None])
+                )
+                rows.extend([(bound - linear).ravel(), (bound + linear).ravel()])
+            else:
+                rows.append((J**2 - z[:, None] * linear**2).ravel())
+            slack = np.concatenate(rows)
+            duration = np.sum(2 * h / (speed[:-1] + speed[1:]))
+            return duration - p.mu * np.log(slack).sum() if slack.min() > 0 else 1e10
 
     result = minimize(
         objective,
@@ -799,19 +972,14 @@ def external_minimum(p, model):
     if not result.success or result.fun >= 1e10:
         raise ArithmeticError(result.message)
     if model == "D":
-        T, s, v, a = result.x
-        time = BPoly.from_derivatives(
-            [0, T / 2, T], [[0, 0, 0], [s, v / T, a / T**2], [1, 0, 0]]
-        )
-        from scipy.interpolate import PPoly
-
+        time = clock(result.x)
         traj = Trajectory(
             time.x, tuple(Poly(c[::-1]) for c in PPoly.from_bernstein_basis(time).c.T)
         )
-        verify_continuous_jerk(p.path, traj, p.v_lim, p.a_lim, p.j_lim)
-        return T
-    dt, _, jerk, slack = independent_sampled(p, np.r_[0, result.x, 0], model)
-    if slack.min() <= 0 or abs(jerk).max() > p.j_lim:
+        verify_continuous_jerk(p.path, traj, V, A, J, boundary=p.boundary)
+        return result.x[0]
+    dt, _, jerk, slack = independent_sampled(p, profile(result.x), model)
+    if slack.min() <= 0 or np.any(abs(jerk) > J):
         raise ArithmeticError("external sampled violation")
     return dt.sum()
 
