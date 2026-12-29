@@ -1,8 +1,10 @@
 from dataclasses import dataclass
 from enum import Enum
+from numbers import Real
 
 import numpy as np
 
+from ..._endpoints import parse_speed
 from ...retime import (
     RetimeStatus,
     _cpu_rows,
@@ -149,12 +151,8 @@ class ParameterizationAlgorithm:
 
 
 class ReachabilityAlgorithm(ParameterizationAlgorithm):
-    def _intervals(self, key, sdmin, sdmax):
-        if not 0 <= sdmin <= sdmax or not np.isfinite(sdmin):
-            raise ValueError("invalid speed interval")
-        if any(v > 0 and float(v) ** 2 == 0 for v in (sdmin, sdmax)):
-            raise ValueError("squared endpoint speed underflow")
-        interval = (float(sdmin) ** 2, float(sdmax) ** 2)
+    def _intervals(self, key, sdmin, sdmax=...):
+        interval = parse_speed(sdmin if sdmax is ... else (sdmin, sdmax)).x
         free = (0.0, np.inf)
         start = interval if key == "reachable" else free
         end = interval if key == "controllable" else free
@@ -175,8 +173,11 @@ class ReachabilityAlgorithm(ParameterizationAlgorithm):
                 backend=_exact_backend(self.backend),
             )
             return _sets(getattr(raw, key))
-        stages = (_cpu_rows([self.path], self.constraints, self.gridpoints)[0]
-                  if self.backend == "cpu" else _stages(self.path, self.constraints, self.gridpoints))
+        stages = (
+            _cpu_rows([self.path], self.constraints, self.gridpoints)[0]
+            if self.backend == "cpu"
+            else _stages(self.path, self.constraints, self.gridpoints)
+        )
         (raw,) = _reach(self.gridpoints, [(stages, start, end)], self.backend)
         if raw["status"] == "UnresolvedPredicate":
             raise ArithmeticError("unresolved interval predicates")
@@ -186,32 +187,35 @@ class ReachabilityAlgorithm(ParameterizationAlgorithm):
         self.problem_data.X = self._intervals("feasible", 0.0, np.inf)
         return self.problem_data.X
 
-    def compute_controllable_sets(self, sdmin, sdmax):
+    def compute_controllable_sets(self, sdmin, sdmax=...):
         self.problem_data.K = self._intervals("controllable", sdmin, sdmax)
         return self.problem_data.K
 
-    def compute_reachable_sets(self, sdmin, sdmax):
+    def compute_reachable_sets(self, sdmin, sdmax=...):
         self.problem_data.L = self._intervals("reachable", sdmin, sdmax)
         return self.problem_data.L
 
-    def _solve(self, start, end):
-        if start < 0 or end < 0:
+    def _solve(self, start, end, *, safety_margin=0.0):
+        if any(isinstance(v, Real) and v < 0 for v in (start, end)):
             raise BadInputVelocities("Negative endpoint speeds are invalid")
-        return self._compute(float(start), float(end))
+        return self._compute(start, end, safety_margin=safety_margin)
 
-    def compute_parameterization(self, sd_start, sd_end, return_data=False):
-        self._solve(sd_start, sd_end)
+    def compute_parameterization(
+        self, sd_start, sd_end, return_data=False, *, safety_margin=0.0
+    ):
+        self._solve(sd_start, sd_end, safety_margin=safety_margin)
         data = self.problem_data
         arrays = data.sdd_vec, data.sd_vec, data.v_vec
         return (*arrays, data.K) if return_data else arrays
 
-    def compute_trajectory(self, sd_start=0.0, sd_end=0.0):
-        return self._solve(sd_start, sd_end)
+    def compute_trajectory(self, sd_start=0.0, sd_end=0.0, *, safety_margin=0.0):
+        return self._solve(sd_start, sd_end, safety_margin=safety_margin)
 
 
 class TOPPRA(ReachabilityAlgorithm):
-    def _compute(self, start, end):
+    def _compute(self, start, end, *, safety_margin):
         result = self.solver_wrapper.solve(
+            safety_margin=safety_margin,
             v_start=start,
             v_end=end,
             backend=self.backend,
@@ -269,8 +273,16 @@ class TOPPRAsd(ReachabilityAlgorithm):
             return None
         return bounds
 
-    def _compute(self, start, end):
+    def _compute(self, start, end, *, safety_margin):
         from ...duration import solve_duration
+        from ..._margin import validate_margin
+
+        if validate_margin(safety_margin, 0):
+            raise ValueError("TOPPRAsd does not support safety_margin")
+        first, last = parse_speed(start), parse_speed(end)
+        if not (first.is_point and last.is_point):
+            raise ValueError("TOPPRAsd requires point endpoint speeds")
+        start, end = first.lo, last.lo
 
         if self.desired_duration is None:
             raise ValueError("set desired duration before solving")
@@ -279,17 +291,15 @@ class TOPPRAsd(ReachabilityAlgorithm):
             raise NotImplementedError(
                 "TOPPRAsd with conic constraints is not supported"
             )
-        if any(not np.isfinite(v) or (v and v**2 == 0) for v in (start, end)):
-            raise ValueError("invalid endpoint speed")
         stages = (_cpu_rows([self.path], self.constraints, self.gridpoints)[0]
                   if self.backend == "cpu" else _stages(self.path, self.constraints, self.gridpoints))
         backend = _exact_backend(self.backend)
-        terminal = (end**2,) * 2
+        terminal = last.x
         result = solve_duration(
             self.gridpoints,
             stages,
             self.desired_duration,
-            start=(start**2,) * 2,
+            start=first.x,
             end=terminal,
             backend=backend,
             saturate=True,
