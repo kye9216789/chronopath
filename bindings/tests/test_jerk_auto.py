@@ -61,6 +61,30 @@ def packed(p, model):
     return spec, np.r_[p.limits.ravel(), p.boundary[::2], np.asarray(jets[1:]).ravel()]
 
 
+def initial_mu(p, model, terms):
+    w = np.zeros_like(p.s)
+    fixed = [0, *p.stops, len(w) - 1]
+    for left, right in zip(fixed, fixed[1:]):
+        s = p.s[left:right]
+        w[left:right] = 4 * (s - p.s[left]) * (p.s[right] - s)
+    dt, u, j, _ = independent_sampled(p, w, model)
+    _, q, r, _ = polynomial_jets(p.path, p.s)
+    speed = np.sqrt(w)
+    alpha = (abs(q) / p.v_lim).max(axis=1)
+    tau = (alpha * speed).max()
+    for side in (slice(None, -1), slice(1, None)):
+        a = q[side] * u[:, None] + r[side] * w[side, None]
+        tau = max(tau, np.sqrt(abs(a) / p.a_lim).max())
+    ratios = abs(j) / p.j_lim
+    if model == "A":
+        free = w[1:-1] > 0
+        scale = (alpha * speed)[1:-1][free, None]
+        jerk_scale = np.sqrt(ratios[free] / scale)
+    else:
+        jerk_scale = np.cbrt(ratios)
+    return max(tau, jerk_scale.max()) * dt.sum() / (8 * terms)
+
+
 def replay(p, model, r):
     assert r.feasible and np.isfinite(r.values).all()
     diag = r.diagnostics
@@ -93,6 +117,9 @@ def replay(p, model, r):
         assert gap <= len(rows) * mu / r.duration + correction_limit + 1e-15
         assert_allclose(gap, bound / r.duration, atol=5e-7 if model == "A" else 1e-15)
         assert attempts == steps
+        assert_allclose(
+            mu, initial_mu(p, model, len(rows)) / 4 ** (steps - 1), rtol=1e-12
+        )
         assert_allclose(r.duration, tighter(reference, z), rtol=0.005)
 
 
@@ -126,7 +153,9 @@ def tighter(reference, z):
 @pytest.mark.parametrize("problem", list(fixtures()))
 def test_reference(problem, model):
     spec, row = packed(problem, model)
-    replay(problem, model, jerk.solve(spec, row))
+    result = jerk.solve(spec, row)
+    replay(problem, model, result)
+    assert result.diagnostics[17] == 5
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -168,8 +197,21 @@ def test_parity(framework, model):
         spec, row = packed(p, model)
         expected = jerk.solve(spec, row)
         replay(p, model, expected)
+        packed_batch = np.tile(row, (b, 1))
+        host = jerk.solve(spec, packed_batch)
+        assert (host.status == 0).all()
+        assert_allclose(
+            host.values, np.broadcast_to(expected.values, host.values.shape)
+        )
+        expected_steps = (
+            4
+            if len(p.s) == 193
+            or (len(p.s) == 13 and spec.d == 2 and b == 32 and model == "A")
+            else 5
+        )
+        assert expected.diagnostics[17] == expected_steps
         before = _native.jerk_counts()
-        y, status, diag = framework_solve(framework, spec, np.tile(row, (b, 1)))
+        y, status, diag = framework_solve(framework, spec, packed_batch)
         if DEVICE == "cuda":
             assert _native.jerk_counts()[0] == before[0]
         assert np.all(status == 0) and np.isfinite(diag).all()
@@ -228,6 +270,18 @@ def test_host():
     assert result.feasible and result.sensitivities is None
     assert result.diagnostics["converged"] == result.diagnostics["withheld"] == 1
     assert result.diagnostics["stop_code"] == 0
+    unsupported = jerk.retime_jerk(
+        path,
+        limits,
+        gridpoints=spec.gridpoints,
+        mu="auto",
+        backend=DEVICE,
+        boundary=(0.0, 1.0, 0.0, 0.0),
+    )
+    assert (
+        unsupported.status == jerk.Status.Unresolved
+        and not unsupported.diagnostics["converged"]
+    )
     assert_allclose(
         [result.diagnostics[k] for k in jerk._AUTO_FIELDS[15:]],
         jerk.solve(spec, row).diagnostics[15:],
