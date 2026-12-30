@@ -1,0 +1,555 @@
+use chronopath::{
+    barrier::Options,
+    cone::{ConeGrid, ConeRow},
+    grid::{Endpoint, Grid},
+    physical::{Bounds, Row},
+    smooth_v2::{Interval, Layout, products_batch, solve_batch},
+};
+const INF: f64 = f64::INFINITY;
+fn options(mu: f64) -> Options {
+    Options {
+        mu,
+        tolerance: 2e-15,
+        max_iterations: 160,
+    }
+}
+fn layout(h: &[f64], m: usize, rows: &[[i32; 4]]) -> Layout {
+    Layout::new(h, m, rows, options(0.04)).unwrap()
+}
+fn solve(l: &Layout, p: &[f64]) -> Vec<f64> {
+    let b = solve_batch(l, p).unwrap();
+    assert_eq!(b.status, [0], "{p:?}");
+    b.y
+}
+fn dot(x: &[f64], y: &[f64]) -> f64 {
+    x.iter().zip(y).map(|(a, b)| a * b).sum()
+}
+fn audit(l: &Layout, p: &[f64], skip: &[usize]) {
+    let y = solve(l, p);
+    let b = solve_batch(l, p).unwrap();
+    let w: Vec<_> = (1..=y.len()).map(|i| i as f64 / y.len() as f64).collect();
+    let product = |mode, seed: &[f64]| {
+        let o = products_batch(l, p, &b.state, &b.status, mode, seed).unwrap();
+        assert_eq!(o.product_status, [0], "{p:?}");
+        o.out
+    };
+    let pull = product(2, &w);
+    let mut worst = [0f64; 3];
+    for i in 0..p.len() {
+        if !p[i].is_finite() || skip.contains(&i) {
+            assert_eq!(pull[i], 0.);
+            continue;
+        }
+        let mut v = vec![0.; p.len()];
+        v[i] = 1.;
+        if i < 4 && p[i] == p[i ^ 1] {
+            assert_eq!(pull[i], pull[i ^ 1]);
+            if i % 2 == 1 {
+                continue;
+            }
+            v[i ^ 1] = 1.;
+        }
+        let dy = product(1, &v);
+        let adj = (dot(&dy, &w) - dot(&pull, &v)).abs();
+        assert!(adj < 1e-12, "{i} {adj}");
+        worst[0] = worst[0].max(adj);
+        let step = 0.00005;
+        let eval = |a: f64| {
+            let input: Vec<_> = p.iter().zip(&v).map(|(x, d)| x + a * step * d).collect();
+            solve(l, &input)
+        };
+        let [a, b, c, d] = [-2., -1., 1., 2.].map(eval);
+        for j in 0..dy.len() {
+            let centered = (c[j] - b[j]) / (2. * step);
+            let fourth = (8. * (c[j] - b[j]) - (d[j] - a[j])) / (12. * step);
+            let err = (dy[j] - fourth).abs();
+            assert!(err < 1e-10, "{i} {j}: {} {fourth} {err} {p:?}", dy[j]);
+            worst[1] = worst[1].max((dy[j] - centered).abs());
+            worst[2] = worst[2].max(err);
+        }
+    }
+    println!("audit {:?} {worst:?}", &p[..4]);
+    assert!(worst[1] < 1e-7);
+}
+
+#[test]
+fn endpoints_and_matrices() {
+    for family in 0..3 {
+        let mut rows = vec![];
+        let mut tail = vec![];
+        if family != 1 {
+            rows.extend([[0, 0, 0, 0], [0, 1, 0, 0], [1, 0, 0, 0], [2, 2, 0, 0]]);
+            tail.extend([
+                0.7, 0.2, -1.5, 1.5, 0., 1., -INF, 1.6, 0.7, 0.2, -1.5, 1.5, 0., 1., -INF, 1.25,
+            ]);
+        }
+        let m = rows.len();
+        if family != 0 {
+            rows.extend([[0, 1, 0, 4], [1, 0, 4, 1], [2, 2, 5, 1]]);
+            tail.extend([
+                0.12, 0.4, 1.2, -0.1, 0.2, 1.8, 0., 0.5, 1.3, 0.02, 0.3, 0.1, 0.01, 0.4, 0., 0.1,
+                -0.08, 0.04, 0.13, 0., -0.1, 0.03, 0.1, 0.12, 0., 0.2, 0.05,
+            ]);
+        }
+        let l = layout(&[1., 1.2], m, &rows);
+        for start in [[0.7, 0.7], [0.2, 1.1]] {
+            for end in [[0.65, 0.65], [0.3, 1.05]] {
+                let p = [&start[..], &end[..], &tail].concat();
+                let mut skip = vec![];
+                if m > 0 {
+                    skip.push(16)
+                }
+                if family != 0 {
+                    skip.extend([4 + 4 * m + 6, 4 + 4 * m + 9 + 15])
+                }
+                audit(&l, &p, &skip);
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_products() {
+    let l = layout(&[1.], 2, &[[1, 3, 0, 0], [1, 3, 0, 0]]);
+    audit(
+        &l,
+        &[0.2, 1.2, 0.3, INF, 1., -0.3, 0.1, INF, -1., -0.7, -1.5, INF],
+        &[],
+    );
+    let l = layout(&[1.], 0, &[[1, 3, 0, 2]]);
+    audit(
+        &l,
+        &[
+            0.6, 0.6, 0.1, INF, 0.05, 0.2, 1.5, 1., 0.1, 0.2, 0.1, 0.9, -0.1,
+        ],
+        &[],
+    );
+    let l = layout(&[1.], 1, &[[1, 3, 0, 0], [1, 3, 0, 2]]);
+    audit(
+        &l,
+        &[
+            0.6, 0.6, 0.1, INF, 1., -0.1, 0.3, INF, 0.05, 0.2, 1.5, 1., 0.1, 0.2, 0.1, 0.9, -0.1,
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn modes_two_nodes_and_stop() {
+    for rows in [vec![], vec![[0, 1, 0, 1]]] {
+        let l = layout(&[1.], 0, &rows);
+        for start in [[0.6, 0.6], [0.15, 1.1]] {
+            for end in [[0.7, 0.7], [0.2, 1.2]] {
+                let mut p = [start, end].concat();
+                if !rows.is_empty() {
+                    p.extend([0.2, 0.1, 1.4, 0.1, 0.2, 0.1])
+                }
+                audit(&l, &p, &[]);
+            }
+        }
+    }
+    let l = layout(&[1.], 0, &[]);
+    for end in [[0.7, 0.7], [0., 1.1]] {
+        let p = [0., 0., end[0], end[1]];
+        let b = solve_batch(&l, &p).unwrap();
+        let o = products_batch(&l, &p, &b.state, &b.status, 1, &[1., 1., 0., 0.]).unwrap();
+        assert_eq!(o.product_status, [0]);
+        let h = 1e-5;
+        let a = solve(&l, &[h, h, end[0], end[1]]);
+        let c = solve(&l, &[2. * h, 2. * h, end[0], end[1]]);
+        for j in 0..4 {
+            assert!((o.out[j] - ((-3. * b.y[j] + 4. * a[j] - c[j]) / (2. * h))).abs() < 2e-9)
+        }
+    }
+}
+
+#[test]
+fn nongreedy_and_caps() {
+    for mu in [0.01, 0.0001, 1e-6, 1e-8] {
+        let l = Layout::new(&[1.], 1, &[[0, 0, 0, 0]], options(mu)).unwrap();
+        let y = solve(&l, &[0., INF, 0., INF, 1., 2., 0., 2.]);
+        assert!((y[0] - y[1]).abs() < 1e-12);
+        assert!((y[0] - 1.).abs() < 5. * mu);
+        assert!(y[3] >= 0.5 && y[3] - 0.5 < 4. * mu);
+        println!("mu {mu:e} dx {:e} dt {:e}", 1. - y[0], y[3] - 0.5);
+    }
+    for cap in [0.8, 1., 1.2] {
+        let l = layout(&[1.], 1, &[[1, 2, 0, 0]]);
+        let y = solve(&l, &[0.5, 0.5, 0., 1., 0., 1., -INF, cap]);
+        let x = y[1];
+        let r = x.sqrt();
+        let g = -0.5 / r / (0.5 + r).powi(2) + 0.04 * (1. / (1. - x) + 1. / (cap - x) - 1. / x);
+        assert!(g.abs() < 1e-12);
+        println!("cap {cap} residual {:e}", g.abs())
+    }
+}
+#[test]
+fn invalid_and_failed_lanes() {
+    for row in [
+        [1, 0, 0, 0],
+        [0, 2, 0, 0],
+        [1, 4, 0, 0],
+        [0, 0, 1, 1],
+        [0, 0, 0, -1],
+    ] {
+        assert!(Layout::new(&[1.], 0, &[row], options(0.04)).is_err())
+    }
+    let l = layout(&[1.], 0, &[]);
+    assert!(solve_batch(&l, &[0.; 5]).is_err());
+    for lo in [-1., INF, f64::NAN, 1e200, 1e-200] {
+        assert_eq!(solve_batch(&l, &[lo, INF, 0., 1.]).unwrap().status, [1])
+    }
+    let p = [
+        0., 0., 0., 0., 0., INF, 0., INF, 1., 0., 0., 1., 0., 1., 0., 1.,
+    ];
+    let mut b = solve_batch(&l, &p).unwrap();
+    assert_eq!(b.status, [2, 4, 1, 0]);
+    for mode in [1, 2] {
+        let mut seed = vec![f64::NAN; 16];
+        seed[4] = INF;
+        seed[8] = -INF;
+        seed[12..].fill(1.);
+        let o = products_batch(&l, &p, &b.state, &b.status, mode, &seed).unwrap();
+        assert_eq!(o.product_status, b.status);
+        assert_eq!(&o.out[..12], &[0.; 12]);
+        seed[14] = f64::NAN;
+        assert_eq!(
+            products_batch(&l, &p, &b.state, &b.status, mode, &seed)
+                .unwrap()
+                .product_status[3],
+            7
+        )
+    }
+    b.state[29] = 0.;
+    assert_eq!(
+        products_batch(&l, &p, &b.state, &b.status, 1, &[1.; 16])
+            .unwrap()
+            .product_status[3],
+        7
+    );
+    let l = layout(&[1.], 1, &[[0, 0, 0, 0]]);
+    assert_eq!(
+        solve_batch(
+            &l,
+            &[0., 0.1f64.sqrt(), 0.9f64.sqrt(), 1., 1., 0., -0.2, 0.2]
+        )
+        .unwrap()
+        .status,
+        [2]
+    );
+    assert_eq!(
+        solve_batch(&l, &[0., 1., 0., 1., 0., 1., 0.5, 0.5])
+            .unwrap()
+            .status,
+        [3]
+    );
+    let l = Layout::new(
+        &[1.],
+        0,
+        &[],
+        Options {
+            max_iterations: 1,
+            ..options(0.04)
+        },
+    )
+    .unwrap();
+    assert_eq!(solve_batch(&l, &[0., 1., 0., 1.]).unwrap().status, [6]);
+}
+#[test]
+fn bounded_grid_units() {
+    let mut g = Grid::new(&[0., 0.5, 1.], &[Some(0.25), None, Some(0.25)]).unwrap();
+    let mut c = ConeGrid::new(&[0., 0.5, 1.]).unwrap();
+    for i in 0..2 {
+        let row = Row::new(1., 0., Bounds::new(-1., 1.).unwrap()).unwrap();
+        g.add(i, Endpoint::Left, row).unwrap();
+        c.add_linear(i, Endpoint::Left, row).unwrap()
+    }
+    let r = Interval { lo: 0.25, hi: 0.25 };
+    let opts = options(0.04);
+    let v1 = g.barrier(opts).unwrap();
+    let a = g.prepare_bounded(r, r, opts).unwrap();
+    let b = c.prepare_bounded(r, r, opts).unwrap();
+    assert_eq!(a.output(), b.output());
+    assert!((v1.x[1] - a.output()[1]).abs() < 1e-12);
+    assert_eq!(a.jvp(&[1.; 12]).unwrap()[0], 1.);
+    c.add(
+        2,
+        Endpoint::Left,
+        ConeRow {
+            a: 0.,
+            b: 1.,
+            rhs: 1.,
+            p: vec![[0., 0., 0.1]],
+        },
+    )
+    .unwrap();
+    let free = Interval { lo: 0., hi: INF };
+    assert!(g.prepare_bounded(r, free, opts).is_err());
+    let d = c.prepare_bounded(r, free, opts).unwrap();
+    assert!(d.output()[2] < 0.9)
+}
+
+#[test]
+fn terminal_witness_and_ambiguous_products() {
+    let l = layout(&[1.], 2, &[[1, 3, 0, 0], [1, 3, 0, 0]]);
+    for end in [[1., 1.], [0.9, 1.2]] {
+        let p = [0., 1., end[0], end[1], 1., -1., 0., INF, 1., 1., -INF, 1.5];
+        assert_eq!(solve_batch(&l, &p).unwrap().status, [2])
+    }
+    let l = layout(&[1.], 0, &[[1, 3, 0, 2], [1, 3, 2, 2]]);
+    let p = [
+        0.6, 0.6, 0., INF, 0., 0., 1., 0., 0., 1., 1., 0., 0., 0., 1., 0., 1., 0., 0., 0., 1., 0.,
+    ];
+    let b = solve_batch(&l, &p).unwrap();
+    assert_eq!(b.status, [0]);
+    assert!(b.y[1] < 1.);
+    assert_eq!(
+        products_batch(&l, &p, &b.state, &b.status, 2, &[1.; 4])
+            .unwrap()
+            .product_status,
+        [7]
+    );
+    let l = layout(&[1.], 0, &[[1, 3, 0, 1]]);
+    let p = [0.5, 0.5, 0., INF, 0., 1., 1., 1., 0., 0.];
+    let b = solve_batch(&l, &p).unwrap();
+    assert_eq!(b.status, [0]);
+    assert_eq!(
+        products_batch(&l, &p, &b.state, &b.status, 2, &[1.; 4])
+            .unwrap()
+            .product_status,
+        [7]
+    );
+}
+
+#[test]
+fn degeneracies() {
+    let l = layout(&[1.], 0, &[]);
+    let v = 1e-160f64;
+    assert_eq!(
+        solve_batch(&l, &[v, v.next_up(), 1., 1.]).unwrap().status,
+        [1]
+    );
+    let v = 1.5000000000000002f64;
+    assert_eq!(
+        solve_batch(&l, &[v, v.next_up(), 1., 1.]).unwrap().status,
+        [5]
+    );
+    let l = layout(&[1.], 1, &[[0, 0, 0, 0]]);
+    assert_eq!(
+        solve_batch(&l, &[0., 1., 0., 1., 1., 0., 0., 0.])
+            .unwrap()
+            .status,
+        [3]
+    );
+    let l = layout(&[1.], 0, &[[1, 2, 0, 0]]);
+    let y = solve(&l, &[0.5, 0.5, 0., INF, 0., 1., 1.]);
+    let x = y[1];
+    let g = -0.5 / x.sqrt() / (0.5 + x.sqrt()).powi(2) + 0.04 * (2. / (1. - x) - 1. / x);
+    assert!(g.abs() < 1e-12);
+    assert_eq!(
+        solve_batch(&l, &[0.5, 0.5, 0., INF, 0.1, 1., 1.])
+            .unwrap()
+            .status,
+        [1]
+    );
+    let l = layout(&[1.], 0, &[[1, 2, 0, 1]]);
+    for scale in [1e-150, 1., 1e150] {
+        let p = [0.5, 0.5, 0.2, INF, 0., scale, scale, 0., 0., 0.1 * scale];
+        let x = solve(&l, &p)[1];
+        let g = -0.5 / x.sqrt() / (0.5 + x.sqrt()).powi(2)
+            + 0.04 * (1. / (0.9 - x) + 1. / (1.1 - x) - 1. / (x - 0.04));
+        assert!(g.abs() < 1e-12)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct C(f64, f64);
+impl std::ops::Add for C {
+    type Output = Self;
+    fn add(self, b: Self) -> Self {
+        Self(self.0 + b.0, self.1 + b.1)
+    }
+}
+impl std::ops::Sub for C {
+    type Output = Self;
+    fn sub(self, b: Self) -> Self {
+        Self(self.0 - b.0, self.1 - b.1)
+    }
+}
+impl std::ops::Mul for C {
+    type Output = Self;
+    fn mul(self, b: Self) -> Self {
+        Self(self.0 * b.0 - self.1 * b.1, self.0 * b.1 + self.1 * b.0)
+    }
+}
+impl std::ops::Div for C {
+    type Output = Self;
+    fn div(self, b: Self) -> Self {
+        let d = b.0 * b.0 + b.1 * b.1;
+        Self(
+            (self.0 * b.0 + self.1 * b.1) / d,
+            (self.1 * b.0 - self.0 * b.1) / d,
+        )
+    }
+}
+impl C {
+    fn sqrt(self) -> Self {
+        let r = ((self.0.hypot(self.1) + self.0) * 0.5).sqrt();
+        Self(r, self.1 / (2. * r))
+    }
+}
+fn scalar_stationarity(p: &[C], x: C) -> C {
+    let one = C(1., 0.);
+    let two = C(2., 0.);
+    let v = (p[0] + p[1]) / two;
+    let u = x - v * v;
+    let y = p[4] * u + p[5] * v * v;
+    let log_linear = p[4] / (y - p[6]) - p[4] / (p[7] - y);
+    let t = p[14] - p[12] * u - p[13] * x;
+    let mut det = t * t;
+    let mut numerator = C(0., 0.) - t * (p[12] + p[13]);
+    for z in p[18..30].chunks_exact(3) {
+        let v = z[0] * u + z[1] * x + z[2];
+        det = det - v * v;
+        numerator = numerator - v * (z[0] + z[1])
+    }
+    let intercept = p[10] / p[8];
+    let slope = C(0., 0.) - p[9] / p[8];
+    let a = p[17] - p[15] * intercept;
+    let b = C(0., 0.) - p[15] * slope - p[16];
+    let mut q = [a * a, a * b, b * b];
+    for z in p[30..].chunks_exact(3) {
+        let c = z[0] * intercept + z[2];
+        let d = z[0] * slope + z[1];
+        q = [q[0] - c * c, q[1] - c * d, q[2] - d * d]
+    }
+    let upper = (C(0., 0.) - q[1] - (q[1] * q[1] - q[0] * q[2]).sqrt()) / q[2];
+    let r = x.sqrt();
+    let logs =
+        one / (x - p[2] * p[2]) - one / (p[3] * p[3] - x) + log_linear + two * numerator / det
+            - one / (upper - x);
+    C(-0.5, 0.) / r / (v + r) / (v + r) - C(0.04, 0.) * logs
+}
+#[test]
+fn independent_complex_resolve() {
+    let l = layout(
+        &[1.],
+        2,
+        &[[0, 0, 0, 0], [1, 3, 0, 0], [0, 1, 0, 4], [1, 3, 4, 2]],
+    );
+    let p = [
+        0.6, 0.6, 0.1, 1.3, 0.7, 0.3, -1.5, 1.5, 1., -0.1, 0.3, INF, 0.12, 0.4, 1.2, 0.05, 0.2,
+        1.5, 0.02, 0.3, 0.1, 0.01, 0.4, 0., 0.1, -0.08, 0.04, 0.13, 0., -0.1, 1., 0.1, 0.2, 0.1,
+        0.9, -0.1,
+    ];
+    let b = solve_batch(&l, &p).unwrap();
+    assert_eq!(b.status, [0]);
+    let base = p.map(|v| C(v, 0.));
+    let x = C(b.y[1], 0.);
+    let residual = scalar_stationarity(&base, x).0.abs();
+    assert!(residual < 1e-12, "{residual}");
+    let h = 1e-22;
+    let curvature = C(scalar_stationarity(&base, C(x.0, h)).1 / h, 0.);
+    let mut worst = 0f64;
+    for i in 0..p.len() {
+        if !p[i].is_finite() {
+            continue;
+        }
+        let mut v = [0.; 36];
+        v[i] = 1.;
+        let mut perturbed = base;
+        perturbed[i].1 = h;
+        let mut z = x;
+        for _ in 0..4 {
+            z = z - scalar_stationarity(&perturbed, z) / curvature
+        }
+        let speed = (perturbed[0] + perturbed[1]) / C(2., 0.);
+        let y = [
+            speed * speed,
+            z,
+            z - speed * speed,
+            C(1., 0.) / (speed + z.sqrt()),
+        ];
+        let dy = products_batch(&l, &p, &b.state, &b.status, 1, &v).unwrap();
+        assert_eq!(dy.product_status, [0]);
+        for (a, r) in dy.out.iter().zip(y) {
+            worst = worst.max((a - r.1 / h).abs())
+        }
+    }
+    println!("complex max {worst:e} stationarity {residual:e}");
+    assert!(worst < 1e-10)
+}
+
+#[test]
+fn nonuniform_free_windows_against_analytic_maxima() {
+    let free = [0., INF];
+    let a = [0.7, 0.7];
+    let b = [0.65, 0.65];
+    let cases = [
+        [a, free],
+        [free, b],
+        [free, free],
+        [[0.2, 0.95], [0., 1.05]],
+        [[0.4, 1.8], [0.3, 1.7]],
+        [a, b],
+        [[0.4, INF], free],
+    ];
+    for mu in [1e-2, 1e-4, 1e-6, 1e-8] {
+        let mut worst = [0f64; 2];
+        for cone in [false, true] {
+            let mut rows = vec![
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+                [1, 0, 0, 0],
+                [1, 0, 0, 0],
+                [2, 2, 0, 0],
+            ];
+            if cone {
+                rows.push([0, 1, 0, 2])
+            }
+            let l = Layout::new(&[1., 1.2], 5, &rows, options(mu)).unwrap();
+            for [start, end] in cases {
+                let mut p = [start, end].concat();
+                p.extend([
+                    0., 1., 0., 1.35, 0.7, 0.2, -1.5, 1.5, 0., 1., 0., 1.6, 0.7, 0.2, -1.5, 1.5,
+                    0., 1., 0., 1.25,
+                ]);
+                if cone {
+                    p.extend([0., 0.4, 1.2, 0., 0.3, 0.1, 0., 0.4, 0.])
+                }
+                let y = solve(&l, &p);
+                let mid = if cone {
+                    ((1.02f64.powi(2) + 0.36 * 1.43).sqrt() - 1.02) / 0.18
+                } else {
+                    1.6
+                };
+                let exact = [
+                    1.35f64.min(start[1] * start[1]),
+                    mid,
+                    1.25f64.min(end[1] * end[1]),
+                ];
+                let t = 1. / (exact[0].sqrt() + mid.sqrt()) + 1.2 / (mid.sqrt() + exact[2].sqrt());
+                for j in 0..3 {
+                    assert!(y[j] <= exact[j] + 1e-14);
+                    worst[0] = worst[0].max((exact[j] - y[j]).abs());
+                }
+                worst[1] = worst[1].max(y[5] - t);
+                assert!(y[5] >= t - 1e-14);
+            }
+        }
+        println!("analytic {mu:e} x {:e} duration {:e}", worst[0], worst[1]);
+        assert!(worst[0] < 14. * mu && worst[1] < 4. * mu)
+    }
+}
+
+#[test]
+fn two_sided_terminal_ellipse() {
+    let l = layout(&[1.], 0, &[[1, 3, 0, 2]]);
+    audit(
+        &l,
+        &[
+            0.5, 0.5, 0.1, INF, 0.05, 0.1, 0.7, 1., 0.1, 0.2, 0.1, 0.9, -1.1,
+        ],
+        &[],
+    );
+}

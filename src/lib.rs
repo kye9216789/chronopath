@@ -29,4 +29,5 @@ pub mod metal;
 mod pentadiag;
 pub mod reachability;
 pub mod refine;
+pub mod smooth_v2;
 pub mod validation;
