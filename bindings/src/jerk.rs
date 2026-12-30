@@ -54,7 +54,9 @@ fn inputs<'a>(spec: &Spec, p: &'a [f64], c2: bool, acc: [f64; 2]) -> Vec<Inputs<
         .collect()
 }
 pub(crate) fn diagnostics(lane: &chronopath::jerk::Prepared) -> [f64; 16] {
-    let d = &lane.result().diagnostics;
+    fields(&lane.result().diagnostics, !lane.has_sensitivities())
+}
+pub(crate) fn fields(d: &chronopath::jerk::Diagnostics, withheld: bool) -> [f64; 16] {
     [
         d.iterations as _,
         d.warm_iterations as _,
@@ -71,7 +73,7 @@ pub(crate) fn diagnostics(lane: &chronopath::jerk::Prepared) -> [f64; 16] {
         d.condition,
         d.scaled_condition,
         d.objective,
-        f64::from(!lane.has_sensitivities()),
+        f64::from(withheld),
     ]
 }
 #[pyclass(frozen)]
@@ -82,7 +84,7 @@ pub struct PreparedJerk {
 }
 type Bytes<'a> = Bound<'a, PyByteArray>;
 type Info = (String, String, [f64; 16], Option<&'static str>);
-fn bytes<'a>(py: Python<'a>, data: &[f64]) -> PyResult<Bytes<'a>> {
+pub(crate) fn bytes<'a>(py: Python<'a>, data: &[f64]) -> PyResult<Bytes<'a>> {
     PyByteArray::new_with(py, std::mem::size_of_val(data), |buf| {
         for (chunk, value) in buf.chunks_exact_mut(8).zip(data) {
             chunk.copy_from_slice(&value.to_ne_bytes())

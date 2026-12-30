@@ -5,7 +5,7 @@ import pytest
 from chronopath import _native
 from numpy.testing import assert_allclose
 
-from _jerk_candidate import Native
+from _jerk_candidate import BACKEND, Native as SampledNative
 from _jerk_oracle import (
     jump_penalty_mutant,
     DenseSolver,
@@ -40,17 +40,53 @@ MODELS = ("A", "B", "C->B", "D")
 MAX_LINE_GAP = 0.40
 
 
+class Native(SampledNative):
+    def __init__(self, model, backend=BACKEND):
+        if model != "D":
+            super().__init__(model, backend)
+            return
+        self.model = model
+        self.framework, _, self.device = backend.rpartition("-")
+
+    def solve(self, p, backward=True):
+        if self.model != "D":
+            return super().solve(p, backward)
+        if p.mode != "continuous" or p.torque_limits is not None or p.rnea is not None:
+            return JerkSolution(JerkStatus.Unresolved)
+        return self.batch([p], backward)[0]
+
+    def batch(self, problems, backward=True):
+        if self.model != "D":
+            return super().batch(problems, backward)
+        return [
+            JerkSolution(
+                JerkStatus[r.status.name],
+                r.duration,
+                r.x,
+                r.u,
+                r.j,
+                r.traj,
+                r.sensitivities,
+                r.sample,
+            )
+            for r in self.prepare(problems, backward).results
+        ]
+
+
+CONTINUOUS = BACKEND in ("cpu", "torch-cpu", "jax-cpu")
+
+
 def paired(models):
     pairs = [
         (factory, model)
         for factory in (DenseSolver, Native)
         for model in models
-        if factory is DenseSolver or model != "D"
+        if factory is DenseSolver or model != "D" or CONTINUOUS
     ]
     return pytest.mark.parametrize("candidate,model", pairs, indirect=["candidate"])
 
 
-@pytest.fixture(params=[DenseSolver])
+@pytest.fixture(params=[DenseSolver, Native] if CONTINUOUS else [DenseSolver])
 def candidate(request):
     return request.param
 

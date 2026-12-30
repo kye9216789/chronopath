@@ -1,4 +1,5 @@
 from functools import partial
+from dataclasses import replace
 from math import prod
 import numpy as np
 import jax
@@ -47,9 +48,20 @@ def _call(seed, *state, spec, mode):
     cuda = spec.backend == "cuda"
     ty = seed.dtype if cuda else jnp.float64
     args = [seed.astype(ty).reshape(b, -1)]
-    settings = [0 if mode == 3 else mode, spec.n, *spec.settings]
+    operation = 0 if mode == 3 else mode
+    if spec.model == "D":
+        settings = [
+            -1,
+            1,
+            operation,
+            spec.dynamic_breaks,
+            int(spec.backward),
+            *spec.config,
+        ]
+    else:
+        settings = [operation, spec.n, *spec.settings]
     product = mode in (1, 2)
-    if not cuda:
+    if not cuda and spec.model != "D":
         settings.extend((*spec.gridpoints, *spec.stops))
     if product:
         args.extend(a.reshape(b, -1) for a in state)
@@ -210,6 +222,10 @@ def _transform(spec, mode, p, w):
 class Products:
     def __init__(self, spec, params):
         spec._guard_auto_options()
+        if spec.model == "D":
+            breaks = np.broadcast_to(spec.breaks, (len(params), len(spec.breaks)))
+            params = np.concatenate((params, breaks), -1)
+            spec = replace(spec, dynamic_breaks=len(spec.breaks))
         self.spec = spec
         self.params = jax.device_put(
             params, jax.devices("gpu" if spec.backend == "cuda" else "cpu")[0]
@@ -219,6 +235,8 @@ class Products:
     def product(self, mode, seed):
         if self.spec.auto:
             raise ValueError(_NO_AD)
+        if self.spec.model == "D" and mode == "jvp":
+            seed = np.pad(seed, ((0, 0), (0, self.spec.dynamic_breaks)))
         out = np.asarray(
             _transform(
                 self.spec, mode, self.params, jax.device_put(seed, self.params.device)
@@ -226,4 +244,6 @@ class Products:
         )
         if not np.isfinite(out).all():
             raise ValueError("invalid jerk product")
+        if self.spec.model == "D" and mode == "vjp":
+            return out[:, : -self.spec.dynamic_breaks]
         return out

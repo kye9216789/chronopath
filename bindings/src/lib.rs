@@ -1,6 +1,7 @@
 mod cone;
 mod ffi;
 mod jerk;
+mod jerk_continuous;
 mod validation;
 
 use chronopath::{
@@ -801,6 +802,8 @@ mod _native {
     use super::ffi::jerk::jerk_cuda_launch;
     #[pymodule_export]
     use super::jerk::{PreparedJerk, jerk_counts, jerk_prepare, jerk_prepare_auto};
+    #[pymodule_export]
+    use super::jerk_continuous::{continuous_prepare, continuous_prepare_batch};
     #[pyfunction]
     fn jerk_ffi_handler(py: Python<'_>, cuda: bool) -> PyResult<Bound<'_, PyAny>> {
         let handler = if cuda {

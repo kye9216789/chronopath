@@ -96,7 +96,17 @@ def _launch(spec, mode, seed, *saved):
 def _product(ctx, seed, mode):
     if ctx.spec.auto:
         raise ValueError(_NO_AD)
-    if (torch.is_grad_enabled() and mode == 2) or (mode == 1 and seed.requires_grad):
+    ad = torch.autograd.forward_ad
+    probe = getattr(ctx, "dual_probe", None)
+    if (
+        mode == 2
+        and (
+            torch.is_grad_enabled()
+            or ad.unpack_dual(seed).tangent is not None
+            or (probe is not None and ad.unpack_dual(probe).tangent is not None)
+        )
+        or (mode == 1 and seed.requires_grad and ctx.spec.model != "D")
+    ):
         raise NotImplementedError("jerk supports first-order differentiation only")
     if ctx.spec.backend == "cuda":
         return _launch(ctx.spec, mode, seed, *ctx.saved_tensors[-2:])
@@ -152,6 +162,8 @@ class _Solve(torch.autograd.Function):
 
     @staticmethod
     def jvp(ctx, v, unused):
+        zero = torch.zeros((), dtype=torch.float64, device="cpu")
+        ctx.dual_probe = torch.autograd.forward_ad.make_dual(zero, zero)
         primal = ctx.saved_tensors[0]
         result = _product(ctx, v, 1)
         if torch.is_grad_enabled() and (primal.requires_grad or v.requires_grad):

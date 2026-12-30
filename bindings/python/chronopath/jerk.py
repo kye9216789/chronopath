@@ -1,4 +1,6 @@
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import NamedTuple
 from enum import Enum
@@ -94,8 +96,14 @@ class Spec:
     backend: str = "cpu"
     beta: float = 0.05
     c2: bool = True
+    breaks: tuple = ()
+    degree: int = 3
+    backward: bool = True
+    dynamic_breaks: int = 0
 
     def __post_init__(self):
+        if self.model == "D" and (self.backend != "cpu" or self.auto):
+            raise ValueError("model D requires CPU and fixed positive mu")
         _backward(self.mu, None)
         self._guard_auto_options()
         if self.auto:
@@ -119,7 +127,7 @@ class Spec:
             type(self.d) is bool
             or not isinstance(self.d, (int, np.integer))
             or self.d < 1
-            or self.model not in ("A", "B", "C->B")
+            or self.model not in ("A", "B", "C->B", "D")
             or not 0 <= self.fraction <= 1
             or not 0 < self.beta < np.inf
         ):
@@ -139,7 +147,25 @@ class Spec:
 
     @property
     def diagnostics_width(self):
+        if self.model == "D":
+            return 16 + self.n + 6 * (self.n - 1) + self.samples + 1
         return 24 if self.auto else 16
+
+    @property
+    def samples(self):
+        return 2 * (self.n // 2 + 1)
+
+    @property
+    def config(self):
+        return (
+            self.n,
+            self.d,
+            self.degree,
+            self.mu,
+            self.fraction,
+            *self.gridpoints,
+            *self.stops,
+        )
 
     def _guard_auto_options(self):
         if self.auto:
@@ -162,10 +188,15 @@ class Spec:
 
     @property
     def p(self):
+        if self.model == "D":
+            k = self.dynamic_breaks or len(self.breaks)
+            return 3 * self.d + 4 + 4 * self.d * (k - 1) + self.dynamic_breaks
         return 3 * self.d * (self.n + 1) + 2
 
     @property
     def y(self):
+        if self.model == "D":
+            return 1 + (2 + self.d) * self.samples + self.d
         return 2 * self.n + 1 + (self.n - 2) * self.d
 
     @property
@@ -189,6 +220,8 @@ class TensorResult(NamedTuple):
 
 
 def solve(spec, params):
+    if spec.model == "D":
+        raise ValueError("use retime_jerk with polynomial geometry for model D")
     spec._guard_auto_options()
     if (
         params.ndim < 1
@@ -236,15 +269,28 @@ def _numpy(spec, params):
 
 class _CPU:
     def __init__(self, spec, params, acc=(0.0, 0.0)):
-        prepare = _native.jerk_prepare_auto if spec.auto else _native.jerk_prepare
-        self.native = prepare(
-            spec.gridpoints,
-            spec.stops,
-            spec.settings,
-            np.ascontiguousarray(params, np.float64),
-            spec.c2,
-            acc,
-        )
+        if spec.model == "D":
+            prepare = (
+                _native.continuous_prepare
+                if len(params) == 1
+                else _native.continuous_prepare_batch
+            )
+            self.native = prepare(
+                spec.config,
+                spec.breaks,
+                np.ascontiguousarray(params, np.float64),
+                spec.backward,
+            )
+        else:
+            prepare = _native.jerk_prepare_auto if spec.auto else _native.jerk_prepare
+            self.native = prepare(
+                spec.gridpoints,
+                spec.stops,
+                spec.settings,
+                np.ascontiguousarray(params, np.float64),
+                spec.c2,
+                acc,
+            )
         data, self.info = self.native.result()
         self.y = np.frombuffer(data).reshape(-1, spec.y)
         self.status = np.array(
@@ -269,6 +315,7 @@ class JerkResult:
     j: object = None
     sample: object = None
     sensitivities: object = None
+    traj: object = None
 
     @property
     def feasible(self):
@@ -443,6 +490,8 @@ def _rational_basis(path, s):
 
 class Geometry:
     def __init__(self, path, constraint, grid, boundary, controls=None):
+        self.controls = controls
+        self.boundary = boundary
         self.path = path
         self.c2 = bool(_regular(path))
         jets = np.array(path.jets(np.asarray(grid, float), 3), float).reshape(
@@ -566,10 +615,129 @@ _AUTO_FIELDS = (
 )
 
 
+@dataclass(frozen=True)
+class Trajectory:
+    knots_t: np.ndarray
+    local_seconds: tuple
+    sides: tuple
+
+    def __call__(self, t, order=0, side="right"):
+        t = np.asarray(t, float)
+        if not np.all((0 <= t) & (t <= self.knots_t[-1])):
+            raise ValueError("time outside trajectory")
+        i = np.searchsorted(self.knots_t, t, side).clip(1, len(self.local_seconds)) - 1
+        out = np.empty_like(t)
+        for k in np.unique(i):
+            mask = i == k
+            out[mask] = self.local_seconds[k].deriv(order)(t[mask] - self.knots_t[k])
+        return out[()]
+
+
+def _continuous_geometry(g):
+    from copy import copy
+
+    g = copy(g)
+    path = g.path
+    if isinstance(path, DynamicNurbsPath):
+        _check_spline(path)
+        breaks = np.unique(path.knots)
+        basis, g.local = _rational_basis(path, breaks[:-1])
+        g.basis = basis.transpose(1, 0, 2) / np.array([1, 1, 2, 6])[None, :, None]
+        coeff = np.einsum("kic,kcd->kid", g.basis, path.ctrlpts[g.local])
+        degree = path.degree
+    elif g.controls is not None:
+        breaks = (0.0, 1.0)
+        degree = 3
+        g.basis = _bezier([0.0])[:, 0, :][None] / np.array([1, 1, 2, 6])[None, :, None]
+        g.local = np.arange(4)[None]
+        coeff = g.basis @ np.asarray(g.controls)
+    else:
+        degree = len(path.c) - 1
+        if path.axis or not 1 <= degree <= 3:
+            raise ValueError("expected polynomial of degree one through three")
+        breaks = path.x
+        coeff = np.zeros((len(breaks) - 1, 4, g.d))
+        coeff[:, : degree + 1] = (
+            path.c[::-1].reshape(degree + 1, -1, g.d).swapaxes(0, 1)
+        )
+    g.breaks = tuple(breaks)
+    g.degree = degree
+    g.params = np.r_[g.params[: 3 * g.d], g.boundary, coeff.ravel()]
+    g.acc = (0.0, 0.0)
+    return g
+
+
+class ContinuousSensitivities(Sensitivities):
+    def __init__(self, batch, i, g):
+        self.batch, self.i, self.g = batch, i, g
+
+    def jvp(self, direction):
+        g = self.g
+        v = np.asarray(direction, float)
+        if v.shape != (g.width,) or not np.isfinite(v).all():
+            raise ValueError("invalid tangent")
+        seed = np.zeros((len(self.batch.y), len(g.params)))
+        row = seed[self.i]
+        row[: 3 * g.d] = v[g.indices]
+        row[3 * g.d : 3 * g.d + 4] = v[g.offset : g.offset + 4]
+        if g.basis is not None:
+            dc = v[g.offset + 4 :].reshape(-1, g.d)
+            row[3 * g.d + 4 :] = (g.basis @ dc[g.local]).ravel()
+        return self.batch.product("jvp", seed)[self.i]
+
+    def seed(self, w):
+        if np.shape(w) != self.batch.y.shape[1:] or not np.isfinite(w).all():
+            raise ValueError("invalid cotangent")
+        return w
+
+    def pull(self, row, w):
+        g = self.g
+        result = np.zeros(g.width)
+        np.add.at(result, g.indices, row[: 3 * g.d])
+        result[g.offset : g.offset + 4] = row[3 * g.d : 3 * g.d + 4]
+        if g.basis is not None:
+            dc = row[3 * g.d + 4 :].reshape(-1, 4, g.d)
+            np.add.at(
+                result[g.offset + 4 :].reshape(-1, g.d),
+                g.local,
+                g.basis.swapaxes(1, 2) @ dc,
+            )
+        return result
+
+
+def _trajectory(spec, diag):
+    n = spec.n
+    end = 16 + n + 6 * (n - 1)
+    return Trajectory(
+        diag[16 : 16 + n].copy(),
+        tuple(np.polynomial.Polynomial(c) for c in diag[16 + n : end].reshape(-1, 6)),
+        tuple({-1: "left", 0: "interior", 1: "right"}[v] for v in diag[end:]),
+    )
+
+
+def _check_spline(path):
+    if not 1 <= path.degree <= 3:
+        raise ValueError("expected polynomial spline through degree three")
+    if path.weights is not None:
+        _guard(path.weights, static=True)
+        if not bool((path.weights == 1).all()):
+            raise ValueError("rational geometry is unsupported")
+
+
 class PathBatch:
     def __init__(self, spec, geometries, framework="numpy", backward=None):
         spec._guard_auto_options()
         backward = _backward(spec.mu, backward)
+        if spec.model == "D" and geometries:
+            geometries = [_continuous_geometry(g) for g in geometries]
+            first = geometries[0]
+            if not spec.c2 or any(
+                g.breaks != first.breaks or g.degree != first.degree for g in geometries
+            ):
+                raise ValueError("expected common C2 polynomial topology")
+            spec = replace(
+                spec, breaks=first.breaks, degree=first.degree, backward=backward
+            )
         self.spec = spec
         if not geometries or any(
             g.d != spec.d or g.c2 != spec.c2 or g.acc != geometries[0].acc
@@ -601,7 +769,11 @@ class PathBatch:
             status = list(Status)[code]
             reason = batch.info[i][1] if hasattr(batch, "info") else status.value
             info = dict(
-                zip(_AUTO_FIELDS if spec.auto else _FIELDS, diag, strict=True),
+                zip(
+                    _AUTO_FIELDS if spec.auto else _FIELDS,
+                    diag[: 24 if spec.auto else 16],
+                    strict=True,
+                ),
                 reason=reason,
                 model=spec.model,
                 mu=spec.mu,
@@ -617,7 +789,22 @@ class PathBatch:
                 )
             if status is Status.InvalidInput:
                 raise ValueError(reason)
-            if status is Status.Ok:
+            if status is Status.Ok and spec.model == "D":
+                m = spec.samples
+                result = JerkResult(
+                    status,
+                    info,
+                    y[0],
+                    y[1 : 1 + m].copy(),
+                    y[1 + m : 1 + 2 * m].copy(),
+                    y[1 + 2 * m : -g.d].reshape(m, g.d).copy(),
+                    y[-g.d :].copy(),
+                    ContinuousSensitivities(batch, i, g)
+                    if backward and not diag[15]
+                    else None,
+                    _trajectory(spec, diag),
+                )
+            elif status is Status.Ok:
                 result = JerkResult(
                     status,
                     info,
@@ -641,7 +828,10 @@ class PathBatch:
             or a.offset != g.offset
             or not np.array_equal(a.indices, g.indices)
             for a in self.geometry
-        ) or np.shape(weights) != (len(self.results), self.batch.y.shape[1] - 1 + g.d):
+        ) or np.shape(weights) != (
+            len(self.results),
+            self.batch.y.shape[1] + (0 if self.spec.model == "D" else g.d - 1),
+        ):
             raise ValueError("incompatible reduction layout")
         seeds = np.zeros_like(self.batch.y)
         for i, r in enumerate(self.results):
@@ -669,9 +859,45 @@ def retime_jerk(
     fraction=0.37,
     backend="cpu",
     backward=None,
+    torque_limits=None,
+    rnea=None,
 ):
     from .paths import _namespace
 
+    if torque_limits is not None or rnea is not None:
+        raise ValueError("jerk retiming does not support torque limits or RNEA")
+    if model == "D":
+        if (
+            backend != "cpu"
+            or isinstance(mu, str)
+            or not isinstance(constraint, JerkConstraint)
+            or not isinstance(path, (PiecewisePolynomial, DynamicNurbsPath))
+        ):
+            raise ValueError(
+                "model D requires CPU, fixed positive mu, polynomial geometry and joint limits"
+            )
+        if isinstance(path, PiecewisePolynomial) and (
+            path.axis or not 2 <= len(path.c) <= 4
+        ):
+            raise ValueError("expected polynomial through degree three")
+        constraint = JerkConstraint(
+            *_continuous_value((constraint.v_lim, constraint.a_lim, constraint.j_lim))
+        )
+        boundary = _continuous_value(boundary)
+        gridpoints = _continuous_value(gridpoints)
+        fraction = _continuous_value(fraction)
+        tensor = _continuous_tensor(
+            path,
+            constraint,
+            gridpoints,
+            boundary,
+            stops,
+            mu,
+            fraction,
+            _backward(mu, backward),
+        )
+        if tensor is not None:
+            return tensor
     backward = _backward(mu, backward)
     if not isinstance(path, (PiecewisePolynomial, DynamicNurbsPath)):
         raise TypeError("expected PiecewisePolynomial or DynamicNurbsPath")
@@ -721,3 +947,231 @@ def retime_jerk(
     if backend == "cuda":
         framework = "jax" if spec.auto and find_spec("torch") is None else "torch"
     return PathBatch(spec, [g], framework, backward).results[0]
+
+
+class TensorTrajectory(NamedTuple):
+    knots_t: object
+    local_seconds: object
+    sides: object
+
+    def __call__(self, t, order=0, side="right"):
+        from .paths import _namespace
+
+        xp = _namespace(self.knots_t)
+        if side not in ("left", "right") or order not in range(6):
+            raise ValueError("expected left or right and order zero through five")
+        t = (
+            xp.asarray(t, dtype=xp.float64)
+            if xp.__name__ != "torch"
+            else xp.as_tensor(t, dtype=xp.float64, device="cpu")
+        )
+        knots = self.knots_t
+        value = 0.0
+        for i in range(knots.shape[-1] - 1):
+            local = t - knots[..., i]
+            piece = 0.0
+            for power in range(5, order - 1, -1):
+                term = self.local_seconds[..., i, power]
+                for j in range(order):
+                    term = term * (power - j)
+                piece = piece * local + term
+            value = xp.where(
+                (local >= 0) if side == "right" or i == 0 else (local > 0), piece, value
+            )
+        return value
+
+
+class ContinuousTensorResult(NamedTuple):
+    status: object
+    duration: object
+    x: object
+    u: object
+    j: object
+    sample: object
+    diagnostics: object
+    traj: TensorTrajectory
+
+    @property
+    def feasible(self):
+        return self.status == 0
+
+
+def _continuous_value(value):
+    if _framework(value) or isinstance(value, Real):
+        return value
+    if not isinstance(value, np.ndarray):
+        if isinstance(value, (str, bytes, bytearray)) or hasattr(
+            value, "__cuda_array_interface__"
+        ):
+            raise ValueError("model D requires CPU numeric inputs")
+        try:
+            view = memoryview(value)
+        except TypeError:
+            if isinstance(value, (Sequence, deque)):
+                return tuple(_continuous_value(item) for item in value)
+            if str(getattr(value, "device", "cpu")) != "cpu" or not (
+                hasattr(value, "__array__") or hasattr(value, "__array_interface__")
+            ):
+                raise ValueError("model D requires CPU numeric inputs")
+            value = np.asarray(value)
+        else:
+            if view.format.lstrip("@=<>!") in ("e", "f"):
+                raise ValueError("model D requires float64")
+            value = np.asarray(view)
+    if value.dtype == object:
+        if not value.ndim:
+            return _continuous_value(value.item())
+        return tuple(_continuous_value(item) for item in value)
+    return value
+
+
+def _continuous_leaves(value):
+    if isinstance(value, tuple):
+        for item in value:
+            yield from _continuous_leaves(item)
+    else:
+        yield value
+
+
+def _continuous_inputs(dynamic, knots, weights, grid, fraction):
+    frameworks = set()
+    for name, group in (
+        (None, dynamic),
+        ("knots/breaks", knots),
+        ("weights", weights),
+        ("gridpoints", grid),
+        ("fraction", fraction),
+    ):
+        for a in _continuous_leaves(group):
+            framework = _framework(a)
+            if framework == "torch":
+                import torch
+
+                if a.device.type != "cpu" or a.dtype != torch.float64:
+                    raise ValueError("model D requires CPU float64")
+            elif framework == "jax":
+                import jax
+
+                if a.dtype != np.float64 or (
+                    not isinstance(a, jax.core.Tracer)
+                    and any(d.platform != "cpu" for d in a.devices())
+                ):
+                    raise ValueError("model D requires CPU float64")
+                if name == "knots/breaks":
+                    continue
+            else:
+                if (
+                    isinstance(a, (np.ndarray, np.floating))
+                    and a.dtype.kind == "f"
+                    and a.dtype.itemsize != 8
+                ):
+                    raise ValueError("model D requires float64")
+                continue
+            if name:
+                try:
+                    _guard(a, static=True)
+                except ValueError:
+                    raise ValueError(f"model D requires fixed {name}") from None
+            if name is None or name == "gridpoints":
+                frameworks.add(framework)
+    return frameworks
+
+
+def _continuous_tensor(path, constraint, grid, boundary, stops, mu, fraction, backward):
+    from .clock import _stop_gradient
+
+    spline = isinstance(path, DynamicNurbsPath)
+    ref = path.ctrlpts if spline else path.c
+    knots = path.knots if spline else path.x
+    limits = (constraint.v_lim, constraint.a_lim, constraint.j_lim)
+    if len(boundary) != 4:
+        raise ValueError("expected four boundary entries")
+    frameworks = _continuous_inputs(
+        (ref, limits, boundary), knots, path.weights if spline else None, grid, fraction
+    )
+    if spline:
+        _check_spline(path)
+    if not frameworks:
+        return None
+    if len(frameworks) != 1:
+        raise ValueError("expected one tensor framework")
+    torch = "torch" in frameworks
+    if torch:
+        import torch as xp
+        from ._jerk_torch import apply
+    else:
+        import jax
+        import jax.numpy as xp
+        from ._jerk_jax import apply
+
+        if not jax.config.x64_enabled:
+            raise ValueError("model D requires JAX_ENABLE_X64=1")
+
+        @jax.custom_jvp
+        def fixed_breaks(x):
+            return x
+
+        @fixed_breaks.defjvp
+        def reject_break_ad(primals, tangents):
+            raise ValueError("model D requires fixed knots/breaks")
+
+        knots = fixed_breaks(xp.asarray(knots))
+
+    def array(a):
+        if isinstance(a, tuple) and a:
+            return xp.stack([array(item) for item in a])
+        if torch:
+            return xp.as_tensor(a, dtype=xp.float64, device="cpu")
+        return xp.asarray(a, dtype=xp.float64)
+
+    if spline:
+        degree = path.degree
+        breaks = knots[degree:-degree]
+        jets = path.jets(breaks[:-1], 3)
+        coeff = xp.stack(
+            [array(jet) / scale for jet, scale in zip(jets, (1, 1, 2, 6))], -2
+        )
+    else:
+        if ref.ndim not in (2, 3):
+            raise ValueError("expected scalar or vector polynomial")
+        degree = len(ref) - 1
+        breaks = knots
+        rows = [array(c).reshape(len(breaks) - 1, -1) for c in reversed(ref)]
+        coeff = xp.stack(rows + [xp.zeros_like(rows[0])] * (4 - len(rows)), -2)
+    batch = coeff.shape[:-3]
+    d = coeff.shape[-1]
+    spec = Spec(
+        grid, d, stops, "D", mu, float(fraction), degree=degree, backward=backward
+    )
+    vectors = [array(a) for a in limits]
+    if any(a.shape not in ((), (d,), batch + (d,)) for a in vectors):
+        raise ValueError("expected scalar or per-axis limits")
+    pieces = [xp.broadcast_to(a, batch + (d,)) for a in vectors]
+    pieces.append(xp.stack([xp.broadcast_to(array(a), batch) for a in boundary], -1))
+    pieces.append(coeff.reshape(batch + (-1,)))
+    if torch:
+        spec = replace(spec, breaks=tuple(np.asarray(breaks, float)))
+    else:
+        spec = replace(spec, dynamic_breaks=len(breaks))
+        pieces.append(xp.broadcast_to(array(breaks), batch + (len(breaks),)))
+    params = xp.concatenate(pieces, -1)
+    if not backward:
+        params = _stop_gradient(xp, params)
+    y, status, diag = apply(spec, params)
+    n, m = spec.n, spec.samples
+    end = 16 + n + 6 * (n - 1)
+    traj = TensorTrajectory(
+        diag[..., 16 : 16 + n],
+        diag[..., 16 + n : end].reshape(batch + (n - 1, 6)),
+        diag[..., end:],
+    )
+    return ContinuousTensorResult(
+        status,
+        y[..., 0],
+        y[..., 1 : 1 + m],
+        y[..., 1 + m : 1 + 2 * m],
+        y[..., 1 + 2 * m : -d].reshape(batch + (m, d)),
+        y[..., -d:],
+        diag[..., :16],
+        traj,
+    )
