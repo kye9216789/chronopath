@@ -894,6 +894,36 @@ fn auto_parity() {
     }
 }
 #[test]
+fn auto_scaled_dense_parity() {
+    let s = grid(1024, 1.);
+    for model in MODELS {
+        let o = Options {
+            model,
+            ..Options::default()
+        };
+        let spec = Spec::new(&s, 1, &[], o).unwrap();
+        for (scale, h) in [(100., 1_f64), (1., 0.01)] {
+            let mut p = data(&s, 1, [0.; 2]);
+            for v in &mut p {
+                *v *= scale;
+            }
+            for (i, limit) in p[..3].iter_mut().enumerate() {
+                *limit /= h.powi(i as i32 + 1);
+            }
+            let cpu = spec.solve_auto(Inputs::new(&p, true)).unwrap();
+            assert!(cpu.converged());
+            let mut r = Run::new(&s, 1, &[], o, &p);
+            r.auto();
+            assert_eq!(r.status(), vec![0]);
+            let diag = r.dev.get(r.f.diagnostics, AUTO_DIAGNOSTICS);
+            assert_eq!(diag[22], 1.);
+            let error = gap(&r.out(), &cpu.output);
+            eprintln!("{model:?} scale={scale} h={h} error={error:e}");
+            assert!(error <= 1e-8);
+        }
+    }
+}
+#[test]
 fn auto_precision_and_lanes() {
     let s = grid(13, 1.);
     let p = data(&s, 1, [0.; 2]);

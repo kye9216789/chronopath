@@ -590,12 +590,10 @@ struct Work : Path {
         EACH(i, n) trial[i] = fixed[i] ? 0 : 4 * (s[i] - s[(int)temp[i]]) * (s[(int)scale[i]] - s[i]);
         __syncwarp();
         double tau = 0;
-        Sum time;
         bool bad = false;
         EACH(i, n) {
             double w = trial[i];
             if (i + 1 < n) {
-                time.add(h(i) / (sqrt(w) + sqrt(trial[i + 1])));
                 double a = (trial[i + 1] - w) / h(i);
                 for (int k = i; k <= i + 1; k++)
                     for (int j = 0; j < d; j++) {
@@ -618,7 +616,12 @@ struct Work : Path {
             }
         }
         tau = peak(tau);
-        mu = tau * sum(time.v) / (8 * terms());
+        Sum time;
+        if (!threadIdx.x) {
+            for (int i = 0; i + 1 < n; i++)
+                time.add(h(i) / (sqrt(trial[i]) + sqrt(trial[i + 1])));
+        }
+        mu = tau * root(time.v) / (8 * terms());
         beta = 2 / tau / tau;
         __syncwarp();
         return !any(bad) && mu > 0 && isfinite(mu) && beta > 0 && isfinite(beta);
