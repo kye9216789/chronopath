@@ -160,7 +160,9 @@ impl<'a> Problem<'a> {
         {
             return Err(BoundaryOnly);
         }
-        if self.stages.iter().flatten().any(|f| f.equality) {
+        if self.stages.iter().flatten().any(|f| f.equality)
+            || stages.iter().any(|stage| stage.opposing)
+        {
             return Err(BoundaryOnly);
         }
         self.verify(&x)?;

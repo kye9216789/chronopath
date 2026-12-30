@@ -227,6 +227,19 @@ impl Face {
             physical: None,
         }
     }
+    fn projection_plane(&self) -> Affine {
+        if let Some(p) = &self.physical {
+            if !self.soc {
+                let [a, b, c] = p.t;
+                let mut t = [-a, a, c * p.h];
+                t[p.side] = b.mul_add(p.h, t[p.side]);
+                if t.iter().all(|v| v.is_finite()) && (c == 0. || t[2] != 0.) {
+                    return t;
+                }
+            }
+        }
+        self.t
+    }
     fn eval(&self, x: f64, y: f64) -> (f64, Vec<f64>, f64) {
         let (t, z) = if let Some(p) = &self.physical {
             let u = (y - x) / p.h;

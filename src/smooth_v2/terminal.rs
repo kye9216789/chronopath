@@ -12,6 +12,9 @@ pub(super) fn witness(rows: &[Face], x: f64) -> Result<f64> {
         return Err(Unresolved);
     }
     for f in rows {
+        if f.equality && f.t[1] != 0. && r.lo == r.hi {
+            continue;
+        }
         let (t, _, norm) = f.eval(x, u);
         if !t.is_finite() || !norm.is_finite() || t < norm {
             return Err(Unresolved);
@@ -22,18 +25,33 @@ pub(super) fn witness(rows: &[Face], x: f64) -> Result<f64> {
 
 pub(super) fn project(rows: &[Face], faces: &mut Vec<Face>) -> Result<bool> {
     if !rows.iter().any(|f| f.soc) {
+        let (lo, hi): (Vec<_>, Vec<_>) = rows
+            .iter()
+            .filter(|r| r.t[1] != 0.)
+            .partition(|r| r.t[1] > 0.);
+        let pin = match (lo.as_slice(), hi.as_slice()) {
+            ([a], [b]) if eliminate(a.t, b.t) == [0.; 3] => Some(a.t),
+            _ => None,
+        };
+        let mut regular = true;
         for a in rows {
             if a.t[1] == 0. {
                 let mut f = Face::plane([0., a.t[0], a.t[2]]);
                 for &(slot, _, v) in &a.partials {
-                    f.partials.push((slot, 0, [0., v[0], v[2]]))
+                    let mut partial = [0., v[0], v[2]];
+                    if let Some([b, u, c]) = pin {
+                        partial[1] -= v[1] * b / u;
+                        partial[2] -= v[1] * c / u;
+                    } else if !lo.is_empty() || !hi.is_empty() {
+                        regular = false;
+                    }
+                    f.partials.push((slot, 0, partial))
                 }
                 faces.push(f)
             }
-            if a.t[1] <= 0. {
-                continue;
-            }
-            for b in rows.iter().filter(|f| f.t[1] < 0.) {
+        }
+        for a in lo {
+            for &b in &hi {
                 let [s, _, c] = eliminate(a.t, b.t);
                 if s == 0. && c <= 0. {
                     if c < 0. {
@@ -56,7 +74,7 @@ pub(super) fn project(rows: &[Face], faces: &mut Vec<Face>) -> Result<bool> {
                 faces.push(f)
             }
         }
-        return Ok(true);
+        return Ok(regular);
     }
     let stage = Stage::new(rows, false, 0.);
     let r = stage.project(ALL, ALL)?;

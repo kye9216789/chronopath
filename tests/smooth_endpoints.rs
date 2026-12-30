@@ -734,3 +734,185 @@ fn closed_faces_without_strict_interior() {
         assert_eq!(solve_batch(&l, &p).unwrap().status, [3]);
     }
 }
+
+#[test]
+fn pinned_terminal_control() {
+    let l = layout(&[1.], 2, &[[1, 3, 0, 0]; 2]);
+    let p = [0.5, 0.5, 0., INF, 1., 0., 1., 1., 0., 1., -INF, 1.];
+    for j in [8, 4, 5, 9, 11] {
+        terminal_column(&l, &p, j);
+    }
+    let b = solve_batch(&l, &p).unwrap();
+    let pull = products_batch(&l, &p, &b.state, &b.status, 2, &[0., 1., 0., 0.]).unwrap();
+    assert_eq!(pull.product_status, [0]);
+    for indices in [&[0, 1][..], &[6, 7], &[2]] {
+        let mut seed = [0.; 12];
+        for &j in indices {
+            seed[j] = 1.;
+        }
+        let push = products_batch(&l, &p, &b.state, &b.status, 1, &seed).unwrap();
+        assert_eq!(push.product_status, [0]);
+        let h = 1e-5;
+        let eval = |d: f64| {
+            let mut q = p;
+            for &j in indices {
+                q[j] += h * d;
+            }
+            solve(&l, &q)[1]
+        };
+        let fd = if indices == [2] {
+            (4. * eval(1.) - eval(2.) - 3. * b.y[1]) / (2. * h)
+        } else {
+            (eval(1.) - eval(-1.)) / (2. * h)
+        };
+        assert!((push.out[1] - fd).abs() < 2e-9);
+        assert!((dot(&pull.out, &seed) - fd).abs() < 2e-9);
+    }
+    for j in [3, 6, 7, 10] {
+        assert_eq!(pull.out[j], 0.);
+    }
+}
+
+#[test]
+fn ambiguous_terminal_control() {
+    for extra in [false, true] {
+        let mut p = vec![0.5, 0.5, 0., INF, 1., 0., -1., 2., 0., 1., -INF, 1.];
+        if extra {
+            p.extend([1., 0., -INF, 3.]);
+        }
+        let m = if extra { 3 } else { 2 };
+        let l = layout(&[1.], m, &vec![[1, 3, 0, 0]; m]);
+        let b = solve_batch(&l, &p).unwrap();
+        assert_eq!(b.status, [0]);
+        let mut v = vec![0.; p.len()];
+        v[8] = 1.;
+        for (mode, seed) in [(1, &v[..]), (2, &[0., 1., 0., 0.][..])] {
+            let result = products_batch(&l, &p, &b.state, &b.status, mode, seed).unwrap();
+            assert_eq!(result.product_status, [7]);
+            assert!(result.out.iter().all(|x| *x == 0.));
+        }
+    }
+}
+
+#[test]
+fn pure_terminal_position() {
+    for side in [2, 3] {
+        let l = layout(&[1.], 1, &[[1, side, 0, 0]]);
+        let p = [0.5, 0.5, 0., INF, 0., 1., -INF, 1.];
+        let b = solve_batch(&l, &p).unwrap();
+        assert_eq!(b.status, [0]);
+        let pull = products_batch(&l, &p, &b.state, &b.status, 2, &[0., 1., 0., 0.]).unwrap();
+        assert_eq!(pull.product_status, [0]);
+        assert_eq!(pull.out[4], 0.);
+        terminal_column(&l, &p, 5);
+    }
+}
+
+#[test]
+fn scaled_opposing_planes() {
+    for (h, side) in [(3., 0), (0.3, 0), (0.7, 0), (0.6, 1)] {
+        let l = layout(&[h], 2, &[[0, side, 0, 0]; 2]);
+        for k in 1..=100 {
+            let k = k as f64;
+            let mut p = [0., 1., 0., 1., 1., 2., 1., INF, k, 2. * k, -INF, k];
+            assert_eq!(solve_batch(&l, &p).unwrap().status, [3], "{h} {k}");
+            p[11] = k.next_up();
+            assert_eq!(solve_batch(&l, &p).unwrap().status, [5], "{h} {k}");
+        }
+    }
+}
+
+#[test]
+fn tilted_terminal_ellipses() {
+    let l = layout(&[1.], 0, &[[1, 3, 0, 2]]);
+    for i in 1..=100 {
+        let r = 0.13 + i as f64 / 1000.;
+        let p = [0.5, 0.5, 0., INF, 0., 0., r, 1., 0.3, -0.13, 0., 1., -r];
+        terminal_column(&l, &p, 6);
+    }
+}
+
+#[test]
+fn tilted_terminal_parabolas() {
+    let l = layout(&[1.], 0, &[[1, 3, 0, 2]]);
+    for i in 1..=100 {
+        solve(
+            &l,
+            &[
+                0.5,
+                0.5,
+                0.,
+                1.,
+                -1.,
+                0.,
+                1.,
+                1.,
+                0.,
+                -1.,
+                i as f64 / 1000.,
+                2.,
+                0.,
+            ],
+        );
+    }
+}
+
+#[test]
+fn capped_terminal_parabola() {
+    let l = layout(&[1.], 1, &[[1, 3, 0, 0], [1, 3, 0, 2]]);
+    for eps in [0., 1e-5, -1e-5, 2e-5, -2e-5, 5e-3, -5e-3, 1e-2, -1e-2] {
+        let p = [
+            0.5, 0.5, 0., INF, 1., -2., -INF, 3., -1., 0., 1., 1., 0., -1., eps, 2., 0.,
+        ];
+        terminal_column(&l, &p, 14);
+    }
+}
+
+#[test]
+fn rank_one_boundary() {
+    let l = layout(&[1.], 0, &[[0, 0, 0, 2]]);
+    for (a, c) in [(0., 2.), (1., 1.)] {
+        let p = [0., 1., 0., 1., a, 0., c, -a, 0., c, 1., 0., 0.];
+        assert_eq!(solve_batch(&l, &p).unwrap().status, [3]);
+    }
+}
+
+#[test]
+fn feasible_terminal_sample() {
+    let l = layout(&[1.], 1, &[[1, 3, 0, 0], [1, 3, 0, 2]]);
+    let mut state = 112_u64;
+    let mut rand = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut counts = [0; 8];
+    for _ in 0..1000 {
+        let r = 0.1 + rand();
+        let x = r + 0.1 * rand();
+        let u = 2. * rand() - 1.;
+        let tilt = 2. * rand() - 1.;
+        let slope = 2. * rand() - 1.;
+        let p = [
+            0.5,
+            0.5,
+            0.,
+            INF,
+            1.,
+            slope,
+            -INF,
+            u + slope * x + rand() + 0.01,
+            0.,
+            0.,
+            r,
+            1.,
+            tilt,
+            -u - tilt * x,
+            0.,
+            1.,
+            -x,
+        ];
+        let b = solve_batch(&l, &p).unwrap();
+        counts[b.status[0] as usize] += 1;
+    }
+    assert_eq!(counts[0], 1000, "{counts:?}");
+}

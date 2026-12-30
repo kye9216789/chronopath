@@ -72,15 +72,46 @@ fn quadratic(r: &mut Interval, [a, b, c]: Affine, h: f64, t: f64) -> Result<()> 
     }
     Ok(())
 }
+#[derive(Clone, Copy)]
+struct Plane {
+    t: Affine,
+    original: Option<(usize, Affine)>,
+}
+
+impl Plane {
+    fn cut(self, other: Self) -> Result<Affine> {
+        if let (Some((i, a)), Some((j, b))) = (self.original, other.original) {
+            if i == j && a[1] != 0. && b[1] != 0. {
+                let [s, _, c] = eliminate(a, b);
+                if s == 0. {
+                    let gap = c * a[1].signum() * self.t[1].signum();
+                    let scale = (a[1] * b[2]).abs().max((b[1] * a[2]).abs());
+                    if gap > 0. && gap <= f64::EPSILON * scale {
+                        return Err(Unresolved);
+                    }
+                    return Ok([0., 0., gap]);
+                }
+            }
+        }
+        Ok(eliminate(self.t, other.t))
+    }
+}
+
 #[derive(Clone)]
-pub(super) struct Stage {
-    planes: Vec<Affine>,
+pub(super) struct Stage<'a> {
+    faces: &'a [Face],
+    reversed: bool,
+    pub(super) opposing: bool,
+    planes: Vec<Plane>,
     cones: Vec<(Affine, [[f64; 3]; 3])>,
 }
 
-impl Stage {
-    pub(super) fn new(faces: &[Face], rev: bool, margin: f64) -> Self {
+impl<'a> Stage<'a> {
+    pub(super) fn new(faces: &'a [Face], rev: bool, margin: f64) -> Self {
         let mut stage = Self {
+            faces,
+            reversed: rev,
+            opposing: false,
             planes: vec![],
             cones: vec![],
         };
@@ -91,17 +122,32 @@ impl Stage {
                 }
                 v
             };
-            let mut t = map(f.t);
+            let mut t = map(f.projection_plane());
             if margin > 0. {
-                let peak =
-                    f.t.iter()
-                        .chain(f.z.iter().flatten())
-                        .fold(0f64, |a, b| a.max(b.abs()));
+                let peak = t
+                    .iter()
+                    .chain(f.z.iter().flatten())
+                    .fold(0f64, |a, b| a.max(b.abs()));
                 t[2] = (t[2] - margin * peak).next_down();
             }
             if f.z.iter().all(|v| v[0] == 0. && v[1] == 0.) {
                 t[2] -= f.z.iter().fold(0f64, |n, v| n.hypot(v[2]));
-                stage.planes.push(t);
+                let original = f
+                    .physical
+                    .as_ref()
+                    .filter(|_| margin == 0. && !f.soc)
+                    .map(|p| (p.side, [p.t[1], p.t[0], p.t[2]]));
+                if let Some((side, a)) = original {
+                    if let Some(plane) = stage.planes.iter().find(|p| {
+                        p.original.is_some_and(|(s, b)| {
+                            side == s && a[1] * b[1] < 0. && eliminate(a, b) == [0.; 3]
+                        })
+                    }) {
+                        t = plane.t.map(|v| -v);
+                        stage.opposing = true;
+                    }
+                }
+                stage.planes.push(Plane { t, original });
                 continue;
             }
             let g = std::array::from_fn(|i| {
@@ -123,15 +169,40 @@ impl Stage {
         }
         stage
     }
+    fn tangent_ray(&self, x: f64, dy: Interval) -> bool {
+        self.cones.iter().any(|(_, g)| {
+            let a = g[1][1];
+            if a >= 0. {
+                return false;
+            }
+            let y = -g[1][0] * x / a;
+            if !y.is_finite() || y < dy.lo || y > dy.hi {
+                return false;
+            }
+            let (u, v) = if self.reversed { (y, x) } else { (x, y) };
+            let slope = |r: &Affine| r[0].mul_add(u, r[1] * v);
+            self.faces.iter().all(|f| {
+                let t = slope(&f.t);
+                let norm = f.z.iter().fold(0f64, |n, z| n.hypot(slope(z)));
+                t.is_finite() && t >= norm
+            })
+        })
+    }
     pub(super) fn forces_boundary(&self) -> bool {
         self.planes.iter().enumerate().any(|(i, a)| {
             self.planes[..i]
                 .iter()
-                .any(|b| a[1] * b[1] < 0. && eliminate(*a, *b) == [0.; 3])
-        }) || self
-            .cones
-            .iter()
-            .any(|(t, g)| *t == [0.; 3] || *g == [[0.; 3]; 3])
+                .any(|b| a.t[1] * b.t[1] < 0. && a.cut(*b) == Ok([0.; 3]))
+        }) || self.cones.iter().any(|(t, g)| {
+            *t == [0.; 3]
+                || *g == [[0.; 3]; 3]
+                || (0..3).any(|i| {
+                    g[i][i] < 0.
+                        && (0..3).all(|j| {
+                            (0..3).all(|k| determinant(g[i][i], g[j][k], g[i][j], g[i][k]) == 0.)
+                        })
+                })
+        })
     }
     pub(super) fn extremal_slice(&self, x: f64) -> Result<Interval> {
         self.slice_at(x, ALL, true)
@@ -140,7 +211,7 @@ impl Stage {
         self.slice_at(x, r, false)
     }
     fn slice_at(&self, x: f64, mut r: Interval, projected: bool) -> Result<Interval> {
-        for &[a, b, c] in &self.planes {
+        for &Plane { t: [a, b, c], .. } in &self.planes {
             if !projected || b != 0. {
                 linear(&mut r, b, a.mul_add(x, c))?
             }
@@ -158,19 +229,26 @@ impl Stage {
     fn domain(&self, mut r: Interval, other: Interval) -> Result<Interval> {
         let mut planes = self.planes.clone();
         if other.lo.is_finite() {
-            planes.push([0., 1., -other.lo])
+            planes.push(Plane {
+                t: [0., 1., -other.lo],
+                original: None,
+            })
         }
         if other.hi.is_finite() {
-            planes.push([0., -1., other.hi])
+            planes.push(Plane {
+                t: [0., -1., other.hi],
+                original: None,
+            })
         }
-        for &[a, b, c] in &planes {
+        for &plane in &planes {
+            let [a, b, c] = plane.t;
             if b == 0. {
                 linear(&mut r, a, c)?
             }
             if b > 0. {
-                for &[d, e, f] in &planes {
-                    if e < 0. {
-                        let [u, _, w] = eliminate([a, b, c], [d, e, f]);
+                for &other in &planes {
+                    if other.t[1] < 0. {
+                        let [u, _, w] = plane.cut(other)?;
                         linear(&mut r, u, w)?
                     }
                 }
@@ -201,7 +279,7 @@ impl Stage {
     pub(super) fn project(&self, r: Interval, other: Interval) -> Result<Interval> {
         let domain = self.domain(r, other)?;
         let vertical = |sign: f64| {
-            self.planes.iter().all(|t| sign * t[1] >= 0.)
+            self.planes.iter().all(|p| sign * p.t[1] >= 0.)
                 && self
                     .cones
                     .iter()
@@ -286,7 +364,8 @@ impl Stage {
                 Err(Unresolved)
                     if x == domain.lo
                         || x == domain.hi
-                        || (x - edge_limit).abs() <= 64. * f64::EPSILON * edge_limit.abs() =>
+                        || (x - edge_limit).abs()
+                            <= 64. * f64::EPSILON * edge_limit.abs().max(w.abs()).max(1.) =>
                 {
                     Ok(false)
                 }
@@ -311,7 +390,7 @@ impl Stage {
             let sign = limit.signum();
             let mut ray = self.clone();
             for t in &mut ray.planes {
-                t[2] = 0.
+                t.t[2] = 0.
             }
             for (t, g) in &mut ray.cones {
                 t[2] = 0.;
@@ -326,7 +405,8 @@ impl Stage {
             };
             match ray.slice(sign, dy) {
                 Ok(v) if v.lo <= v.hi => return Ok(limit),
-                Ok(_) | Err(Infeasible) => (),
+                Err(Unresolved) if self.tangent_ray(sign, dy) => return Ok(limit),
+                Ok(_) | Err(Infeasible | Unresolved) => (),
                 Err(e) => return Err(e),
             }
             let mut step = w.abs().max(1.);
@@ -358,9 +438,10 @@ pub(super) fn checked(r: Interval) -> Result<Interval> {
     }
     Ok(r)
 }
+fn determinant(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let p = a * b;
+    (-c).mul_add(d, p) + a.mul_add(b, -p)
+}
 pub(super) fn eliminate(a: Affine, b: Affine) -> Affine {
-    std::array::from_fn(|i| {
-        let p = a[1] * b[i];
-        (-b[1]).mul_add(a[i], p) + a[1].mul_add(b[i], -p)
-    })
+    std::array::from_fn(|i| determinant(a[1], b[i], b[1], a[i]))
 }
