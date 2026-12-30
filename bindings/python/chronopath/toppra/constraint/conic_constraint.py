@@ -42,10 +42,14 @@ class RobustLinearConstraint(ConicConstraint):
         self.dof = cnst.get_dof()
         self.set_discretization_type(discretization_scheme)
 
+    @staticmethod
+    def _base_params(base, path, grid):
+        return base.compute_constraint_params(path, grid)
+
     def _params(self, path, grid, interpolate):
         base = copy(self.base_constraint)
         base.set_discretization_type(DiscretizationType.Collocation)
-        params = base.compute_constraint_params(path, grid)
+        params = self._base_params(base, path, grid)
         if params[0] is None:
             raise ValueError("robust constraints require canonical inequality rows")
         _, block = next(_linear_blocks(params, grid, self.discretization_type))

@@ -710,3 +710,184 @@ def test_tied_lanes(arrays):
         grad = np.asarray(jax.grad(lambda z: f(z)[0])(q))
     assert sd[0] == 0.0 and 0.1 < sd[1] < 0.55 and np.isnan(sd[2])
     np.testing.assert_allclose(grad, [[0.5, 0.5], [0.0, 0.0], [0.0, 0.0]])
+
+
+@pytest.fixture(params=["numpy", *FRAMEWORKS])
+def host_endpoint(request):
+    if request.param == "numpy":
+        return 0.1, "cpu"
+    if request.param == "torch":
+        return tensor(0.1), DEVICE
+    return jnp.asarray(0.1, dtype=jnp.float64), DEVICE
+
+
+def host_solve(row, endpoint, *, mu=0.01, margin=0.0, acceleration=True):
+    from chronopath.toppra import PolynomialPath
+
+    start, backend = endpoint
+    rows = [c.JointAccelerationConstraint([1.0]), row] if acceleration else [row]
+    return cp.retime(
+        PolynomialPath([0.0, 1.0]),
+        rows,
+        gridpoints=GRID,
+        v_start=start,
+        v_end=(0.1, 0.6),
+        backend=backend,
+        mu=mu,
+        safety_margin=margin,
+        return_data=True,
+    )
+
+
+@pytest.mark.parametrize("scheme", list(c.DiscretizationType))
+def test_robust_collocation_copy(host_endpoint, scheme):
+    class Delegate(c.JointAccelerationConstraint):
+        def compute_constraint_params(self, path, grid, *, scaling):
+            assert scaling == -1
+            assert self.discretization_type == c.DiscretizationType.Collocation
+            return super().compute_constraint_params(path, grid, scaling)
+
+    def solve(base):
+        before = base.discretization_type
+        row = c.RobustLinear(base, [0.02] * 3, scheme)
+        r = host_solve(row, host_endpoint, acceleration=False)
+        assert r.status == "Ok"
+        assert base.discretization_type == before
+        return r
+
+    def host(value):
+        return value.cpu().numpy() if hasattr(value, "detach") else np.asarray(value)
+
+    ref = solve(c.JointAccelerationConstraint([1.0]))
+    external = c.JointAccelerationConstraint([2.0])
+    other = c.JointAccelerationConstraint([1.0], 0)
+    external.compute_constraint_params = other.compute_constraint_params
+    plain = c.JointAccelerationConstraint([3.0])
+
+    def callback(path, grid, scaling, /):
+        assert scaling == -1
+        return other.compute_constraint_params(path, grid)
+
+    plain.compute_constraint_params = callback
+    bound = Delegate([1.0])
+    bound.compute_constraint_params = bound.compute_constraint_params
+    for base in (Delegate([1.0]), Delegate([1.0], 0), bound, external, plain):
+        r = solve(base)
+        assert len(r.data[0].rows) == len(ref.data[0].rows)
+        for name in ("x", "T"):
+            np.testing.assert_allclose(
+                host(getattr(r.profile, name)),
+                host(getattr(ref.profile, name)),
+                atol=1e-10,
+                rtol=0,
+            )
+
+
+CONE_FIELDS = ("a", "b", "d", "p", "ubound", "xbound")
+SOURCES = (
+    "varying",
+    "linear",
+    "robust",
+    "base_output",
+    "projected",
+    "inv_dyn",
+    "constraint_F",
+    "constraint_g",
+    "custom_term",
+    "torque",
+    "fs_coef",
+    *CONE_FIELDS,
+)
+
+
+def callback_row(source, cast):
+    def value(name, data):
+        return cast(data) if name == source else np.asarray(data, dtype=float)
+
+    class Varying(c.JointVelocityConstraintVarying):
+        def compute_constraint_params(self, path, grid):
+            return super().compute_constraint_params(path, grid)
+
+    class Linear(c.LinearConstraint):
+        def compute_constraint_params(self, path, grid):
+            a, *rest = super().compute_constraint_params(path, grid)
+            return value("base_output", a), *rest
+
+    class Projected(c.RobustLinearConstraint):
+        def compute_constraint_params(self, path, grid):
+            a, *rest = super().compute_constraint_params(path, grid)
+            return cast(a), *rest
+
+    class Cone(c.ConicConstraint):
+        def compute_constraint_params(self, path, grid):
+            z = np.zeros((len(grid), 1))
+            matrix = np.zeros((*z.shape, 3, 3))
+            data = (z + 1, z, z if source == "d" else z - 2, matrix, [0, 2], [0, 2])
+            return tuple(value(k, v) for k, v in zip(CONE_FIELDS, data))
+
+    if source in CONE_FIELDS:
+        return Cone()
+    if source == "varying":
+        return Varying(lambda s: cast([1.0]))
+    if source == "projected":
+        return Projected(c.JointAccelerationConstraint([1.0]), [0.02] * 3)
+    if source in ("linear", "robust", "base_output"):
+
+        def raw(path, grid):
+            a = [1.0] if source == "base_output" else cast([1.0])
+            return a, [0.0], [0.0], [[1.0]], [2.0]
+
+        base = Linear(raw, discretization_scheme=1)
+        return base if source == "linear" else c.RobustLinear(base, [0.01] * 3)
+    if source in ("torque", "fs_coef"):
+        return c.JointTorqueConstraint(
+            lambda q, v, a: value("torque", a) if a.any() else a,
+            [4.0],
+            value("fs_coef", [0.0]),
+        )
+    return c.SecondOrderConstraint(
+        lambda q, v, a: value("inv_dyn", a) if a.any() else a,
+        lambda q: value("constraint_F", [[1.0]]),
+        lambda q: value("constraint_g", [3.0]),
+        1,
+        lambda path, s: value("custom_term", [0.0]),
+    )
+
+
+@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.bool_])
+def test_host_source_precision(host_endpoint, source, dtype):
+    row = callback_row(source, lambda x: np.asarray(x, dtype=dtype))
+    with pytest.raises(ValueError, match="FP64"):
+        host_solve(row, host_endpoint)
+    if host_endpoint[1] == "cpu" and type(host_endpoint[0]) is float:
+        assert host_solve(row, host_endpoint, mu=0.0).status == "Ok"
+
+
+@pytest.mark.parametrize("source", ["linear", "varying"])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.bool_])
+def test_margin_rejects_delegating_sources(host_endpoint, source, dtype):
+    row = callback_row(source, lambda x: np.asarray(x, dtype=dtype))
+    with pytest.raises(ValueError, match="safety_margin"):
+        host_solve(row, host_endpoint, margin=0.05)
+
+
+@pytest.mark.parametrize("source", [s for s in SOURCES if s != "fs_coef"])
+def test_tensor_source_precision(arrays, source):
+    xp, make = arrays
+
+    def low(data):
+        x = make(data)
+        return x.float() if xp.__name__ == "torch" else x.astype(xp.float32)
+
+    with pytest.raises(ValueError, match="FP64"):
+        host_solve(callback_row(source, low), (make(0.1), DEVICE))
+    if CUDA:
+
+        def foreign(data):
+            if xp.__name__ == "torch":
+                return torch.tensor(data, dtype=torch.float64, device="cpu")
+            return jax.device_put(np.asarray(data, dtype=float), jax.devices("cpu")[0])
+
+        with pytest.raises(ValueError, match="device"):
+            host_solve(callback_row(source, foreign), (make(0.1), DEVICE))

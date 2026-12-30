@@ -106,13 +106,13 @@ def validate_arrays(backend, ref, *values):
                 raise ValueError("CUDA requires tensor inputs")
         elif xp.__name__ == "torch":
             if v.device.type != backend or v.device != ref.device:
-                raise ValueError("smooth backend and tensor device must match")
+                raise ValueError("FP64 smooth backend and tensor device must match")
         elif not _tracing(v):
             current = v.devices()
             if any(
                 d.platform != ("gpu" if backend == "cuda" else "cpu") for d in current
             ) or (devices is not None and devices != current):
-                raise ValueError("smooth backend and JAX device must match")
+                raise ValueError("FP64 smooth backend and JAX device must match")
             devices = current
 
 
@@ -122,7 +122,14 @@ def validate_inputs(path, constraints, backend, ref, start, end):
     def limits(c):
         if not getattr(c, "_fp64_inputs", True):
             raise ValueError("expected FP64 smooth constraints")
-        for name in ("vlim", "alim", "tau_lim", "ellipsoid_axes_lengths", "params"):
+        for name in (
+            "vlim",
+            "alim",
+            "tau_lim",
+            "fs_coef",
+            "ellipsoid_axes_lengths",
+            "params",
+        ):
             yield from _leaves(getattr(c, name, None))
         if hasattr(c, "base_constraint"):
             yield from limits(c.base_constraint)
@@ -252,47 +259,82 @@ def pack(
     return spec, xp.concatenate(parts, -1)
 
 
-def _checked_constraint(c, backend, ref):
+def _checked_values(values, backend, ref):
+    from .toppra.constraint.linear_constraint import _leaves
+
+    for v in _leaves(values):
+        if v is None or type(v) in (float, int):
+            continue
+        if getattr(v, "dtype", None) != _namespace(v).float64:
+            raise ValueError("expected FP64 smooth callback values")
+        if _namespace(v) is not np:
+            validate_arrays(backend, ref, v)
+    return values
+
+
+def _checked_constraint(c, backend, ref, *, collocation_copy=None):
     from copy import copy
 
-    from .toppra.constraint import JointVelocityConstraintVarying, RobustLinearConstraint
+    from .toppra.constraint import (
+        JointVelocityConstraintVarying,
+        RobustLinearConstraint,
+        SecondOrderConstraint,
+    )
     from .toppra.constraint.constraint import _canonical_params
-    from .toppra.constraint.linear_constraint import _canonical_override, _leaves
+    from .toppra.constraint.linear_constraint import _canonical_override
 
-    def checked(values):
-        for v in _leaves(values):
-            if v is None or type(v) in (float, int):
-                continue
-            if getattr(v, "dtype", None) != _namespace(v).float64:
-                raise ValueError("expected FP64 smooth callback values")
-            if _namespace(v) is not np:
-                validate_arrays(backend, ref, v)
-        return values
+    def checked(callback):
+        def sample(*args):
+            return _checked_values(callback(*args), backend, ref)
+
+        return sample
 
     if isinstance(c, RobustLinearConstraint):
+
+        def base_params(base, path, grid):
+            base = _checked_constraint(
+                c.base_constraint, backend, ref, collocation_copy=base
+            )
+            return _checked_values(
+                tuple(base.compute_constraint_params(path, grid)), backend, ref
+            )
+
         result = copy(c)
-        result.base_constraint = _checked_constraint(c.base_constraint, backend, ref)
+        result._base_params = base_params
         return result
+
     override = _canonical_override(c)
-    if override is not None:
-        result = copy(c)
-        result.compute_constraint_params = lambda path, grid: checked(
-            tuple(_canonical_params(override, path, grid))
-        )
-        return result
-    if isinstance(c, JointVelocityConstraintVarying):
-        result = copy(c)
-        result.vlim_func = lambda s: checked(c.vlim_func(s))
-        return result
     params = getattr(c, "params", None)
-    if isinstance(params, tuple) and params and callable(params[0]):
-        result = copy(c)
+    raw = isinstance(params, tuple) and params and callable(params[0])
+    if (
+        override is None
+        and not raw
+        and not isinstance(c, (JointVelocityConstraintVarying, SecondOrderConstraint))
+    ):
+        return c if collocation_copy is None else collocation_copy
+
+    result = copy(c) if collocation_copy is None else collocation_copy
+    if isinstance(c, JointVelocityConstraintVarying):
+        result.vlim_func = checked(c.vlim_func)
+    if raw:
         result.params = (
-            lambda path, grid: checked(tuple(params[0](path, grid))),
+            lambda path, grid: _checked_values(
+                tuple(params[0](path, grid)), backend, ref
+            ),
             *params[1:],
         )
-        return result
-    return c
+    if isinstance(c, SecondOrderConstraint):
+        for name in ("inv_dyn", "constraint_F", "constraint_g", "custom_term"):
+            callback = getattr(c, name)
+            if callable(callback):
+                setattr(result, name, checked(callback))
+    if override is not None:
+        if getattr(override, "__self__", None) is c:
+            override = override.__func__.__get__(result)
+        result.compute_constraint_params = lambda path, grid: _checked_values(
+            tuple(_canonical_params(override, path, grid)), backend, ref
+        )
+    return result
 
 
 def facade(
@@ -377,7 +419,9 @@ def facade(
         else:
             if _namespace(original_jets[0]) is not np:
                 raise NotImplementedError("canonical callbacks require host geometry")
-            a, b, d, p, u, x = c.compute_constraint_params(original_path, grid)
+            a, b, d, p, u, x = _checked_values(
+                tuple(c.compute_constraint_params(original_path, grid)), backend, ref
+            )
             a, b, d, p = map(np.asarray, (a, b, d, p))
             if (
                 a.ndim != 2
