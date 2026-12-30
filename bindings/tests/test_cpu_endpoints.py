@@ -1,4 +1,4 @@
-"""CP-39 endpoint cancellation in CPU directional and loss derivatives."""
+"""Endpoint cancellation in CPU directional and loss derivatives."""
 
 from decimal import Decimal as D, localcontext
 

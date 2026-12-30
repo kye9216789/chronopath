@@ -38,9 +38,33 @@ tens of nanoseconds. Use `certify="enclose"` for separate offline verification.
 
 ## Installation
 
+In a fresh CPython 3.12 environment without upstream `toppra`, install the
+downloaded wheels for your platform. For Linux x86-64, run
+
+```sh
+python3.12 -m pip install ./chronopath-0.2.0-cp312-cp312-manylinux_2_28_x86_64.whl
+```
+
+Both Linux wheels require glibc 2.28 or later. For CPU-only Linux Arm64,
+use `chronopath-0.2.0-cp312-cp312-manylinux_2_28_aarch64.whl`. On Apple
+Silicon with macOS 15 or later, use
+`chronopath-0.2.0-cp312-cp312-macosx_15_0_arm64.whl` for CPU and Metal.
+Linux x86-64 supports CPU and CUDA. CUDA requires an NVIDIA driver and
+NVRTC at runtime. Keep PyTorch cu132 and JAX CUDA 12 in separate environments.
+
+After publication, install from PyPI with the first command. Add the second
+for the optional drop-in API and SciPy spline support.
+
+```sh
+python3.12 -m pip install chronopath==0.2.0
+python3.12 -m pip install chronopath-toppra-compat==0.2.0
+```
+
 The core package `chronopath` requires only NumPy (>=1.26) at runtime.
 It exposes `chronopath.toppra` and leaves the top-level `toppra` namespace
 untouched. The spline examples below also use SciPy.
+
+### Build from source
 
 Both packages require CPython 3.12. This checkout pins Rust 1.90.0 and uses
 edition 2021 with a minimum Rust version of 1.86. In a fresh virtual
@@ -80,7 +104,7 @@ CUDA PyTorch (cu132, NVRTC 13) and JAX (CUDA 12, NVRTC 12). Install
 `rtgeomdl` in each for the NURBS examples. For JAX set
 `XLA_PYTHON_CLIENT_PREALLOCATE=false` before starting Python.
 
-The optional `chronopath-toppra-compat` package requires `chronopath==0.1.0`
+The optional `chronopath-toppra-compat` package requires `chronopath==0.2.0`
 and SciPy 1.13 or later. It provides `toppra` with `SplineInterpolator`, `SimplePath`,
 `UnivariateSpline`, `ParametrizeConstAccel` and `ParametrizeSpline`, plus
 `TOPPRA` and `TOPPRAsd` under `toppra.algorithm`. Install it after the core

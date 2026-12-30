@@ -1,151 +1,245 @@
-name: Release wheels
+name: Wheels
 
 on:
-  push:
-    tags: ['v[0-9]*']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish the qualified version tag to PyPI with owner approval
-        type: boolean
-        default: false
+  push:
+    tags: ['v*']
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+env:
+  VERIFY: validation/verify_release_wheel.py
+  RUSTUP_TOOLCHAIN: 1.90.0
+
 jobs:
-  compat:
-    runs-on: ubuntu-latest
+  preflight:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
       - run: |
-          python - <<'PY'
-          import os, pathlib, tomllib
-          versions = {tomllib.loads(pathlib.Path(folder, "pyproject.toml").read_text())["project"]["version"]
-                      for folder in ("bindings", "compat")}
-          version, = versions
-          if os.environ["GITHUB_REF_TYPE"] == "tag":
-              assert os.environ["GITHUB_REF_NAME"] == f"v{version}"
-          PY
-          python -m pip install uv
-          uv build --wheel compat --out-dir compat-dist
-      - uses: actions/upload-artifact@v4
+          python -I "$VERIFY" --preflight
+          rustup toolchain install 1.86.0 --profile minimal
+          for manifest in Cargo.toml bindings/Cargo.toml wasm/Cargo.toml; do
+            cargo +1.86.0 check --all-targets --locked --manifest-path "$manifest"
+          done
+
+  compat:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          name: wheel-compat
-          path: compat-dist/*.whl
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install uv==0.13.10
+          uv build --wheel compat --out-dir compat-dist
+          python -I "$VERIFY" --check-compat compat-dist/*
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: input-compat
+          path: compat-dist
           if-no-files-found: error
 
-  qualify:
-    needs: compat
+  sdist:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - run: |
+          rustup toolchain install 1.90.0 --profile minimal
+          python -m pip install maturin==1.17.0
+          maturin sdist -m bindings/Cargo.toml -o source
+          python -I "$VERIFY" --sdist source/*
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: input-sdist
+          path: source
+          if-no-files-found: error
+
+  wheels:
+    needs: [compat, sdist]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ['3.12']
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671
+          - os: macos-15
+            arch: arm64
     runs-on: ${{ matrix.os }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      IMAGE: ${{ matrix.image }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          python-version: ${{ matrix.python }}
-      - uses: actions/download-artifact@v4
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
-          name: wheel-compat
+          python-version: '3.12'
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: input-compat
           path: compat-dist
-      - uses: dtolnay/rust-toolchain@1.90.0
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
-          components: rustfmt, clippy
-      - name: Build one accelerator-enabled wheel per platform and interpreter
+          name: input-sdist
+          path: source
+      - name: Prepare native tools
         run: |
-          python -m pip install maturin==1.17.0
+          test "$(uname -m)" = "$ARCH"
+          python -I -c 'import sys; assert sys.version_info[:2] == (3, 12) and sys.implementation.name == "cpython"'
+          rustup toolchain install 1.90.0 --profile minimal
           if [[ $RUNNER_OS == macOS ]]; then
-            test "$(uname -m)" = arm64
-            export MACOSX_DEPLOYMENT_TARGET=15.0 CARGO_PROFILE_RELEASE_STRIP=none
-            backend=metal
+            echo MACOSX_DEPLOYMENT_TARGET=15.0 >> "$GITHUB_ENV"
+            echo CARGO_PROFILE_RELEASE_STRIP=none >> "$GITHUB_ENV"
+            python -m pip install delocate==0.13.0
           else
-            backend=cuda
+            python -m pip install auditwheel==6.8.2
           fi
-          maturin build --release --locked --features "$backend" -m bindings/Cargo.toml -i python -o dist
-      - name: Verify dependencies, namespace, native identity and installed splines
+          python -m pip install maturin==1.17.0 uv==0.13.10
+          { uname -a; rustc -Vv; cc --version; python -V; python -m pip freeze; echo "$IMAGE"; } | tee tools.log
+      - name: Build manylinux without a toolkit
+        if: runner.os == 'Linux'
         run: |
-          python -m pip install uv
-          validation/check_wheels.sh --qualify "$(command -v python)" dist compat-dist --with-regressions 2>&1 | tee qualification.log
-        shell: bash
-      - uses: actions/upload-artifact@v4
+          docker run --rm -i -v "$PWD:/work" -w /work -e ARCH -e VERIFY "$IMAGE" bash -euo pipefail 2>&1 <<'BUILD' | tee native.log
+          test "$(uname -m)" = "$ARCH"
+          unset CUDA_HOME CUDA_PATH
+          if command -v nvcc || ldconfig -p | grep -E 'lib(cuda|cudart|nvrtc)'; then exit 1; fi
+          test ! -e /usr/local/cuda
+          PY=/opt/python/cp312-cp312/bin/python
+          export PATH="/opt/python/cp312-cp312/bin:$HOME/.cargo/bin:$PATH"
+          "$PY" -I -c 'import sys; assert sys.version_info[:2] == (3, 12) and sys.implementation.name == "cpython"'
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.90.0 --profile minimal
+          "$PY" -m pip install maturin==1.17.0
+          rustc -Vv
+          cc --version
+          auditwheel --version
+          "$PY" -m pip freeze
+          flags=(--compatibility linux)
+          if [[ $ARCH == x86_64 ]]; then flags+=(--features cuda); fi
+          maturin build --release --locked -m bindings/Cargo.toml -i "$PY" -o raw "${flags[@]}"
+          "$PY" -I "$VERIFY" --links raw/*.whl
+          auditwheel repair --only-plat --plat "manylinux_2_28_$ARCH" -w dist raw/*.whl
+          "$PY" -I "$VERIFY" --links dist/*.whl
+          BUILD
+      - name: Build Metal
+        if: runner.os == 'macOS'
+        run: |
+          PY=$(command -v python)
+          maturin build --release --locked -m bindings/Cargo.toml -i "$PY" -o raw --features metal 2>&1 | tee native.log
+          mv raw dist
+      - name: Qualify final wheels and rebuild source outside checkout
+        run: |
+          PY=$(command -v python)
+          validation/check_wheels.sh --qualify "$PY" dist compat-dist --with-regressions 2>&1 | tee qualification.log
+          "$PY" -I "$VERIFY" --core dist/*.whl --compat compat-dist/*.whl --profile cpu 2>&1 | tee smoke.log
+          SDIST="$PWD/source/chronopath-0.2.0.tar.gz"
+          VERIFY="$PWD/$VERIFY"
+          LOG="$PWD/rebuild.log"
+          cd "$(mktemp -d)"
+          export CARGO_TARGET_DIR="$PWD/target"
+          "$PY" -I -m pip wheel --no-deps --no-cache-dir -w rebuilt "$SDIST" 2>&1 | tee "$LOG"
+          "$PY" -I "$VERIFY" --core rebuilt/*.whl --profile rebuilt 2>&1 | tee -a "$LOG"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
         with:
-          name: wheel-${{ matrix.os }}-${{ matrix.python }}
-          path: |
-            dist/*.whl
-            qualification.log
+          name: logs-${{ matrix.arch }}
+          path: '*.log'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: input-${{ matrix.arch }}
+          path: dist
           if-no-files-found: error
 
   archive:
-    needs: qualify
-    runs-on: ubuntu-latest
+    needs: wheels
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          pattern: wheel-*
-          path: qualified
-      - name: Reject duplicate tags before combining artifacts
-        run: |
-          mkdir dist
-          python - <<'PY'
-          import itertools, re, shutil
-          from pathlib import Path
-
-          def wheel_tags(wheel):
-              parts = wheel.stem.lower().split("-")
-              if (not wheel.name.endswith(".whl") or len(parts) not in (5, 6)
-                      or not parts[0] or not parts[1]
-                      or (len(parts) == 6 and not re.match(r"[0-9]", parts[2]))
-                      or any(not all(field.split(".")) for field in parts[-3:])):
-                  raise SystemExit(f"Invalid wheel filename: {wheel.name}")
-              dist = re.sub(r"[-_.]+", "-", parts[0])
-              py, abi, plat = parts[-3:]
-              return set(itertools.product([dist], py.split("."), abi.split("."), plat.split(".")))
-
-          expected = {"wheel-compat", "wheel-ubuntu-latest-3.12", "wheel-macos-latest-3.12"}
-          if {folder.name for folder in Path("qualified").iterdir()} != expected:
-              raise SystemExit("Expected one compat and two CPython 3.12 wheel artifacts")
-          wheels = {}
-          for folder in Path("qualified").iterdir():
-              wheel, = folder.rglob("*.whl")
-              wheels[wheel] = wheel_tags(wheel)
-          seen = set()
-          for tags in wheels.values():
-              if duplicate := seen & tags:
-                  raise SystemExit(f"Duplicate wheel tag {min(duplicate)}")
-              seen.update(tags)
-          for wheel in wheels:
-              shutil.copyfile(wheel, Path("dist", wheel.name))
-          PY
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          pattern: input-*
+          path: inputs
+      - run: |
+          python -m pip install twine==7.0.0
+          python -I "$VERIFY" --archive inputs
+          twine check dist/*
+          mkdir evidence
           cd dist
-          sha256sum *.whl > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 3
-      - uses: actions/upload-artifact@v4
+          sha256sum * > ../evidence/SHA256SUMS
+          sha256sum --strict -c ../evidence/SHA256SUMS
+      - id: release
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: release
           path: dist
+          if-no-files-found: error
+      - run: |
+          echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT ${{ steps.release.outputs.artifact-id }}" > evidence/run.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: evidence
+          path: evidence
           if-no-files-found: error
 
   publish:
     needs: archive
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.actor == github.repository_owner && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.2.0' && github.ref_protected && github.repository == 'kye9216789/chronopath' && github.sha == vars.APPROVED_RELEASE_SHA
+    runs-on: ubuntu-24.04
     environment: pypi
     permissions:
+      contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
           name: release
           path: dist
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: evidence
+          path: evidence
       - run: |
           cd dist
-          sha256sum --check SHA256SUMS
-          mv SHA256SUMS ..
-      - uses: pypa/gh-action-pypi-publish@release/v1
+          printf '%s\n' chronopath-0.2.0-cp312-cp312-{manylinux_2_28_x86_64,manylinux_2_28_aarch64,macosx_15_0_arm64}.whl chronopath-0.2.0.tar.gz chronopath_toppra_compat-0.2.0-py3-none-any.whl | sort > ../expected
+          find . -mindepth 1 -printf '%P\n' | sort | diff - ../expected
+          sha256sum * | diff - ../evidence/SHA256SUMS
+          sha256sum --strict -c ../evidence/SHA256SUMS
+          mkdir ../compat
+          mv chronopath_toppra_compat-*.whl ../compat/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          packages-dir: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          packages-dir: compat/
