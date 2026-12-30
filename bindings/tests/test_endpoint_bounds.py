@@ -214,9 +214,9 @@ def test_facade_and_duration():
     np.testing.assert_array_equal(solver.compute_controllable_sets(1, None)[-1], [1, 4])
     duration = ta.algorithm.TOPPRAsd([ACC, VEL], LINE, [0, 0.5, 1])
     for speed in ("free", (0, 1)):
-        with pytest.raises(ValueError, match="point"):
+        with pytest.raises(ValueError, match="set desired duration"):
             duration.compute_trajectory(speed, 0)
-        with pytest.raises(ValueError, match="point"):
+        with pytest.raises(ValueError, match="set desired duration"):
             duration.compute_parameterization(0, speed)
     duration.set_desired_duration(0.1)
     assert duration.compute_trajectory((0, 0), (0, 0)).duration == pytest.approx(2)

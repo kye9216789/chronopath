@@ -126,7 +126,7 @@ Use `(lo, None)` for no upper bound or `"free"` for `(0., None)`.
 All constraints still apply. Smooth interval solves support linear and conic
 constraints on FP64 CPU and CUDA tensors. Use a fixed host grid for first-order
 Torch or JAX derivatives and check `result.diagnostics.converged` per lane.
-`TOPPRAsd` requires point speeds.
+`TOPPRAsd` accepts the same speed bounds for exact linear problems.
 
 ```python
 smooth = cp.retime(path, limits, gridpoints=grid, mu=0.01,
@@ -210,7 +210,15 @@ does not establish that the clock crossed it.
 
 ### Request a duration or add uncertainty
 
-A requested time must be attainable.
+Call `set_desired_duration` before solving. `TOPPRAsd` selects both endpoint
+speeds on one profile. Outside a verified duration range it returns the
+nearest attainable duration. Check the actual duration and
+`problem_data.sd_vec` for the selected speeds. `return_data=True` includes
+the full controllable sets in squared speed units for the requested end bound.
+If the extrema cannot form a feasible bracket, the solve can return `None`.
+When both endpoints permit rest, a stopped profile may still meet the target
+without establishing a minimum duration. The default spline interpolates
+the discrete profile and does not guarantee continuous feasibility.
 For direct access to the duration bracket use `chronopath.duration.solve_duration`.
 
 ```python
@@ -225,7 +233,8 @@ acceleration = ta.constraint.JointAccelerationConstraint([2., 2.4])
 limits = [velocity, acceleration]
 timed = ta.algorithm.TOPPRAsd(limits, path, gridpoints=grid)
 timed.set_desired_duration(3.)
-print(timed.compute_trajectory(0, 0).duration)
+curve = timed.compute_trajectory((0., 0.5), "free")
+print(curve.duration if curve is not None else timed.problem_data.return_code)
 
 robust = ta.constraint.RobustLinearConstraint(acceleration, [1e-4, 1e-4, 5e-4], 1)
 safe = cp.retime(path, [velocity, robust], gridpoints=grid)
