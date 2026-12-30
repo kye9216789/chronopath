@@ -520,6 +520,17 @@ def _copy_message(msg, samples):
     header = result.header
     result.header = header
     result.points = points
+    _check_detached(msg, result, expected)
+    if _names(result.joint_names, len(samples.joint_names)) != samples.joint_names:
+        raise TypeError("message changed joint names")
+    if type(result.header) is not type(msg.header):
+        raise TypeError("message changed header type")
+    if isinstance(msg.header, np.ndarray):
+        matches = np.array_equal(result.header, msg.header)
+    else:
+        matches = result.header == msg.header
+    if not np.all(matches):
+        raise TypeError("message changed header")
     if len(result.points) != len(expected):
         raise TypeError("message rejected replacement points")
     for i, point in enumerate(result.points):

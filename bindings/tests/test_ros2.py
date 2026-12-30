@@ -532,6 +532,59 @@ def test_final_readback(field):
     assert msg == original
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "sort",
+        "frame",
+        "replace",
+        "drop",
+        "shared_names",
+        "shared_header",
+        "shared_stamp",
+    ],
+)
+def test_points_setter_corrupts_metadata(case):
+    class Trajectory(SimpleNamespace):
+        def __setattr__(self, key, value):
+            super().__setattr__(key, value)
+            if key != "points":
+                return
+            if case == "sort":
+                self.joint_names.sort()
+            elif case == "frame":
+                self.header.frame_id = ""
+            elif case == "replace":
+                self.header = SimpleNamespace(frame_id="other")
+            elif case == "drop":
+                del self.header
+            elif case == "shared_names":
+                self.joint_names = msg.joint_names
+            elif case == "shared_header":
+                self.header = msg.header
+            else:
+                self.header.stamp = msg.header.stamp
+
+    msg = Trajectory(**vars(message()))
+    msg.joint_names = ["wrist", "elbow"]
+    msg.header.frame_id = "base"
+    for point in msg.points:
+        point.positions.append(point.positions[0] / 2)
+        point.velocities = []
+    original = deepcopy(msg)
+    with pytest.raises(TypeError):
+        ros2.retime_joint_trajectory(msg, **LIMITS)
+    assert msg == original
+
+
+def test_array_header():
+    msg = message()
+    msg.header = np.array([1, 2])
+    out = ros2.retime_joint_trajectory(msg, **LIMITS)
+    np.testing.assert_array_equal(out.header, msg.header)
+    assert not np.shares_memory(out.header, msg.header)
+
+
 def test_shared_joint_names():
     class Names(UserList):
         def __deepcopy__(self, memo):
