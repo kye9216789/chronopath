@@ -100,6 +100,8 @@ def _launch(spec, mode, seed, *saved):
 def _product(ctx, seed, mode):
     if ctx.spec.auto:
         raise ValueError(_NO_AD)
+    if ctx.spec.flags:
+        _fp64(seed)
     ad = torch.autograd.forward_ad
     probe = getattr(ctx, "dual_probe", None)
     if (
@@ -220,6 +222,8 @@ class Products:
     def product(self, mode, seed):
         if self.spec.auto:
             raise ValueError(_NO_AD)
+        if self.spec.flags:
+            _fp64(seed)
         w = torch.as_tensor(seed, device=self.params.device)
         if mode == "vjp":
             out = torch.autograd.grad(self.values, self.params, w, retain_graph=True)[0]

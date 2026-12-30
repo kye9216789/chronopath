@@ -1,7 +1,12 @@
 use chronopath::jerk::{
     AUTO_DIAGNOSTICS, AutoSolution, Batch, Inputs, Layout, Model, Options, Spec,
 };
-use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::PyByteArray};
+use pyo3::{
+    buffer::PyBuffer,
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyByteArray, PyFloat, PyInt},
+};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub(crate) static CPU: AtomicUsize = AtomicUsize::new(0);
@@ -151,14 +156,41 @@ impl PreparedJerk {
     }
 }
 
+fn checked_grid(grid: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+    let invalid = || PyValueError::new_err("expected float64 jerk grid");
+    if grid.hasattr("dtype")? && !grid.getattr("dtype")?.eq("float64")? {
+        return Err(invalid());
+    }
+    grid.try_iter()?
+        .map(|item| {
+            let item = item?;
+            if !item.is_exact_instance_of::<PyFloat>()
+                && !item.is_exact_instance_of::<PyInt>()
+                && !item
+                    .getattr("dtype")
+                    .map_err(|_| invalid())?
+                    .eq("float64")?
+            {
+                return Err(invalid());
+            }
+            item.extract()
+        })
+        .collect()
+}
+
 fn parse(
     py: Python<'_>,
-    grid: Vec<f64>,
+    grid: &Bound<'_, PyAny>,
     stops: Vec<usize>,
     settings: (usize, usize, f64, f64, f64),
     params: &Bound<'_, PyAny>,
     flags: u32,
 ) -> PyResult<(Spec, Vec<f64>)> {
+    let grid = if flags == 0 {
+        grid.extract::<Vec<f64>>()?
+    } else {
+        checked_grid(grid)?
+    };
     let (d, model, mu, fraction, beta) = settings;
     let spec = Spec::with_layout(
         &grid,
@@ -182,7 +214,7 @@ fn parse(
 #[allow(clippy::too_many_arguments)]
 pub fn jerk_prepare(
     py: Python<'_>,
-    grid: Vec<f64>,
+    grid: &Bound<'_, PyAny>,
     stops: Vec<usize>,
     settings: (usize, usize, f64, f64, f64),
     params: &Bound<'_, PyAny>,
@@ -248,7 +280,7 @@ fn no_products() -> PyErr {
 #[allow(clippy::too_many_arguments)]
 pub fn jerk_prepare_auto(
     py: Python<'_>,
-    grid: Vec<f64>,
+    grid: &Bound<'_, PyAny>,
     stops: Vec<usize>,
     settings: (usize, usize, f64, f64, f64),
     params: &Bound<'_, PyAny>,

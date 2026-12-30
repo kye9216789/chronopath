@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import NamedTuple
-from enum import Enum
+from enum import Enum, IntEnum
 from numbers import Real
 from importlib.util import find_spec
 import sys
@@ -38,12 +38,16 @@ def _framework(value):
     return None
 
 
+def _sequence(value):
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
 def _guard(value, *, static=False):
-    if isinstance(value, (tuple, list)):
+    if _sequence(value):
         items = (_guard(a, static=static) for a in value)
         if isinstance(value, tuple) and hasattr(value, "_fields"):
             return type(value)(*items)
-        return type(value)(items)
+        return tuple(items) if isinstance(value, tuple) else list(items)
     framework = _framework(value)
     if framework == "torch":
         from ._jerk_torch import guard
@@ -108,21 +112,32 @@ def _speed(value):
     return "box", value
 
 
-def _fp64(*values):
+def _fp64(*values, grid=False):
     for value in values:
-        if isinstance(value, (tuple, list)):
-            _fp64(*value)
+        if _sequence(value):
+            _fp64(*value, grid=grid)
+        elif grid and type(value) is int:
+            continue
         elif value is not None and not (isinstance(value, str) and value == "free"):
             if _framework(value) == "torch":
                 import torch
 
-                valid = value.dtype == torch.float64
+                tangent = torch.autograd.forward_ad.unpack_dual(value).tangent
+                valid = value.dtype == torch.float64 and (
+                    tangent is None or tangent.dtype == torch.float64
+                )
             else:
                 valid = (
                     type(value) is float or getattr(value, "dtype", None) == np.float64
                 )
             if not valid:
                 raise TypeError("sampled jerk bounds require float64 inputs")
+
+
+def _shape(value):
+    if _sequence(value):
+        return (len(value),) + (_shape(value[0]) if len(value) else ())
+    return tuple(getattr(value, "shape", ()))
 
 
 def _layout(constraint, boundary, batch, d):
@@ -132,7 +147,7 @@ def _layout(constraint, boundary, batch, d):
     layout = constraint.velocity_layout
     if layout == "auto":
         v = constraint.v_lim
-        shape = tuple(v.shape) if hasattr(v, "shape") else np.shape(v)
+        shape = _shape(v)
         try:
             constant = np.broadcast_shapes(shape, batch + (d,)) == batch + (d,)
         except ValueError:
@@ -145,7 +160,11 @@ def _array_like(ref, a):
     from .paths import _namespace
 
     xp = _namespace(ref)
+    if xp is not np and _sequence(a) and len(a):
+        return xp.stack([_array_like(ref, item) for item in a])
     if xp.__name__ == "torch":
+        if isinstance(a, xp.Tensor) and a.device != ref.device:
+            raise ValueError("expected tensors on the path device")
         if ref.is_cuda and isinstance(a, Real):
             return xp.full((), a, device=ref.device, dtype=ref.dtype)
         return xp.as_tensor(a, device=ref.device, dtype=ref.dtype)
@@ -168,6 +187,11 @@ def _validated_grid(data):
     return tuple(grid.tolist())
 
 
+class _DefaultBackward(IntEnum):
+    AUTO = 0
+    FIXED = 1
+
+
 @dataclass(frozen=True)
 class Spec:
     gridpoints: tuple
@@ -181,7 +205,7 @@ class Spec:
     c2: bool = True
     breaks: tuple = ()
     degree: int = 3
-    backward: bool = True
+    backward: bool | None = None
     dynamic_breaks: int = 0
     endpoint_kinds: tuple = ("fixed", "fixed")
     velocity_layout: str = "constant"
@@ -199,12 +223,16 @@ class Spec:
             raise ValueError("model D requires fixed speeds and constant limits")
         if self.model == "D" and (self.backend != "cpu" or self.auto):
             raise ValueError("model D requires CPU and fixed positive mu")
-        _backward(self.mu, None)
+        if self.backward is None or isinstance(self.backward, _DefaultBackward):
+            default = _DefaultBackward(_backward(self.mu, None))
+            object.__setattr__(self, "backward", default)
+        else:
+            _backward(self.mu, self.backward)
         self._guard_auto_options()
         if self.auto:
             _guard(self.gridpoints, static=True)
-        if self.flags and hasattr(self.gridpoints, "dtype"):
-            _fp64(self.gridpoints)
+        if self.flags:
+            _fp64(self.gridpoints, grid=True)
         grid = np.asarray(self.gridpoints, float)
         if grid.ndim != 1:
             raise ValueError("expected strictly increasing grid from 0 to 1")
@@ -339,7 +367,13 @@ class Spec:
             actual, payload = _speed(value)
             if actual != kind:
                 raise ValueError("incompatible endpoint kind")
-            pieces.extend(expand(v, ()) for v in payload)
+            for v in payload:
+                column = expand(v, ())
+                if type(v) not in (int, float) or not np.isfinite(v):
+                    finite = xp.isfinite(column)
+                    pieces[0] = xp.where(finite, pieces[0], 0.0)
+                    column = xp.where(finite, column, 0.0)
+                pieces.append(column)
         pieces.extend(a.reshape(batch + (-1,)) for a in jets)
         return xp.concatenate(pieces, -1)
 
@@ -421,6 +455,7 @@ def _numpy(spec, params):
 
 class _CPU:
     def __init__(self, spec, params, acc=(0.0, 0.0)):
+        self.spec = spec
         if spec.flags:
             _fp64(params)
         if spec.model == "D":
@@ -433,7 +468,7 @@ class _CPU:
                 spec.config,
                 spec.breaks,
                 np.ascontiguousarray(params, np.float64),
-                spec.backward,
+                bool(spec.backward),
             )
         else:
             prepare = _native.jerk_prepare_auto if spec.auto else _native.jerk_prepare
@@ -454,6 +489,10 @@ class _CPU:
         self.diag = np.array([row[2] for row in self.info])
 
     def product(self, mode, seed):
+        if self.spec.auto:
+            raise ValueError(_NO_AD)
+        if self.spec.flags:
+            _fp64(seed)
         buf = getattr(self.native, mode)(np.ascontiguousarray(seed, np.float64))
         return np.frombuffer(buf).reshape(
             1 if mode == "batch_reduce" else len(seed), -1
@@ -650,6 +689,24 @@ class Geometry:
     def __init__(self, path, constraint, grid, boundary, controls=None):
         from .toppra.constraint import JointVelocityConstraintVarying
 
+        path_data = (
+            (path.x, path.c)
+            if isinstance(path, PiecewisePolynomial)
+            else (path.knots, path.ctrlpts, path.weights)
+        )
+        boundary = tuple(boundary)
+        self._sources = _guard(
+            (
+                path_data,
+                grid,
+                controls,
+                boundary,
+                constraint.v_lim,
+                constraint.a_lim,
+                constraint.j_lim,
+            ),
+            static=True,
+        )
         varying = isinstance(constraint.v_lim, JointVelocityConstraintVarying)
         d = (
             path.dof
@@ -692,7 +749,16 @@ class Geometry:
         if controls is not None:
             jets = self.basis @ np.asarray(controls, float)
         if varying:
-            _, lower, v = constraint.v_lim.limits(
+            from copy import copy
+
+            def checked_sample(s):
+                sample = constraint.v_lim.vlim_func(s)
+                _fp64(sample)
+                return sample
+
+            varying_limit = copy(constraint.v_lim)
+            varying_limit.vlim_func = checked_sample
+            _, lower, v = varying_limit.limits(
                 np.asarray(grid, float), jets[1], one_sided=True
             )
             if not (np.isfinite(v).all() and (v > 0).all() and (lower == -v).all()):
@@ -745,6 +811,8 @@ class Sensitivities:
 
     def jvp(self, direction):
         g = self.g
+        if self.batch.spec.flags:
+            _fp64(direction)
         v = np.asarray(direction, float)
         if v.shape != (g.width,) or not np.isfinite(v).all():
             raise ValueError("invalid tangent")
@@ -765,6 +833,8 @@ class Sensitivities:
         return np.r_[dy[:-1], direct + self.velocity * dy[-1]]
 
     def seed(self, w):
+        if self.batch.spec.flags:
+            _fp64(w)
         if (
             np.shape(w) != (self.batch.y.shape[1] - 1 + self.g.d,)
             or not np.isfinite(w).all()
@@ -916,6 +986,9 @@ class PathBatch:
     def __init__(self, spec, geometries, framework="numpy", backward=None):
         spec._guard_auto_options()
         backward = _backward(spec.mu, backward)
+        if spec.auto:
+            for g in geometries:
+                _guard(g._sources, static=True)
         if any(
             g.kinds != spec.endpoint_kinds or g.layout != spec.velocity_layout
             for g in geometries
@@ -1015,6 +1088,8 @@ class PathBatch:
     def reduce(self, weights):
         if self.spec.auto:
             raise ValueError(_NO_AD)
+        if self.spec.flags:
+            _fp64(weights)
         g = self.geometry[0]
         if any(
             a.width != g.width
@@ -1132,7 +1207,7 @@ def retime_jerk(
             *_guard((constraint.v_lim, constraint.a_lim, constraint.j_lim)),
             velocity_layout=constraint.velocity_layout,
         )
-        boundary = _guard(boundary)
+        boundary = _guard(tuple(boundary))
     if (
         _namespace(path.c if isinstance(path, PiecewisePolynomial) else path.ctrlpts)
         is not np

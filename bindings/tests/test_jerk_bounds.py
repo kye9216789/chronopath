@@ -233,6 +233,86 @@ def compare(outputs, expected):
         assert_allclose(out, ref, rtol=1e-7, atol=2e-8)
 
 
+@pytest.mark.parametrize("dtype", [np.bool_, np.int32, np.float16, np.float32])
+def test_flagged_host_precision(dtype):
+    spec, p = problem(20)
+    g = jerk.Geometry(
+        LINE, jerk.JerkConstraint(V, 3.0, 20.0), GRID, (0.6, 0, ENDS[1], 0)
+    )
+    batch = jerk.PathBatch(spec, [g])
+    sens = batch.results[0].sensitivities
+    w = np.ones(spec.y, dtype)
+    for fn, seed in (
+        (sens.jvp, np.ones(g.width, dtype)),
+        (sens.vjp, w),
+        (batch.reduce, w[None]),
+    ):
+        with pytest.raises(TypeError, match="float64"):
+            fn(seed)
+    for mode in ("jvp", "vjp", "batch_reduce"):
+        with pytest.raises(TypeError, match="float64"):
+            batch.batch.product(
+                mode, p[None].astype(dtype) if mode == "jvp" else w[None]
+            )
+    for grid in (GRID.astype(dtype), list(GRID.astype(dtype)), [0, dtype(0.5), 1]):
+        with pytest.raises(TypeError, match="float64"):
+            replace(spec, gridpoints=grid)
+        for prepare in (_native.jerk_prepare, _native.jerk_prepare_auto):
+            with pytest.raises(ValueError, match="float64"):
+                prepare(grid, [], spec.settings, p[None], True, [0.0, 0.0], spec.flags)
+    for mu in (0.01, "auto"):
+        for value in (np.ones(1, dtype), [dtype(1)]):
+            limits = jerk.JerkConstraint(
+                JointVelocityConstraintVarying(lambda s, value=value: value), 3.0, 20.0
+            )
+            with pytest.raises(TypeError, match="float64"):
+                jerk.retime_jerk(LINE, limits, gridpoints=GRID, mu=mu)
+
+
+def test_defaults_and_sample_count():
+    spec = jerk.Spec([0, 0.5, 1], 1, velocity_layout="node")
+    assert spec.backward
+    auto = replace(spec, mu="auto")
+    assert not auto.backward and replace(auto, mu=0.01).backward
+    with pytest.raises(ValueError, match="inference only"):
+        replace(spec, mu="auto", backward=True)
+    calls = []
+
+    def sample(s):
+        calls.append(s)
+        return np.array([1.6])
+
+    limits = jerk.JerkConstraint(JointVelocityConstraintVarying(sample), 3.0, 20.0)
+    for mu in (0.01, "auto"):
+        calls.clear()
+        assert jerk.retime_jerk(LINE, limits, gridpoints=GRID, mu=mu).feasible
+        np.testing.assert_array_equal(calls, GRID)
+
+
+def pack_end(spec, velocity, end, q):
+    kind = spec.endpoint_kinds[1]
+    if kind == "box":
+        end = (0.25, end)
+    elif kind == "lower":
+        end = (end, None)
+    return spec.pack(
+        jerk.JerkConstraint(velocity, 3.0, 20.0), 0.6, end, (q, q * 0, q * 0)
+    )
+
+
+@pytest.mark.parametrize("flags", [16, 20, 24])
+def test_nonfinite_host_end(flags):
+    spec, _ = problem(flags)
+    q = np.ones((4, len(GRID), 1))
+    p = pack_end(spec, V, np.array([0.95, np.inf, -np.inf, np.nan]), q)
+    assert np.isfinite(p).all()
+    np.testing.assert_array_equal(p[0], pack_end(spec, V, 0.95, q[0]))
+    raw = jerk.solve(spec, p)
+    np.testing.assert_array_equal(raw.status, [0, 1, 1, 1])
+    for out in reference(spec, p):
+        assert not out[1:].any()
+
+
 if find_spec("torch"):
     import torch
 
@@ -266,6 +346,105 @@ if find_spec("torch"):
             ):
                 with pytest.raises(TypeError):
                     jerk.solve(spec, p.to(dtype))
+
+    @pytest.mark.parametrize("flags", [16, 20, 24])
+    def test_torch_sequence_and_nonfinite_end(flags):
+        spec, _ = problem(flags, DEVICE)
+        v = torch.tensor(V, device=DEVICE, requires_grad=True)
+        q = torch.ones((2, len(GRID), 1), device=DEVICE, dtype=torch.float64)
+        hi = torch.tensor(
+            [0.95, 1.1], device=DEVICE, dtype=torch.float64, requires_grad=True
+        )
+
+        def evaluate(rows, bounds):
+            if DEVICE == "cuda":
+                previous = torch.cuda.get_sync_debug_mode()
+                torch.cuda.set_sync_debug_mode("error")
+            try:
+                p = pack_end(spec, rows, bounds, q)
+            finally:
+                if DEVICE == "cuda":
+                    torch.cuda.set_sync_debug_mode(previous)
+            raw = jerk.solve(spec, p)
+            grad = torch.autograd.grad(raw.duration.sum(), (v, hi))
+            return p, raw, grad
+
+        direct, raw, grad = evaluate(v, hi)
+        rows = [[x] for x in v[:, 0]]
+        packed, _, leaves = evaluate(rows, list(hi))
+        assert torch.equal(packed, direct)
+        for a, b in zip(grad, leaves):
+            assert torch.equal(a, b)
+        with torch.no_grad():
+            hi[1] = torch.inf
+        mixed, result, actual = evaluate(rows, list(hi))
+        assert mixed.isfinite().all() and torch.equal(mixed[0], direct[0])
+        assert result.status.tolist() == [0, 1]
+        assert torch.equal(result.values[0], raw.values[0])
+        assert torch.equal(actual[1][0], grad[1][0]) and actual[1][1] == 0
+        for a in torch_products(spec, mixed.detach().requires_grad_()):
+            assert not a[1].any()
+
+    def test_torch_seed_precision():
+        from chronopath._jerk_torch import Products
+
+        spec, p = problem(20, DEVICE)
+        x = torch.tensor(p, device=DEVICE)
+        products = Products(spec, p[None])
+        hi = x[17].clone()
+        ad = torch.autograd.forward_ad
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            with ad.dual_level():
+                dual = ad.make_dual(x, torch.ones_like(x, dtype=dtype))
+                with pytest.raises(TypeError, match="float64"):
+                    jerk.solve(spec, dual)
+                end = ad.make_dual(hi, torch.ones_like(hi, dtype=dtype))
+                assert ad.unpack_dual(end).tangent.dtype == dtype
+                with pytest.raises(TypeError, match="float64"):
+                    pack_end(spec, 1.6, end, x[: len(GRID), None])
+            with pytest.raises(TypeError, match="float64"):
+                products.product(
+                    "vjp", torch.ones((1, spec.y), device=DEVICE, dtype=dtype)
+                )
+        legacy, p = problem(0, DEVICE)
+        for value in torch_products(
+            legacy,
+            torch.tensor(p, dtype=torch.float32, device=DEVICE, requires_grad=True),
+        ):
+            assert value.dtype == torch.float32
+
+    def test_auto_geometry_sources():
+        from collections import UserList
+
+        spec, _ = problem(20)
+        auto = replace(spec, mu="auto")
+        v = torch.tensor(V)
+        hi = torch.tensor(1.18, dtype=torch.float64)
+        acc = torch.zeros_like(hi)
+        boundary = UserList([0.6, acc, (0.28, hi), 0])
+        limits = jerk.JerkConstraint(v, 3.0, 20.0)
+
+        def geometry():
+            return jerk.Geometry(LINE, limits, GRID, boundary)
+
+        saved = geometry()
+        ad = torch.autograd.forward_ad
+        for x in (v, hi, acc):
+            for mode in ("grad", "dual"):
+                with ad.dual_level():
+                    if mode == "grad":
+                        x.requires_grad_()
+                    else:
+                        x.copy_(ad.make_dual(x.clone(), torch.ones_like(x)))
+                    with pytest.raises(ValueError, match="inference only"):
+                        geometry()
+                    with pytest.raises(ValueError, match="inference only"):
+                        jerk.PathBatch(auto, [saved])
+                    with pytest.raises(ValueError, match="inference only"):
+                        jerk.retime_jerk(
+                            LINE, limits, gridpoints=GRID, boundary=boundary, mu="auto"
+                        )
+                x.requires_grad_(False)
 
     def test_torch_guards_and_broadcast():
         def tensor(a):
@@ -364,6 +543,48 @@ if find_spec("jax"):
                 ):
                     with pytest.raises(TypeError):
                         jax.jit(fn)(p.astype(dtype))
+
+    @pytest.mark.parametrize("flags", [16, 20, 24])
+    def test_jax_sequence_and_nonfinite_end(flags):
+        with jax.enable_x64():
+            spec, _ = problem(flags, DEVICE)
+            v = jnp.asarray(V)
+            q = jnp.ones((2, len(GRID), 1))
+
+            def run(v, hi, nested):
+                if nested:
+                    v, hi = [[x] for x in v[:, 0]], list(hi)
+                p = pack_end(spec, v, hi, q)
+                raw = jerk.solve(spec, p)
+                return raw.duration.sum(), (p, raw.status, raw.values)
+
+            evaluate = jax.jit(
+                jax.value_and_grad(run, (0, 1), has_aux=True), static_argnums=2
+            )
+            hi = jnp.array([0.95, 1.1])
+            (_, (p, _, values)), grad = evaluate(v, hi, False)
+            (_, (leaves, _, _)), nested = evaluate(v, hi, True)
+            np.testing.assert_array_equal(p, leaves)
+            for a, b in zip(grad, nested):
+                np.testing.assert_array_equal(a, b)
+            (_, (mixed, status, out)), actual = evaluate(v, hi.at[1].set(jnp.inf), True)
+            assert np.isfinite(mixed).all()
+            np.testing.assert_array_equal(mixed[0], p[0])
+            np.testing.assert_array_equal(status, [0, 1])
+            np.testing.assert_array_equal(out[0], values[0])
+            assert not out[1].any()
+            np.testing.assert_array_equal(actual[1], [grad[1][0], 0.0])
+
+    def test_jax_seed_precision():
+        from chronopath._jerk_jax import Products
+
+        with jax.enable_x64():
+            spec, row = problem(20, DEVICE)
+            products = Products(spec, row[None])
+            for mode, width in (("jvp", spec.p), ("vjp", spec.y)):
+                for dtype in (np.float16, np.float32, np.int32, np.bool_):
+                    with pytest.raises(TypeError, match="float64"):
+                        products.product(mode, np.ones((1, width), dtype))
 
     def test_jax_guards():
         with jax.enable_x64():

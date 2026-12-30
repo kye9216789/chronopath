@@ -241,6 +241,8 @@ class Products:
     def product(self, mode, seed):
         if self.spec.auto:
             raise ValueError(_NO_AD)
+        if self.spec.flags:
+            _fp64(seed)
         if self.spec.model == "D" and mode == "jvp":
             seed = np.pad(seed, ((0, 0), (0, self.spec.dynamic_breaks)))
         out = np.asarray(
