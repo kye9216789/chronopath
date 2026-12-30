@@ -143,6 +143,9 @@ ad.primitive_transposes[_product] = _transpose
 
 
 def apply(spec, p):
+    from ._smooth_v2 import validate_arrays
+
+    validate_arrays(spec.backend, p)
     if not jax.config.x64_enabled:
         raise ValueError("smooth endpoints require JAX_ENABLE_X64=1")
     y, status, _ = _forward.bind(p, spec=spec, mode=0)

@@ -97,7 +97,7 @@ def _path_jets(path, query):
     return tuple(_order_value(path, query, order) for order in range(3))
 
 
-def evaluate(path, s, profile, t):
+def evaluate(path, s, profile, t, *, _speeds_override=None):
     """Evaluate a clock profile at scalar or (..., Q) times.
 
     Paths expose jets(s, order) or return three or four query-leading jets.
@@ -105,7 +105,7 @@ def evaluate(path, s, profile, t):
     """
     xp = clock._namespace(profile)
     scalar = t.ndim == 0
-    state = clock.evaluate(s, profile, t.reshape(1) if scalar else t)
+    state = clock.evaluate(s, profile, t.reshape(1) if scalar else t, _speeds_override=_speeds_override)
     origin = xp.where(xp.isfinite(s[..., :1]), s[..., :1], 0.0)
     query = xp.where(state.valid, state.s, origin)
     if isinstance(path, DynamicNurbsPath):

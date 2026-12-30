@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from numbers import Real
 
 from . import Problem
@@ -180,6 +181,7 @@ def compile_constraints(
     discretization="interpolation",
     xp,
     check_terminal=False,
+    _problem_points=False,
     **options,
 ):
     """Pack rows, optionally returning a third, terminal feasibility mask.
@@ -194,13 +196,28 @@ def compile_constraints(
     if discretization not in ("collocation", "interpolation"):
         raise ValueError("expected collocation or interpolation")
     reference = (velocity if velocity is not None else linear)[0]
-    if options.get("mu", 0) > 0 and any(
-        isinstance(v, tuple) or isinstance(v, str) and v == "free" for v in (start, end)
+    for v in (start, end):
+        if isinstance(v, Sequence) and not isinstance(v, (str, tuple)):
+            raise ValueError("expected a tuple of endpoint bounds")
+    host_problem = xp.__name__ == "numpy" and "mu" not in options and not check_terminal
+    mu = options.setdefault("mu", Problem.mu)
+    if mu > 0 and any(
+        isinstance(v, tuple)
+        or isinstance(v, str) and v == "free" and not host_problem
+        or hasattr(v, "ndim") and reference.dtype == xp.float64 and not _problem_points
+        for v in (start, end)
     ):
-        from ._smooth_v2 import pack
+        from ._smooth_v2 import pack, validate_arrays
 
-        if reference.dtype != xp.float64:
-            raise ValueError("smooth endpoints require FP64")
+        if options.pop("quadratic", False) is not False:
+            raise ValueError("quadratic costs are unsupported with smooth endpoint bounds")
+        if "iterations" in options:
+            if "max_iterations" in options:
+                raise ValueError("specify only one iteration limit")
+            options["max_iterations"] = options.pop("iterations")
+        validate_arrays(
+            options.get("backend", "cpu"), reference, *(linear or ()), *(velocity or ())
+        )
         blocks = []
         if linear is not None:
             blocks.append((discretization, linear_rows(*linear, xp=xp), None))

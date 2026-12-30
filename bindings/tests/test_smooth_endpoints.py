@@ -333,3 +333,244 @@ if find_spec("jax") and not TARGET.startswith("torch"):
         _, j = jax.jvp(f, (q,), (jnp.ones_like(q),))
         assert abs(g - right_reference()) < 1e-6
         assert abs(j - g) < 1e-11
+
+
+def smooth_case(v, *, parametrizer="const_accel", rows=None, path=None, backend=DEVICE):
+    from chronopath.toppra import PolynomialPath
+
+    return cp.retime(
+        PolynomialPath([0, 1]) if path is None else path,
+        rows
+        or [c.JointAccelerationConstraint([1.0]), c.JointVelocityConstraint([1.0])],
+        gridpoints=GRID,
+        mu=0.01,
+        v_start=v,
+        v_end=(0.1, 0.6),
+        backend=backend,
+        parametrizer=parametrizer,
+    )
+
+
+FRAMEWORKS = [name for name in ("torch", "jax") if name in globals()]
+
+
+@pytest.fixture(params=FRAMEWORKS)
+def arrays(request):
+    if request.param == "torch":
+        return torch, tensor
+    return jnp, lambda x: jnp.asarray(x, dtype=jnp.float64)
+
+
+def derivative(xp, f, v):
+    if xp.__name__ == "torch":
+        v = v.requires_grad_()
+        return torch.autograd.grad(f(v), v)[0].item()
+    return float(jax.grad(f)(v))
+
+
+@pytest.mark.parametrize("v,status", [(-0.1, "InvalidInput"), (2.0, "Infeasible")])
+def test_scalar_failure(arrays, v, status):
+    _, a = arrays
+    r = smooth_case(a(v))
+    assert r.status == status and r.trajectory is None and not r.diagnostics.converged
+
+
+@pytest.mark.parametrize("mode", ["const_accel", "spline"])
+@pytest.mark.parametrize("component", ["sd", "velocity", "prefix"])
+def test_stop_derivative(arrays, mode, component):
+    xp, a = arrays
+
+    from chronopath.paths import PiecewisePolynomial
+
+    path = PiecewisePolynomial(a([0.0, 1.0]), a([[1.0], [0.0]]))
+
+    def f(v):
+        r = smooth_case(v, parametrizer=mode, path=path)
+        if component == "sd":
+            return r.profile.sd[0]
+        if component == "prefix":
+            return r.trajectory.times[1]
+        return r.trajectory(a(0.1), 1)
+
+    h = 1e-5
+    fd = (-3 * f(a(0.0)) + 4 * f(a(h)) - f(a(2 * h))) / (2 * h)
+    assert derivative(xp, f, a(0.0)) == pytest.approx(float(fd), abs=1e-6)
+
+
+def test_host_path_midpoint(arrays):
+    xp, a = arrays
+
+    def f(v):
+        r = smooth_case(v)
+        return r.trajectory(r.profile.T / 2)
+
+    h = 1e-5
+    fd = (f(a(0.1 + h)) - f(a(0.1 - h))) / (2 * h)
+    assert derivative(xp, f, a(0.1)) == pytest.approx(float(fd), abs=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["axes", "limit", "jet", "scalar", "bool", "mixed"])
+def test_reject_mismatch(arrays, kind):
+    from chronopath.paths import AbstractGeometricPath
+
+    xp, a = arrays
+    bad = xp.ones_like(a([1.0]), dtype=xp.float32)
+
+    class Custom(AbstractGeometricPath):
+        path_interval = (0.0, 1.0)
+        dof = 1
+
+        def __call__(self, s, order=0):
+            return xp.broadcast_to(bad, s.shape)
+
+    with pytest.raises(ValueError):
+        if kind == "jet":
+            smooth_case((0.1, 0.2), path=Custom(), backend="cpu")
+        elif kind == "limit":
+            smooth_case(a(0.1), rows=[c.JointAccelerationConstraint(bad)])
+        elif kind == "axes":
+            acc = c.JointAccelerationConstraint([1.0])
+            smooth_case(a(0.1), rows=[c.RobustLinear(acc, xp.broadcast_to(bad, (3,)))])
+        else:
+            lo = dict(scalar=np.float32(0.1), bool=np.bool_(True), mixed=np.array(0.1))[
+                kind
+            ]
+            smooth_case((lo, a(0.5)))
+
+
+@pytest.mark.parametrize("container", ["object", "UserList", "deque"])
+def test_nested_ad(arrays, container):
+    import collections
+
+    xp, a = arrays
+
+    def wrap(items):
+        if container != "object":
+            return getattr(collections, container)(items)
+        result = np.empty(len(items), object)
+        for i, item in enumerate(items):
+            result[i] = item
+        return result
+
+    def f(q):
+        acc = c.JointAccelerationConstraint(wrap([q[0]]))
+        robust = c.RobustLinear(acc, wrap([q[1], q[1], q[1]]))
+        return smooth_case(a(0.1), rows=[robust]).profile.T
+
+    q = a([1.0, 0.02])
+    if xp.__name__ == "torch":
+        q.requires_grad_()
+        g = torch.autograd.grad(f(q), q)[0]
+    else:
+        g = jax.grad(f)(q)
+    for i, delta in enumerate(np.eye(2) * 1e-5):
+        fd = (f(q + a(delta)) - f(q - a(delta))) / 2e-5
+        assert abs(float(g[i])) > 1e-4
+        assert float(g[i]) == pytest.approx(
+            float(fd.detach() if hasattr(fd, "detach") else fd), abs=1e-6
+        )
+
+
+@pytest.mark.parametrize(
+    "case", ["default", "compile", "options", "fp32", "batch", "deque", "UserList"]
+)
+def test_resident_routing(arrays, case):
+    import collections
+    from chronopath.constraints import compile_constraints
+
+    xp, a = arrays
+    one = a(np.ones((len(GRID), 1)))
+    start = a(0.0)
+    opts = dict(backend=DEVICE, mu=0.01)
+    if case == "default":
+        del opts["mu"]
+    if case == "options":
+        opts.update(iterations=80, quadratic=False)
+    if case == "fp32":
+        one = xp.ones_like(one, dtype=xp.float32)
+        start = one[0, 0] * 0.1
+    if case == "batch":
+        opts["velocity"] = (xp.broadcast_to(one, (2, len(GRID), 1)), -2.0, 2.0)
+        start = (0.0, 0.1)
+    opts.update(linear=(one, 0.0, 0.0, -1.0, 1.0), start=start, end=0.0)
+    if case in ("deque", "UserList"):
+        opts["start"] = getattr(collections, case)([0.1, 0.2])
+        with pytest.raises(ValueError):
+            resident.retime(GRID, **opts)
+        return
+    if case == "compile":
+        result = resident.solve(*compile_constraints(GRID, xp=xp, **opts))
+    else:
+        result = resident.retime(GRID, **opts)
+    assert result.feasible.all()
+    if case == "batch":
+        assert result.profile.shape == (2, 2 * len(GRID))
+    if case == "fp32":
+        assert result.profile.dtype == xp.float32
+
+
+def test_host_cuda_rejected():
+    with pytest.raises(ValueError):
+        smooth_case("free", backend="cuda")
+
+
+if "jax" in FRAMEWORKS:
+
+    def test_jax_platform():
+        v = jax.device_put(np.array(0.1), jax.devices("cpu")[0])
+        with pytest.raises(ValueError):
+            smooth_case(v, backend="cuda")
+        with pytest.raises(ValueError):
+            tied(v, jnp, "cuda")
+
+
+def test_robust_override():
+    base = c.JointAccelerationConstraint([2.0])
+    actual = c.JointAccelerationConstraint([1.0], 0)
+    base.compute_constraint_params = actual.compute_constraint_params
+    r = smooth_case("free", rows=[c.RobustLinear(base, [0.02] * 3)], backend="cpu")
+    expected = smooth_case(
+        "free", rows=[c.RobustLinear(actual, [0.02] * 3)], backend="cpu"
+    )
+    assert r.status == "Ok"
+    np.testing.assert_allclose(r.profile.x, expected.profile.x, atol=1e-10)
+
+
+@pytest.mark.parametrize("bad", [np.float32(0.1), np.bool_(True)])
+def test_resident_scalar_dtype(arrays, bad):
+    xp, a = arrays
+    one = a(np.ones((len(GRID), 1)))
+    with pytest.raises(ValueError):
+        resident.retime(
+            GRID,
+            linear=(one, 0.0, 0.0, -1.0, 1.0),
+            start=(bad, a(0.5)),
+            mu=0.01,
+            backend=DEVICE,
+        )
+
+
+@pytest.mark.parametrize("axes", [False, True])
+def test_numpy_constraint_precision(axes):
+    single = np.ones(3 if axes else 1, np.float32)
+    base = c.JointAccelerationConstraint([1.0] if axes else single)
+    with pytest.raises(ValueError):
+        smooth_case(
+            "free", rows=[c.RobustLinear(base, single) if axes else base], backend="cpu"
+        )
+
+
+if CUDA:
+
+    @pytest.mark.parametrize("axes", [False, True])
+    def test_foreign_device(arrays, axes):
+        xp, a = arrays
+        data = np.ones(3 if axes else 1) * 0.1
+        cpu = (
+            torch.tensor(data)
+            if xp.__name__ == "torch"
+            else jax.device_put(data, jax.devices("cpu")[0])
+        )
+        base = c.JointAccelerationConstraint([1.0] if axes else cpu)
+        with pytest.raises(ValueError):
+            smooth_case(a(0.1), rows=[c.RobustLinear(base, cpu) if axes else base])

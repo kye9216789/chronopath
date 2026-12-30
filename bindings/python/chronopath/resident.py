@@ -68,11 +68,6 @@ def retime(nodes, *, velocity=None, linear=None, **options):
     if velocity is None and linear is None:
         raise ValueError("expected velocity or linear constraints")
     xp = clock._namespace((velocity if velocity is not None else linear)[0])
-    if options.get("mu", 0) > 0:
-        for name in ("start", "end"):
-            value = options.get(name)
-            if hasattr(value, "ndim"):
-                options[name] = (value, value)
     return solve(
         *compile_constraints(
             nodes,

@@ -8,7 +8,7 @@ from .constraint import (
     DiscretizationType,
     _validate_constraints,
 )
-from .linear_constraint import _linear_blocks
+from .linear_constraint import _fp64_inputs, _linear_blocks, _tensor_array
 
 
 class RobustLinearConstraint(ConicConstraint):
@@ -25,7 +25,8 @@ class RobustLinearConstraint(ConicConstraint):
             raise ValueError("expected a canonical linear constraint")
         from ...paths import _namespace
 
-        axes = ellipsoid_axes_lengths
+        self._fp64_inputs = _fp64_inputs(ellipsoid_axes_lengths)
+        axes = _tensor_array(ellipsoid_axes_lengths)
         if _namespace(axes) is np:
             axes = np.array(axes, dtype=float, copy=True)
             if not np.isfinite(axes).all():

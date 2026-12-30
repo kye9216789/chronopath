@@ -85,19 +85,79 @@ def solve(spec, p):
     return apply(spec, p)
 
 
+def validate_arrays(backend, ref, *values):
+    from . import has_cuda
+    from .toppra.parametrizer import _tracing
+
+    backend = "cuda" if backend == "cuda64" else backend
+    if backend not in ("cpu", "cuda") or (backend == "cuda" and not has_cuda()):
+        raise ValueError(
+            "smooth endpoints require an available FP64 CPU or CUDA backend"
+        )
+    xp = _namespace(ref)
+    devices = None
+    for v in (ref, *values):
+        if type(v) in (float, int) or v is None:
+            continue
+        if _namespace(v) is not xp or getattr(v, "dtype", None) != xp.float64:
+            raise ValueError("expected matching FP64 smooth endpoint arrays")
+        if xp is np:
+            if backend != "cpu":
+                raise ValueError("CUDA requires tensor inputs")
+        elif xp.__name__ == "torch":
+            if v.device.type != backend or v.device != ref.device:
+                raise ValueError("smooth backend and tensor device must match")
+        elif not _tracing(v):
+            current = v.devices()
+            if any(
+                d.platform != ("gpu" if backend == "cuda" else "cpu") for d in current
+            ) or (devices is not None and devices != current):
+                raise ValueError("smooth backend and JAX device must match")
+            devices = current
+
+
+def validate_inputs(path, constraints, backend, ref, start, end):
+    from .toppra.constraint.linear_constraint import _leaves
+
+    def limits(c):
+        if not getattr(c, "_fp64_inputs", True):
+            raise ValueError("expected FP64 smooth constraints")
+        for name in ("vlim", "alim", "tau_lim", "ellipsoid_axes_lengths", "params"):
+            yield from _leaves(getattr(c, name, None))
+        if hasattr(c, "base_constraint"):
+            yield from limits(c.base_constraint)
+
+    arrays = [v for c in constraints for v in limits(c) if hasattr(v, "dtype")]
+    geometry = [
+        getattr(path, name, None) for name in ("ctrlpts", "knots", "weights", "c", "x")
+    ]
+    values = [v for v in (*geometry, *arrays) if hasattr(v, "dtype")]
+    if any(v.dtype != _namespace(v).float64 for v in values):
+        raise ValueError("expected FP64 smooth geometry and constraints")
+    tensors = [v for v in values if _namespace(v) is not np]
+    if ref is None or _namespace(ref) is np:
+        ref = next((v for v in (*start, *end) if _namespace(v) is not np), ref)
+    if ref is not None:
+        validate_arrays(backend, ref, *start, *end, *tensors)
+
+
 def bounds(value):
     if isinstance(value, str) and value == "stop":
         value = 0.0
     pair = value if isinstance(value, tuple) else (value, value)
     if len(pair) != 2:
         raise ValueError("expected two endpoint bounds")
+    if any(isinstance(v, np.generic) and v.dtype != np.float64 for v in pair):
+        raise ValueError("expected FP64 endpoint scalars")
     if not any(hasattr(v, "shape") and not isinstance(v, np.generic) for v in pair):
         e = parse_speed(value)
         return e.lo, e.hi
     from ._endpoints import _bound
 
     return tuple(
-        v if hasattr(v, "shape") else _bound(v, upper=i == 1)[0]
+        v
+        if hasattr(v, "shape") and not isinstance(v, np.generic)
+        else _bound(v, upper=i == 1)[0]
         for i, v in enumerate(pair)
     )
 
@@ -105,23 +165,19 @@ def bounds(value):
 def pack(
     nodes, blocks, start, end, *, mu, backend="cpu", tolerance=1e-11, max_iterations=100
 ):
+    backend = "cuda" if backend == "cuda64" else backend
     n = len(nodes)
     ref = blocks[0][1]
     xp = _namespace(ref)
+    speeds = (*bounds(start), *bounds(end))
+    validate_arrays(backend, ref, *speeds, *(a for _, v, m in blocks for a in (v, m)))
     zero = xp.zeros_like(ref[..., 0, 0, 0])
-    speeds = []
-    for v in (*bounds(start), *bounds(end)):
-        if hasattr(v, "shape") and not isinstance(v, np.generic):
-            if (
-                _namespace(v) is not xp
-                or v.dtype != xp.float64
-                or (xp.__name__ == "torch" and v.device != ref.device)
-            ):
-                raise ValueError("expected matching FP64 endpoint tensors")
-        else:
-            v = float(v)
-        speeds.append(zero + v)
-    batch = np.broadcast_shapes(*(v.shape for v in speeds))
+    speeds = [zero + v for v in speeds]
+    batch = np.broadcast_shapes(
+        *(v.shape for v in speeds),
+        *(v.shape[:-3] for _, v, _ in blocks),
+        *(m.shape[:-4] for _, _, m in blocks if m is not None),
+    )
     parts = [xp.stack(tuple(xp.broadcast_to(v, batch) for v in speeds), -1)]
     descriptors = []
     r = 0
@@ -132,6 +188,10 @@ def pack(
                 continue
             if values.shape[-3] != n or values.dtype != xp.float64:
                 raise ValueError("smooth endpoint bounds require FP64 node rows")
+
+            values = xp.broadcast_to(values, (*batch, *values.shape[-3:]))
+            if matrix is not None:
+                matrix = xp.broadcast_to(matrix, (*batch, *matrix.shape[-4:]))
 
             def add(side, sl):
                 groups[side].append(
@@ -211,16 +271,26 @@ def facade(
         LinearConstraint,
     )
     from .toppra.constraint.constraint import _is_conic
-    from .toppra.constraint.linear_constraint import _like
+    from .toppra.constraint.linear_constraint import _canonical_override, _like
     from .toppra.parametrizer import ParametrizeConstAccel, ParametrizeSpline, _tracing
 
-    s, jets = _sample(path, grid)
-    ref = (
-        next((v for v in (*start, *end) if _namespace(v) is not np), s)
-        if _namespace(s) is np
-        else s
-    )
+    from .paths import PiecewisePolynomial
+
+    s, jets = _sample(path, grid, smooth_backend=backend)
+    ref = jets[0]
+    if _namespace(ref) is np:
+        ref = next((v for v in (*start, *end) if _namespace(v) is not np), ref)
+        if _namespace(ref) is not np:
+            if not isinstance(path, PiecewisePolynomial):
+                raise ValueError(
+                    "tensor endpoints require tensor or polynomial geometry"
+                )
+            path = PiecewisePolynomial(_like(path.x, ref), _like(path.c, ref))
+            jets = tuple(_like(v, ref) for v in jets)
     xp = _namespace(ref)
+    if _namespace(s) is np and xp is not np:
+        validate_inputs(path, constraints, backend, ref, start, end)
+    validate_arrays(backend, ref, *jets, *start, *end)
     s = _like(s, ref)
     blocks = []
 
@@ -238,6 +308,7 @@ def facade(
         if (
             type(c) is RobustLinearConstraint
             and type(c.base_constraint) is JointAccelerationConstraint
+            and _canonical_override(c.base_constraint) is None
         ):
             _, rows = next(_blocks(path, [c.base_constraint], grid, jets))
             rows = _like(rows, ref)
@@ -275,7 +346,9 @@ def facade(
             matrix = _like(p[:, : a.shape[1]].swapaxes(-1, -2), ref)
             if u is not None or x is not None:
                 ordinary.append(LinearConstraint(ubound=u, xbound=x))
-            if kind == "interpolation" and getattr(c, "interpolation_rows_paired", False):
+            if kind == "interpolation" and getattr(
+                c, "interpolation_rows_paired", False
+            ):
                 kind = "paired"
         blocks.append((kind, values, matrix))
     for kind, rows in _blocks(path, ordinary, grid, jets):
@@ -298,7 +371,8 @@ def facade(
     ok = code == 0
     data = (spec, p, code) if return_data else None
     diag = Diagnostics(mu, backend, converged=ok, safety_margin=margin)
-    if xp is np and not code.ndim and code:
+    deferred = bool(code.ndim) or _tracing(y) or _tracing(code)
+    if not deferred and code:
         status = (
             RetimeStatus.Ok,
             RetimeStatus.InvalidInput,
@@ -312,15 +386,31 @@ def facade(
         return RetimeResult(status, None, None, diag, data)
     x, u = y[..., : len(grid)], y[..., len(grid) : -1]
     sd = clock._speeds(xp, x)
+
+    def endpoint(pair, speed):
+        lo, hi = pair
+        if lo is hi and hasattr(lo, "shape"):
+            return xp.where(ok, lo, speed)
+        return speed
+
+    sd = xp.concatenate(
+        (
+            endpoint(start, sd[..., 0])[..., None],
+            sd[..., 1:-1],
+            endpoint(end, sd[..., -1])[..., None],
+        ),
+        -1,
+    )
     profile = Profile(s, x, u, y[..., -1], sd, u)
     cls = ParametrizeConstAccel if parametrizer == "const_accel" else ParametrizeSpline
     if cls is ParametrizeConstAccel:
-        times = clock.evaluate(s, y, s[:1] * 0).prefix
+        times = clock.evaluate(s, y, s[:1] * 0, _speeds_override=sd).prefix
         curve = cls._from_prefix(path, s, y, times)
+        curve._speeds = sd
     else:
         curve = cls(path, s, sd, packed=y)
     return RetimeResult(
-        RetimeStatus.Traced if _tracing(y) or ok.ndim else RetimeStatus.Ok,
+        RetimeStatus.Traced if deferred else RetimeStatus.Ok,
         curve,
         profile,
         diag,

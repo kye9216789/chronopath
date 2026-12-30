@@ -23,6 +23,8 @@ def _check(valid, message):
 
 
 class ParametrizeConstAccel(AbstractGeometricPath):
+    _speeds = None
+
     @staticmethod
     def _prefixes(grid, profiles):
         x = profiles[:, :len(grid)]
@@ -55,7 +57,8 @@ class ParametrizeConstAccel(AbstractGeometricPath):
             raise ValueError("expected one speed per node")
         _check(velocities >= 0, "negative path speed")
         self.packed = velocities**2 if packed is None else packed
-        state = clock.evaluate(self.s, self.packed, self.s[:1] * 0)
+        self._speeds = velocities if packed is not None else None
+        state = clock.evaluate(self.s, self.packed, self.s[:1] * 0, _speeds_override=self._speeds)
         _check(state.profile_valid, "invalid time profile")
         self.times = state.prefix
 
@@ -99,7 +102,9 @@ class ParametrizeConstAccel(AbstractGeometricPath):
     def __call__(self, t, order=0):
         if order not in (0, 1, 2):
             raise ValueError("expected order 0, 1 or 2")
-        state = trajectory.evaluate(self.path, self.s, self.packed, _like(t, self.s))
+        state = trajectory.evaluate(
+            self.path, self.s, self.packed, _like(t, self.s), _speeds_override=self._speeds
+        )
         _check(state.valid, "invalid trajectory query")
         value = state[order]
         mask = state.valid.reshape(

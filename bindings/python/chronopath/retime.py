@@ -126,7 +126,7 @@ def _grid(path, gridpoints):
     return grid
 
 
-def _sample(path, grid):
+def _sample(path, grid, *, smooth_backend=None):
     from .toppra.constraint import _like
     from .toppra.parametrizer import _check
 
@@ -135,6 +135,10 @@ def _sample(path, grid):
     _check(s[1:] > s[:-1], "grid collapsed in path precision")
     jets = trajectory._path_jets(path, s)
     xp = _namespace(jets[0])
+    if smooth_backend is not None:
+        from ._smooth_v2 import validate_arrays
+
+        validate_arrays("cpu" if xp is np else smooth_backend, *jets)
     for value in jets:
         if (
             value.shape != jets[0].shape
@@ -615,7 +619,7 @@ def retime(
     paths = [_geometry(p) for p in path] if batch else [_geometry(path)]
     if batch and not paths:
         raise ValueError("expected a nonempty path batch")
-    if mu>0 and backend=="mps":
+    if mu > 0 and backend == "mps":
         raise ValueError("smooth endpoints require FP64 CPU or CUDA")
     if backend not in ("cpu", "metal", "cuda", "cuda32", "cuda64"):
         raise NotImplementedError(f"unsupported backend {backend}")
@@ -634,7 +638,7 @@ def retime(
         return [result for _ in paths] if batch else result
 
     from ._endpoints import needs_smooth_bounds
-    from ._smooth_v2 import bounds
+    from ._smooth_v2 import bounds, validate_inputs
     from .toppra.constraint.constraint import _is_conic
 
     ref = _path_reference(path, None) if mu > 0 else None
@@ -645,18 +649,7 @@ def retime(
     )
     if extended:
         start, end = bounds(v_start), bounds(v_end)
-        for v in (ref, *start, *end):
-            xp = _namespace(v)
-            if xp.__name__ == "torch" and v.device.type != (
-                "cuda" if backend == "cuda64" else backend
-            ):
-                raise ValueError("smooth backend and tensor device must match")
-            if (
-                backend in ("cuda32", "metal")
-                or (hasattr(v, "dtype") and v.dtype != xp.float64)
-                or (xp.__name__ == "torch" and v.device.type not in ("cpu", "cuda"))
-            ):
-                raise ValueError("smooth endpoint bounds require FP64 CPU or CUDA")
+        validate_inputs(path, constraints, backend, ref, start, end)
     else:
         try:
             start, end = parse_speed(v_start), parse_speed(v_end)
@@ -687,6 +680,8 @@ def retime(
     except MarginError:
         raise
     except (ValueError, OverflowError, FloatingPointError) as error:
+        if extended and isinstance(error, ValueError):
+            raise
         return invalid(error)
 
     if certify is not None:

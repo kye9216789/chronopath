@@ -632,6 +632,7 @@ def smooth_work(framework, driver):
         for op, fn in funcs.items():
             compiled = jax.jit(fn)
             compiled(q).block_until_ready()
+            compiled(q).block_until_ready()
             with driver.trace() as events:
                 output = compiled(q)
             report(op, events)

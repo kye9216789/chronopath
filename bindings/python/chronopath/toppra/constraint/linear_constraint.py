@@ -25,10 +25,66 @@ def _like(value, ref):
     return xp.asarray(value, dtype=ref.dtype)
 
 
+def _leaves(value):
+    if isinstance(value, np.ndarray) and value.dtype.hasobject:
+        for item in value.flat:
+            yield from _leaves(item)
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for item in value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
+def _fp64_inputs(values):
+    return all(
+        type(v) in (float, int) or getattr(v, "dtype", None) == _namespace(v).float64
+        for v in _leaves(values)
+    )
+
+
+def _tensor_array(values):
+    leaves = tuple(_leaves(values))
+    ref = next((v for v in leaves if _namespace(v) is not np), None)
+    if ref is None:
+        return values
+    xp = _namespace(ref)
+    for v in leaves:
+        if type(v) in (float, int):
+            continue
+        if _namespace(v) is not xp or v.dtype != ref.dtype:
+            raise ValueError("expected matching constraint tensors")
+        if xp.__name__ == "torch" and v.device != ref.device:
+            raise ValueError("expected constraint tensors on one device")
+        if xp.__name__ == "jax.numpy":
+            from jax.core import Tracer
+
+            if (
+                not isinstance(v, Tracer)
+                and not isinstance(ref, Tracer)
+                and v.devices() != ref.devices()
+            ):
+                raise ValueError("expected constraint tensors on one device")
+
+    def stack(v):
+        if isinstance(v, np.ndarray) and v.dtype.hasobject:
+            return stack(v.tolist())
+        if isinstance(v, Sequence) and not isinstance(v, (str, bytes)):
+            return xp.stack(tuple(stack(x) for x in v))
+        if _namespace(v) is xp:
+            return v
+        return xp.zeros_like(ref, shape=()) + v if xp.__name__ == "jax.numpy" else ref.new_zeros(()) + v
+
+    return stack(values)
+
+
 def _limits(values, *, one_sided=False):
+    values = _tensor_array(values)
     xp = _namespace(values)
     if xp is np:
         values = np.asarray(values, dtype=float)
+    elif values.dtype == xp.bool:
+        raise ValueError("expected numeric joint limits")
     if values.ndim == 1:
         values = xp.stack((-values, values), -1)
     if values.ndim != 2 or values.shape[1] != 2 or not len(values):
@@ -158,6 +214,7 @@ def _linear_blocks(params, grid, scheme):
 class JointVelocityConstraint(LinearConstraint):
     def __init__(self, vlim):
         super().__init__()
+        self._fp64_inputs = _fp64_inputs(vlim)
         self.vlim = _limits(vlim)
         self.dof = len(self.vlim)
 
@@ -214,9 +271,14 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
 
     def limits(self, grid, tangent, *, one_sided=False):
         host = _namespace(tangent) is np
-        bounds = np.stack([
-            _limits(self.vlim_func(s), one_sided=one_sided or host) for s in grid
-        ])
+        values = [_limits(self.vlim_func(s), one_sided=one_sided or host) for s in grid]
+        bounds = _tensor_array(values)
+        if _namespace(bounds) is np:
+            bounds = np.stack(values)
+        elif host or _namespace(bounds) is not _namespace(tangent) or bounds.dtype != tangent.dtype:
+            raise ValueError("expected varying limits matching the path")
+        elif _namespace(bounds).__name__ == "torch" and bounds.device != tangent.device:
+            raise ValueError("expected varying limits on the path device")
         if bounds.shape[:-1] != tangent.shape:
             raise ValueError("varying velocity limit dimension mismatch")
         self.dof = bounds.shape[1]
@@ -278,6 +340,7 @@ class JointAccelerationConstraint(_SecondOrderRows):
     def __init__(self, alim, discretization_scheme=DiscretizationType.Interpolation):
         super().__init__(discretization_scheme=discretization_scheme)
         self.identical = True
+        self._fp64_inputs = _fp64_inputs(alim)
         self.alim = _limits(alim)
         self.dof = len(self.alim)
 
@@ -394,6 +457,7 @@ class JointTorqueConstraint(SecondOrderConstraint):
         fs_coef=0.0,
         discretization_scheme=DiscretizationType.Collocation,
     ):
+        self._fp64_inputs = _fp64_inputs(tau_lim)
         self.tau_lim = _limits(tau_lim)
         self.fs_coef = np.asarray(fs_coef)
         if not np.isfinite(self.fs_coef).all() or (self.fs_coef < 0).any():
