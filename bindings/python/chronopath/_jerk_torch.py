@@ -1,7 +1,7 @@
 from functools import lru_cache
 import torch
 from . import _native
-from .jerk import _CPU, _FP64, _NO_AD, _fp64
+from .jerk import _CPU, _FP64, _NO_AD, _array_like, _fp64
 
 
 def guard(value, *, static=False):
@@ -224,7 +224,9 @@ class Products:
             raise ValueError(_NO_AD)
         if self.spec.flags:
             _fp64(seed)
-        w = torch.as_tensor(seed, device=self.params.device)
+            w = _array_like(self.params, seed)
+        else:
+            w = torch.as_tensor(seed, device=self.params.device)
         if mode == "vjp":
             out = torch.autograd.grad(self.values, self.params, w, retain_graph=True)[0]
         else:

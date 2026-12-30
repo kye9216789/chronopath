@@ -3,9 +3,9 @@ use chronopath::jerk::{
 };
 use pyo3::{
     buffer::PyBuffer,
-    exceptions::PyValueError,
+    exceptions::{PyTypeError, PyValueError},
     prelude::*,
-    types::{PyByteArray, PyFloat, PyInt},
+    types::{PyByteArray, PyFloat, PyInt, PyMemoryView},
 };
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -158,6 +158,22 @@ impl PreparedJerk {
 
 fn checked_grid(grid: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
     let invalid = || PyValueError::new_err("expected float64 jerk grid");
+    match PyMemoryView::from(grid) {
+        Ok(view) => {
+            let format = view.getattr("format")?.extract::<String>()?;
+            return match format.as_str() {
+                "d" => view.extract(),
+                "=d" | "<d" | ">d" | "@d" => grid
+                    .py()
+                    .import("numpy")?
+                    .call_method1("asarray", (view,))?
+                    .extract(),
+                _ => Err(invalid()),
+            };
+        }
+        Err(err) if err.is_instance_of::<PyTypeError>(grid.py()) => (),
+        Err(err) => return Err(err),
+    }
     if grid.hasattr("dtype")? && !grid.getattr("dtype")?.eq("float64")? {
         return Err(invalid());
     }

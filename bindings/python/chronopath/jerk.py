@@ -1,5 +1,5 @@
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Buffer, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import NamedTuple
@@ -39,7 +39,15 @@ def _framework(value):
 
 
 def _sequence(value):
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+    return isinstance(value, Sequence) and not isinstance(value, (str, Buffer))
+
+
+def _host_buffer(value):
+    return (
+        isinstance(value, Buffer)
+        and not isinstance(value, (np.ndarray, np.generic))
+        and _framework(value) is None
+    )
 
 
 def _guard(value, *, static=False):
@@ -119,7 +127,10 @@ def _fp64(*values, grid=False):
         elif grid and type(value) is int:
             continue
         elif value is not None and not (isinstance(value, str) and value == "free"):
-            if _framework(value) == "torch":
+            if _host_buffer(value):
+                with memoryview(value) as view:
+                    valid = view.format in ("d", "=d", "<d", ">d", "@d")
+            elif _framework(value) == "torch":
                 import torch
 
                 tangent = torch.autograd.forward_ad.unpack_dual(value).tangent
@@ -135,6 +146,8 @@ def _fp64(*values, grid=False):
 
 
 def _shape(value):
+    if _host_buffer(value):
+        return np.shape(value)
     if _sequence(value):
         return (len(value),) + (_shape(value[0]) if len(value) else ())
     return tuple(getattr(value, "shape", ()))
@@ -160,6 +173,8 @@ def _array_like(ref, a):
     from .paths import _namespace
 
     xp = _namespace(ref)
+    if xp is not np and _host_buffer(a):
+        a = np.asarray(a, dtype=float)
     if xp is not np and _sequence(a) and len(a):
         return xp.stack([_array_like(ref, item) for item in a])
     if xp.__name__ == "torch":
@@ -169,6 +184,12 @@ def _array_like(ref, a):
             return xp.full((), a, device=ref.device, dtype=ref.dtype)
         return xp.as_tensor(a, device=ref.device, dtype=ref.dtype)
     return xp.asarray(a, dtype=ref.dtype)
+
+
+def _boundary_tuple(boundary):
+    if _host_buffer(boundary):
+        boundary = np.asarray(memoryview(boundary))
+    return tuple(boundary)
 
 
 def _check_path(path, boundary, controls=None):
@@ -694,7 +715,7 @@ class Geometry:
             if isinstance(path, PiecewisePolynomial)
             else (path.knots, path.ctrlpts, path.weights)
         )
-        boundary = tuple(boundary)
+        boundary = _boundary_tuple(boundary)
         self._sources = _guard(
             (
                 path_data,
@@ -835,6 +856,7 @@ class Sensitivities:
     def seed(self, w):
         if self.batch.spec.flags:
             _fp64(w)
+            w = np.asarray(w, float)
         if (
             np.shape(w) != (self.batch.y.shape[1] - 1 + self.g.d,)
             or not np.isfinite(w).all()
@@ -1090,6 +1112,7 @@ class PathBatch:
             raise ValueError(_NO_AD)
         if self.spec.flags:
             _fp64(weights)
+            weights = np.asarray(weights, float)
         g = self.geometry[0]
         if any(
             a.width != g.width
@@ -1207,7 +1230,9 @@ def retime_jerk(
             *_guard((constraint.v_lim, constraint.a_lim, constraint.j_lim)),
             velocity_layout=constraint.velocity_layout,
         )
-        boundary = _guard(tuple(boundary))
+        boundary = _guard(_boundary_tuple(boundary))
+    elif _host_buffer(boundary):
+        boundary = _boundary_tuple(boundary)
     if (
         _namespace(path.c if isinstance(path, PiecewisePolynomial) else path.ctrlpts)
         is not np

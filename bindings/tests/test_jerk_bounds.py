@@ -1,3 +1,4 @@
+from array import array
 from dataclasses import replace
 from importlib.util import find_spec
 import os
@@ -269,6 +270,105 @@ def test_flagged_host_precision(dtype):
                 jerk.retime_jerk(LINE, limits, gridpoints=GRID, mu=mu)
 
 
+def buffer_inputs(values):
+    return array("f", values), np.asarray(values, np.float32).data
+
+
+def double_inputs(values):
+    return (
+        array("d", values),
+        np.asarray(values, np.float64).data,
+        list(map(float, values)),
+    )
+
+
+@pytest.mark.parametrize("mu, status", [(0.01, 3), ("auto", 4)])
+def test_buffer_bounds(mu, status):
+    grid = np.linspace(0.0, 1.0, 9)
+    spec = jerk.Spec(
+        grid, 1, mu=mu, endpoint_kinds=("fixed", "box"), velocity_layout="node"
+    )
+    limits = jerk.JerkConstraint(np.full((9, 1), 1.6), 3.0, 20.0)
+    q = np.ones((1, 9, 1))
+    jets = (q, q * 0, q * 0)
+    p = spec.pack(limits, 0.45, (0.25, 0.95), jets)
+    prepare = _native.jerk_prepare_auto if spec.auto else _native.jerk_prepare
+
+    def native(points):
+        return prepare(
+            points, [], spec.settings, p, True, [0.0, 0.0], spec.flags
+        ).result()
+
+    def callback(sample):
+        varying = JointVelocityConstraintVarying(lambda s: sample)
+        return jerk.retime_jerk(
+            LINE,
+            replace(limits, v_lim=varying),
+            gridpoints=grid,
+            boundary=(0.45, 0, "free", 0),
+            mu=mu,
+        ).duration
+
+    for points in (*buffer_inputs(grid), array("i", range(9)), grid.astype("e").data):
+        with pytest.raises(TypeError, match="float64"):
+            replace(spec, gridpoints=points)
+        with pytest.raises(ValueError, match="float64"):
+            native(points)
+    for sample in buffer_inputs([1.6]):
+        with pytest.raises(TypeError, match="float64"):
+            callback(sample)
+    for lo, hi in zip(buffer_inputs([0.95]), buffer_inputs([0.95000001])):
+        with pytest.raises(TypeError, match="float64"):
+            spec.pack(limits, 0.45, (lo, hi), jets)
+    boundary = [0.45, 0.0, 0.3, 0.0]
+    for entries in buffer_inputs(boundary):
+        with pytest.raises(TypeError, match="float64"):
+            jerk.retime_jerk(LINE, limits, gridpoints=grid, boundary=entries, mu=mu)
+    for entries in double_inputs(boundary):
+        assert jerk.retime_jerk(
+            LINE, limits, gridpoints=grid, boundary=entries, mu=mu
+        ).feasible
+
+    expected = native(grid)
+    assert expected[1][0][0] == "Ok"
+    for points in (*double_inputs(grid), grid.astype(">d").data):
+        assert replace(spec, gridpoints=points).gridpoints == tuple(grid)
+        assert native(points)[0] == expected[0]
+    duration = callback(np.array([1.6]))
+    assert duration > 0
+    for sample in double_inputs([1.6]):
+        assert callback(sample) == duration
+    for lo, hi in zip(double_inputs([0.95]), double_inputs([0.95000001])):
+        packed = spec.pack(limits, 0.45, (lo, hi), jets)
+        np.testing.assert_array_equal(packed[0, 12:14], [0.95, 0.95000001])
+        np.testing.assert_array_equal(jerk.solve(spec, packed).status, [status])
+
+
+def test_buffer_products():
+    spec, _ = problem(20)
+    g = jerk.Geometry(
+        LINE, jerk.JerkConstraint(V, 3.0, 20.0), GRID, (0.6, 0, ENDS[1], 0)
+    )
+    batch = jerk.PathBatch(spec, [g])
+    sens = batch.results[0].sensitivities
+    for fn, width in (
+        (sens.jvp, g.width),
+        (sens.vjp, spec.y),
+        (lambda w: batch.reduce([w]), spec.y),
+    ):
+        seed = np.full(width, 1.1)
+        for value in buffer_inputs(seed):
+            with pytest.raises(TypeError, match="float64"):
+                fn(value)
+        expected = fn(seed)
+        for value in double_inputs(seed):
+            np.testing.assert_array_equal(fn(value), expected)
+    weights = np.full((1, spec.y), 1.1)
+    np.testing.assert_array_equal(batch.reduce(weights.data), batch.reduce(weights))
+    with pytest.raises(TypeError, match="float64"):
+        batch.reduce(weights.astype("f").data)
+
+
 def test_defaults_and_sample_count():
     spec = jerk.Spec([0, 0.5, 1], 1, velocity_layout="node")
     assert spec.backward
@@ -391,6 +491,14 @@ if find_spec("torch"):
         spec, p = problem(20, DEVICE)
         x = torch.tensor(p, device=DEVICE)
         products = Products(spec, p[None])
+        for mode, width in (("vjp", spec.y), ("jvp", spec.p)):
+            seed = np.full((1, width), 1.1)
+            expected = products.product(mode, seed)
+            for row in double_inputs(seed[0]):
+                np.testing.assert_array_equal(products.product(mode, [row]), expected)
+            for row in buffer_inputs(seed[0]):
+                with pytest.raises(TypeError, match="float64"):
+                    products.product(mode, [row])
         hi = x[17].clone()
         ad = torch.autograd.forward_ad
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
