@@ -1,4 +1,5 @@
 mod batch;
+pub mod continuous;
 mod implicit;
 mod input;
 mod rows;
