@@ -71,8 +71,10 @@ def retime(
 
     nodes is a static sequence. velocity=(q_s, lo, hi), linear=(a,b,c,lo,hi)
     constrain lo <= a*u + b*x + c <= hi with (..., nodes, rows) coefficients.
-    Use backend='cuda' or 'metal' for accelerators. Collocation includes a
-    separate final feasibility check. See compile_constraints for options.
+    On CPU or CUDA, acceleration=(q_s, q_ss, lo, hi) adds joint rows and
+    xbound supplies node intervals on squared speed. Metal supports the
+    legacy velocity and linear fields. Collocation checks the terminal
+    rows separately. See compile_constraints for options.
     """
     from .constraints import _reference, compile_constraints
 

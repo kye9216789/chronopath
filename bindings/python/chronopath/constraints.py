@@ -1,6 +1,5 @@
 from collections.abc import Sequence
 from numbers import Real
-
 from typing import Any, NamedTuple
 
 from . import Problem
@@ -294,7 +293,7 @@ def _checked_fields(
     if margin and cap is not None and cap_policy == "reject":
         raise MarginError("xbound requires xbound_margin='keep' or 'speed_cap'")
     zero = xp.zeros_like(ref[..., 0] if ref.ndim == 1 else ref[..., 0, 0])
-    valid = xp.ones_like(zero, dtype=xp.bool)
+    valid = xp.ones_like(zero, dtype=xp.bool if xp.__name__ == "torch" else bool)
     endpoints = []
     for speed in speeds:
         try:
@@ -464,7 +463,9 @@ def _assemble(
     if cap is not None:
         node_blocks.append(_cap_nodes(cap, endpoints, xp))
     if node_blocks:
-        first, rest = (xp.concatenate(parts, -2) for parts in zip(*node_blocks))
+        first, rest = node_blocks[0]
+        if len(node_blocks) > 1:
+            first, rest = (xp.concatenate(parts, -2) for parts in zip(*node_blocks))
         prefix.append(first.reshape((*batch, -1)))
         rows = ((0, False),) * first.shape[-2]
         stages.append(rest)
@@ -474,7 +475,7 @@ def _assemble(
     packed = xp.concatenate((*prefix, body), -1)
     if not check_terminal:
         return kinds, rows, packed, None
-    feasible = xp.ones_like(zero, dtype=xp.bool)
+    feasible = xp.ones_like(zero, dtype=xp.bool if xp.__name__ == "torch" else bool)
     if discretization == "collocation" and linear is not None:
         kind, speed = endpoints[1]
         if kind == "free":
@@ -508,6 +509,11 @@ def compile_constraints(
     **options,
 ):
     """Pack rows, optionally returning a third, terminal feasibility mask.
+
+    For a reusable CPU or CUDA Problem, set check_terminal=True and use
+    static stops or positive speeds. Acceleration, xbound and explicit
+    margin policies require this three-output mode and nonquadratic costs.
+    See pack_constraints for field shapes.
 
     Collocation alone samples left endpoints. With check_terminal=True the
     final linear rows must also admit one common independent acceleration
