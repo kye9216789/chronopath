@@ -8,7 +8,7 @@ from .constraint import _like
 
 
 def _tracing(value):
-    if _namespace(value).__name__=="torch" and value.is_cuda:
+    if _namespace(value).__name__ == "torch" and value.is_cuda:
         return _namespace(value).cuda.is_current_stream_capturing()
     if _namespace(value).__name__ != "jax.numpy":
         return False

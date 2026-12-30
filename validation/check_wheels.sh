@@ -328,7 +328,7 @@ assert has_cuda() == ('$backend' == 'cuda')"
     if [[ $backend == cuda ]]; then
         local suites=("$root/bindings/tests/test_cuda_$name.py" "$root/bindings/tests/test_resident_$name.py" "${regression_tests[@]}")
         if [[ $name == torch ]]; then suites=("$root/bindings/tests/test_cuda.py" "${suites[@]}"); fi
-        suites+=("${jerk_tests[@]}" "$root/bindings/tests/test_jerk_$name.py")
+        suites+=("$root/bindings/tests/test_smooth_endpoints.py" "${jerk_tests[@]}" "$root/bindings/tests/test_jerk_$name.py")
         CP_JERK_BACKEND="$name-cuda" JAX_ENABLE_X64=1 require_tests "$python" "$name" "${suites[@]}"
         if $strict_cuda; then exit 0; fi
         for file in "${suites[@]}" "$root/bindings/tests/test_cuda.py"; do set -- "$@" --ignore="$file"; done

@@ -12,10 +12,13 @@ from .constraint import Constraint, ConstraintType, DiscretizationType
 def _like(value, ref):
     xp = _namespace(ref)
     if xp.__name__ == "torch":
-        if ref.is_cuda and isinstance(value,np.ndarray):
-            from ..._smooth_v2_torch import constant,_retain
+        if ref.is_cuda and isinstance(value, np.ndarray):
+            from ..._smooth_v2_torch import constant, _retain
+
             with xp.cuda.device(ref.device):
-                result=constant(tuple(map(float,value.flat)),value.shape,ref.device,ref.dtype)
+                result = constant(
+                    tuple(map(float, value.flat)), value.shape, ref.device, ref.dtype
+                )
                 _retain(result)
                 return result
         return xp.as_tensor(value, dtype=ref.dtype, device=ref.device)

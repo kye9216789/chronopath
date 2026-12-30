@@ -43,6 +43,15 @@ def tighten(constraints, margin):
         )
 
     def scaled(values):
+        from .paths import _namespace
+
+        xp = _namespace(values)
+        if xp is not np:
+            bounds = _limits(values)
+            valid = (
+                (bounds[:, 0] <= 0) & (bounds[:, 1] >= 0) & xp.isfinite(bounds).all(-1)
+            )
+            return xp.where(valid[:, None], bounds * (1.0 - margin), xp.nan)
         bounds = np.asarray(_limits(values), dtype=float)
         if (bounds[:, 0] > 0).any() or (bounds[:, 1] < 0).any():
             raise MarginError("safety_margin requires joint limits containing zero")

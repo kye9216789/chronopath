@@ -27,10 +27,11 @@ def solve(spec, params, terminal=None):
     internally (enable JAX x64), Metal uses FP32 and CUDA accepts either.
     Warm the static layout before CUDA graph capture.
     """
-    from ._smooth_v2 import Spec,solve as smooth
-    if isinstance(spec,Spec):
-        y,code=smooth(spec,params)
-        return Result(y,code==0)
+    from ._smooth_v2 import Spec, solve as smooth
+
+    if isinstance(spec, Spec):
+        y, code = smooth(spec, params)
+        return Result(y, code == 0)
     xp = clock._namespace(params)
     if params.ndim < 1 or params.shape[-1] != spec.inputs or 0 in params.shape:
         raise ValueError("expected nonempty batches of packed parameters")
@@ -67,6 +68,11 @@ def retime(nodes, *, velocity=None, linear=None, **options):
     if velocity is None and linear is None:
         raise ValueError("expected velocity or linear constraints")
     xp = clock._namespace((velocity if velocity is not None else linear)[0])
+    if options.get("mu", 0) > 0:
+        for name in ("start", "end"):
+            value = options.get(name)
+            if hasattr(value, "ndim"):
+                options[name] = (value, value)
     return solve(
         *compile_constraints(
             nodes,

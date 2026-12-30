@@ -66,6 +66,8 @@ def solve(spec, p):
     if (
         p.dtype != xp.float64
         or spec.backend not in ("cpu", "cuda")
+        or not p.ndim
+        or p.shape[-1] != spec.inputs
         or not prod(p.shape)
     ):
         raise ValueError(
@@ -92,7 +94,12 @@ def bounds(value):
     if not any(hasattr(v, "shape") and not isinstance(v, np.generic) for v in pair):
         e = parse_speed(value)
         return e.lo, e.hi
-    return pair[0], np.inf if pair[1] is None else pair[1]
+    from ._endpoints import _bound
+
+    return tuple(
+        v if hasattr(v, "shape") else _bound(v, upper=i == 1)[0]
+        for i, v in enumerate(pair)
+    )
 
 
 def pack(
@@ -198,6 +205,7 @@ def facade(
     from .toppra.constraint import (
         DiscretizationType,
         RobustLinearConstraint,
+        JointAccelerationConstraint,
         LinearConstraint,
     )
     from .toppra.constraint.constraint import _is_conic
@@ -225,13 +233,25 @@ def facade(
             ordinary.append(c)
             continue
         kind = scheme(c.get_discretization_type())
-        if type(c) is RobustLinearConstraint:
+        if (
+            type(c) is RobustLinearConstraint
+            and type(c.base_constraint) is JointAccelerationConstraint
+        ):
             _, rows = next(_blocks(path, [c.base_constraint], grid, jets))
             rows = _like(rows, ref)
             a, b, lo, hi = (rows[..., i] for i in range(4))
-            def cat(x,y):
-                return xp.concatenate((x,y),-1)
+
+            def cat(x, y):
+                return xp.concatenate((x, y), -1)
+
             values = xp.stack((cat(a, -a), cat(b, -b), cat(hi, -lo)), -1)
+            if kind == "interpolation":
+                right = xp.concatenate((values[1:], values[-1:]), 0)
+                step = _like(2 * np.diff(grid, append=grid[-1]), ref)
+                shifted = right[..., 0] + step[:, None] * right[..., 1]
+                right = xp.stack((shifted, right[..., 1], right[..., 2]), -1)
+                values = xp.concatenate((values, right), 1)
+                kind = "collocation"
             axes = _like(c.ellipsoid_axes_lengths, ref)
             axes = xp.where((axes >= 0) & xp.isfinite(axes), axes, xp.nan)
             matrix = xp.broadcast_to(xp.diag(axes), (*values.shape[:-1], 3, 3))
@@ -268,6 +288,10 @@ def facade(
         mu=mu,
         backend="cuda" if backend == "cuda64" else backend,
     )
+    interval = path.path_interval
+    if any(_tracing(v) for v in interval):
+        valid = (s[0] == interval[0]) & (s[-1] == interval[1])
+        p = xp.where(valid, p, xp.nan)
     y, code = solve(spec, p)
     ok = code == 0
     data = (spec, p, code) if return_data else None
@@ -289,10 +313,10 @@ def facade(
     profile = Profile(s, x, u, y[..., -1], sd, u)
     cls = ParametrizeConstAccel if parametrizer == "const_accel" else ParametrizeSpline
     if cls is ParametrizeConstAccel:
-        times=clock.evaluate(s,y,s[:1]*0).prefix
-        curve=cls._from_prefix(path,s,y,times)
+        times = clock.evaluate(s, y, s[:1] * 0).prefix
+        curve = cls._from_prefix(path, s, y, times)
     else:
-        curve=cls(path,s,sd,packed=y)
+        curve = cls(path, s, sd, packed=y)
     return RetimeResult(
         RetimeStatus.Traced if _tracing(y) or ok.ndim else RetimeStatus.Ok,
         curve,

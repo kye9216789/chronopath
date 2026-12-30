@@ -155,6 +155,19 @@ pub fn chronopath_smooth_v2(
     let h = read(py, &inputs[0], &[n as usize - 1])?;
     let rows = read(py, &inputs[1], &[(m + k) as usize, 4])?;
     let c = Call::new(settings, options, &h, &rows).map_err(PyValueError::new_err)?;
+    let addresses = inputs
+        .iter()
+        .zip(&c.shapes)
+        .map(|(t, (dtype, _))| {
+            if *dtype == I32 {
+                Ok(PyBuffer::<i32>::get(t)?.buf_ptr() as usize)
+            } else {
+                Ok(PyBuffer::<f64>::get(t)?.buf_ptr() as usize)
+            }
+        })
+        .collect::<PyResult<Vec<_>>>()
+        .map_err(|_| PyValueError::new_err("invalid smooth dtype"))?;
+    c.validate(&addresses).map_err(PyValueError::new_err)?;
     let p = read(py, &inputs[2], &c.shapes[2].1)?;
     let (state, status, seed) = if mode == 0 {
         (vec![], vec![], vec![])
@@ -178,10 +191,12 @@ pub(super) fn execute(f: &FramePrefix, cuda: bool) -> Result<Ptr, String> {
         return Err("invalid iterations".into());
     }
     let rows = f.attribute::<i32>(2, b"rows", I32, 4)?;
-    let settings = f
-        .attribute::<i64>(3, b"settings", 5, 4)?
-        .try_into()
-        .map_err(|_| "invalid settings")?;
+    let settings = match f.attribute::<i64>(3, b"settings", 5, 4) {
+        Ok(values) => values.try_into().map_err(|_| "invalid settings")?,
+        Err(_) => <[u32; 7]>::try_from(f.attribute::<u32>(3, b"settings", 8, 4)?)
+            .map_err(|_| "invalid settings")?
+            .map(i64::from),
+    };
     let c = Call::new(settings, (mu, tol, it as usize), h, rows)?;
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     let c = if cuda { c.device()? } else { c };
