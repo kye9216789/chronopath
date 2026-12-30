@@ -1,7 +1,7 @@
 from functools import lru_cache
 import torch
 from . import _native
-from .jerk import _CPU, _FP64, _NO_AD
+from .jerk import _CPU, _FP64, _NO_AD, _fp64
 
 
 def guard(value, *, static=False):
@@ -82,7 +82,11 @@ def _launch(spec, mode, seed, *saved):
             diag = empty(spec.diagnostics_width)
             args = [seed, grid, fixed, y, state, code, diag, scratch]
         _native.jerk_cuda_launch(
-            (mode, b, spec.n), spec.settings, seed.dtype == torch.float32, args
+            (mode, b, spec.n),
+            spec.settings,
+            seed.dtype == torch.float32,
+            args,
+            spec.flags,
         )
         if mode in (1, 2):
             if torch.cuda.is_current_stream_capturing():
@@ -184,6 +188,8 @@ class _Solve(torch.autograd.Function):
 
 def apply(spec, params):
     spec._guard_auto_options()
+    if spec.flags:
+        _fp64(params)
     if spec.auto:
         guard(params)
     if params.device.type != spec.backend or params.dtype not in (

@@ -1,6 +1,6 @@
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import NamedTuple
 from enum import Enum
@@ -75,6 +75,89 @@ class JerkConstraint:
     v_lim: object
     a_lim: object
     j_lim: object
+    velocity_layout: str = field(default="auto", kw_only=True)
+
+    def __post_init__(self):
+        if self.velocity_layout not in ("auto", "constant", "node"):
+            raise ValueError("invalid velocity layout")
+
+
+_KINDS = ("fixed", "box", "lower", "free")
+_WIDTH = dict(zip(_KINDS, (1, 2, 1, 0)))
+
+
+def _speed(value):
+    from ._endpoints import parse_speed
+
+    if isinstance(value, str):
+        parse_speed(value)
+        return "free", ()
+    if not isinstance(value, tuple):
+        if value is None:
+            raise ValueError("expected a speed")
+        return "fixed", (value,)
+    if len(value) != 2:
+        raise ValueError("expected a speed pair")
+    lo, hi = value
+    if lo is None:
+        raise ValueError("expected a lower bound")
+    if all(isinstance(a, Real) or a is None for a in value):
+        parse_speed(value)
+    if hi is None or isinstance(hi, Real) and hi == np.inf:
+        return "lower", (lo,)
+    return "box", value
+
+
+def _fp64(*values):
+    for value in values:
+        if isinstance(value, (tuple, list)):
+            _fp64(*value)
+        elif value is not None and not (isinstance(value, str) and value == "free"):
+            if _framework(value) == "torch":
+                import torch
+
+                valid = value.dtype == torch.float64
+            else:
+                valid = (
+                    type(value) is float or getattr(value, "dtype", None) == np.float64
+                )
+            if not valid:
+                raise TypeError("sampled jerk bounds require float64 inputs")
+
+
+def _layout(constraint, boundary, batch, d):
+    if len(boundary) != 4:
+        raise ValueError("expected four boundary entries")
+    kinds = tuple(_speed(a)[0] for a in boundary[::2])
+    layout = constraint.velocity_layout
+    if layout == "auto":
+        v = constraint.v_lim
+        shape = tuple(v.shape) if hasattr(v, "shape") else np.shape(v)
+        try:
+            constant = np.broadcast_shapes(shape, batch + (d,)) == batch + (d,)
+        except ValueError:
+            constant = False
+        layout = "constant" if constant else "node"
+    return kinds, layout
+
+
+def _array_like(ref, a):
+    from .paths import _namespace
+
+    xp = _namespace(ref)
+    if xp.__name__ == "torch":
+        if ref.is_cuda and isinstance(a, Real):
+            return xp.full((), a, device=ref.device, dtype=ref.dtype)
+        return xp.as_tensor(a, device=ref.device, dtype=ref.dtype)
+    return xp.asarray(a, dtype=ref.dtype)
+
+
+def _check_path(path, boundary, controls=None):
+    if isinstance(path, PiecewisePolynomial):
+        _fp64(path.c, path.x)
+    else:
+        _fp64(path.ctrlpts, path.knots, path.weights)
+    _fp64(controls, *(v for v in boundary[1::2] if type(v) is not int))
 
 
 @lru_cache(maxsize=64)
@@ -100,14 +183,28 @@ class Spec:
     degree: int = 3
     backward: bool = True
     dynamic_breaks: int = 0
+    endpoint_kinds: tuple = ("fixed", "fixed")
+    velocity_layout: str = "constant"
 
     def __post_init__(self):
+        kinds = tuple(self.endpoint_kinds)
+        if (
+            len(kinds) != 2
+            or any(k not in _KINDS for k in kinds)
+            or self.velocity_layout not in ("constant", "node")
+        ):
+            raise ValueError("invalid jerk layout")
+        object.__setattr__(self, "endpoint_kinds", kinds)
+        if self.model == "D" and self.flags:
+            raise ValueError("model D requires fixed speeds and constant limits")
         if self.model == "D" and (self.backend != "cpu" or self.auto):
             raise ValueError("model D requires CPU and fixed positive mu")
         _backward(self.mu, None)
         self._guard_auto_options()
         if self.auto:
             _guard(self.gridpoints, static=True)
+        if self.flags and hasattr(self.gridpoints, "dtype"):
+            _fp64(self.gridpoints)
         grid = np.asarray(self.gridpoints, float)
         if grid.ndim != 1:
             raise ValueError("expected strictly increasing grid from 0 to 1")
@@ -191,7 +288,60 @@ class Spec:
         if self.model == "D":
             k = self.dynamic_breaks or len(self.breaks)
             return 3 * self.d + 4 + 4 * self.d * (k - 1) + self.dynamic_breaks
-        return 3 * self.d * (self.n + 1) + 2
+        m = self.n if self.velocity_layout == "node" else 1
+        return (m + 2 + 3 * self.n) * self.d + sum(
+            _WIDTH[k] for k in self.endpoint_kinds
+        )
+
+    @property
+    def flags(self):
+        left, right = map(_KINDS.index, self.endpoint_kinds)
+        return left | (right << 2) | ((self.velocity_layout == "node") << 4)
+
+    @property
+    def limit_shapes(self):
+        vector = (self.d,)
+        velocity = (self.n, self.d) if self.velocity_layout == "node" else vector
+        return velocity, vector, vector
+
+    def pack(self, constraint, start, end, jets):
+        from .paths import _namespace
+
+        if self.model == "D":
+            raise ValueError("model D requires polynomial geometry")
+        self._guard_auto_options()
+        limits = (constraint.v_lim, constraint.a_lim, constraint.j_lim)
+        if self.auto:
+            limits, start, end, jets = _guard((limits, start, end, tuple(jets)))
+        if len(jets) != 3 or any(
+            a.shape != jets[0].shape or a.shape[-2:] != (self.n, self.d) for a in jets
+        ):
+            raise ValueError("expected three matching path derivative arrays")
+        ref = jets[0]
+        xp = _namespace(ref)
+        batch = tuple(ref.shape[:-2])
+        if constraint.velocity_layout not in ("auto", self.velocity_layout):
+            raise ValueError("incompatible velocity layout")
+        if self.flags:
+            _fp64(
+                limits,
+                *jets,
+                *(v for v in (start, end) if type(v) is not int or v != 0),
+            )
+
+        def expand(value, shape):
+            return xp.broadcast_to(_array_like(ref, value), batch + shape).reshape(
+                batch + (-1,)
+            )
+
+        pieces = [expand(a, shape) for a, shape in zip(limits, self.limit_shapes)]
+        for value, kind in zip((start, end), self.endpoint_kinds):
+            actual, payload = _speed(value)
+            if actual != kind:
+                raise ValueError("incompatible endpoint kind")
+            pieces.extend(expand(v, ()) for v in payload)
+        pieces.extend(a.reshape(batch + (-1,)) for a in jets)
+        return xp.concatenate(pieces, -1)
 
     @property
     def y(self):
@@ -230,6 +380,8 @@ def solve(spec, params):
         or spec.c2 is not True
     ):
         raise ValueError("expected nonempty packed parameters and declared C2 geometry")
+    if spec.flags:
+        _fp64(params)
     framework = _framework(params)
     if framework == "torch":
         from ._jerk_torch import apply
@@ -269,6 +421,8 @@ def _numpy(spec, params):
 
 class _CPU:
     def __init__(self, spec, params, acc=(0.0, 0.0)):
+        if spec.flags:
+            _fp64(params)
         if spec.model == "D":
             prepare = (
                 _native.continuous_prepare
@@ -290,6 +444,7 @@ class _CPU:
                 np.ascontiguousarray(params, np.float64),
                 spec.c2,
                 acc,
+                spec.flags,
             )
         data, self.info = self.native.result()
         self.y = np.frombuffer(data).reshape(-1, spec.y)
@@ -396,14 +551,26 @@ def _tensor_path(
     torch = xp.__name__ == "torch"
 
     def array(a):
-        if torch:
-            if ref.is_cuda and isinstance(a, (int, float)):
-                return xp.full((), a, device=ref.device, dtype=ref.dtype)
-            return xp.as_tensor(a, device=ref.device, dtype=ref.dtype)
-        return xp.asarray(a, dtype=ref.dtype)
+        return _array_like(ref, a)
 
     d = ref.shape[-1] if rational or ref.ndim > 2 else 1
-    spec = Spec(gridpoints, d, stops, model, mu, fraction, backend)
+    batch = tuple(ref.shape[:-2]) if rational else ()
+    if rational and path.weights is not None:
+        batch = np.broadcast_shapes(batch, path.weights.shape[:-1])
+    kinds, layout = _layout(constraint, boundary, batch, d)
+    spec = Spec(
+        gridpoints,
+        d,
+        stops,
+        model,
+        mu,
+        fraction,
+        backend,
+        endpoint_kinds=kinds,
+        velocity_layout=layout,
+    )
+    if spec.flags:
+        _check_path(path, boundary)
     if torch and ref.is_cuda:
         from ._jerk_torch import _path_grid
 
@@ -435,19 +602,10 @@ def _tensor_path(
     jets = path.jets(grid, 3)[1:]
     if jets[0].ndim == 1:
         jets = tuple(a[..., None] for a in jets)
-    shape = jets[0].shape
-    batch = shape[:-2]
-    limits = [
-        xp.broadcast_to(array(a), batch + (spec.d,))
-        for a in (constraint.v_lim, constraint.a_lim, constraint.j_lim)
-    ]
-    ends = xp.stack([xp.broadcast_to(array(v), batch) for v in boundary], -1)
-    if ends.shape[-1] != 4:
-        raise ValueError("expected four boundary entries")
-    supported = regular & (ends[..., 1::2] == 0).all(-1)
-    params = xp.concatenate(
-        (*limits, ends[..., ::2], *(a.reshape(batch + (-1,)) for a in jets)), -1
-    )
+    params = spec.pack(constraint, boundary[0], boundary[2], jets)
+    supported = regular
+    for acc in boundary[1::2]:
+        supported = supported & (xp.broadcast_to(array(acc), batch) == 0)
     raw = solve(spec, xp.where(supported[..., None], params, 0.0))
     status = xp.where(supported, raw.status, 3)
     valid = status == 0
@@ -490,6 +648,29 @@ def _rational_basis(path, s):
 
 class Geometry:
     def __init__(self, path, constraint, grid, boundary, controls=None):
+        from .toppra.constraint import JointVelocityConstraintVarying
+
+        varying = isinstance(constraint.v_lim, JointVelocityConstraintVarying)
+        d = (
+            path.dof
+            if isinstance(path, PiecewisePolynomial)
+            else path.ctrlpts.shape[-1]
+        )
+        if varying:
+            constraint = replace(constraint, velocity_layout="node")
+        self.kinds, self.layout = _layout(constraint, boundary, (), d)
+        spec = Spec(grid, d, endpoint_kinds=self.kinds, velocity_layout=self.layout)
+        if spec.flags:
+            _check_path(path, boundary, controls)
+        if isinstance(path, PiecewisePolynomial):
+            path = PiecewisePolynomial(np.array(path.x, float), np.array(path.c, float))
+        else:
+            path = DynamicNurbsPath(
+                np.array(path.knots, float),
+                path.degree,
+                np.array(path.ctrlpts, float),
+                None if path.weights is None else np.array(path.weights, float),
+            )
         self.controls = controls
         self.boundary = boundary
         self.path = path
@@ -497,7 +678,7 @@ class Geometry:
         jets = np.array(path.jets(np.asarray(grid, float), 3), float).reshape(
             4, len(grid), -1
         )
-        self.d = d = jets.shape[-1]
+        self.d = d
         if not np.isfinite(jets).all():
             raise ValueError("nonfinite geometry")
         self.basis = None if controls is None else _bezier(grid)
@@ -510,30 +691,39 @@ class Geometry:
             self.basis, self.local = _rational_basis(path, grid)
         if controls is not None:
             jets = self.basis @ np.asarray(controls, float)
-        limits = [
-            np.asarray(a, float)
-            for a in (constraint.v_lim, constraint.a_lim, constraint.j_lim)
-        ]
-        if any(
-            a.shape not in ((), (d,)) or not np.all(a > 0) for a in limits
-        ) or np.shape(boundary) != (4,):
-            raise ValueError(
-                "expected positive scalar or joint limits and four boundary entries"
+        if varying:
+            _, lower, v = constraint.v_lim.limits(
+                np.asarray(grid, float), jets[1], one_sided=True
             )
-        self.acc = tuple(boundary[1::2])
-        self.indices = np.concatenate(
-            [
-                np.full(d, i, int) if a.ndim == 0 else i + np.arange(d)
-                for a, i in zip(limits, np.cumsum([0] + [a.size for a in limits[:-1]]))
-            ]
+            if not (np.isfinite(v).all() and (v > 0).all() and (lower == -v).all()):
+                raise ValueError("expected finite symmetric positive velocity limits")
+            constraint = replace(constraint, v_lim=v, velocity_layout="node")
+        self.params = spec.pack(constraint, boundary[0], boundary[2], jets[1:])
+        limits = tuple(
+            np.asarray(a)
+            for a in (constraint.v_lim, constraint.a_lim, constraint.j_lim)
         )
-        self.offset = sum(a.size for a in limits)
-        self.width = self.offset + 4 + self.control_count * d
-        self.params = np.r_[
-            np.concatenate([np.broadcast_to(a, d) for a in limits]),
-            boundary[::2],
-            jets[1:].ravel(),
-        ]
+        self.acc = tuple(boundary[1::2])
+        if any(not np.all(a > 0) for a in limits) or np.shape(self.acc) != (2,):
+            raise ValueError("expected positive limits and scalar acceleration entries")
+        indices = []
+        offset = 0
+        for a, shape in zip(limits, spec.limit_shapes):
+            indices.append(
+                np.broadcast_to(
+                    np.arange(a.size).reshape(a.shape) + offset, shape
+                ).ravel()
+            )
+            offset += a.size
+        self.indices = np.concatenate(indices)
+        self.offset = offset
+        for kind in self.kinds:
+            width = _WIDTH[kind]
+            indices.append(np.arange(offset, offset + width))
+            offset += width + 1
+        self.columns = np.concatenate(indices)
+        self.control_offset = offset
+        self.width = offset + self.control_count * d
         if not np.isfinite(self.params).all() or not np.isfinite(self.acc).all():
             raise ValueError("nonfinite jerk data")
 
@@ -560,17 +750,16 @@ class Sensitivities:
             raise ValueError("invalid tangent")
         seed = np.zeros((len(self.batch.y), len(g.params)))
         row = seed[self.i]
-        row[: 3 * g.d] = v[g.indices]
-        row[3 * g.d : 3 * g.d + 2] = v[g.offset : g.offset + 4 : 2]
+        row[: len(g.columns)] = v[g.columns]
         direct = 0.0
         if g.basis is not None:
-            dc = v[g.offset + 4 :].reshape(-1, g.d)
+            dc = v[g.control_offset :].reshape(-1, g.d)
             jets = (
                 g.basis[1:] @ dc
                 if g.local is None
                 else np.einsum("rnc,ncd->rnd", g.basis[1:], dc[g.local])
             )
-            row[3 * g.d + 2 :] = jets.ravel()
+            row[len(g.columns) :] = jets.ravel()
             direct = self.sample_basis @ dc
         dy = self.batch.product("jvp", seed)[self.i]
         return np.r_[dy[:-1], direct + self.velocity * dy[-1]]
@@ -586,10 +775,9 @@ class Sensitivities:
     def pull(self, row, w):
         g = self.g
         result = np.zeros(g.width)
-        np.add.at(result, g.indices, row[: 3 * g.d])
-        result[g.offset : g.offset + 4 : 2] = row[3 * g.d : 3 * g.d + 2]
+        np.add.at(result, g.columns, row[: len(g.columns)])
         if g.basis is not None:
-            jets = row[3 * g.d + 2 :].reshape(3, -1, g.d)
+            jets = row[len(g.columns) :].reshape(3, -1, g.d)
             controls = np.outer(self.sample_basis, w[-g.d :])
             if g.local is None:
                 controls += np.einsum("rnc,rnd->cd", g.basis[1:], jets)
@@ -597,7 +785,7 @@ class Sensitivities:
                 np.add.at(
                     controls, g.local, np.einsum("rnc,rnd->ncd", g.basis[1:], jets)
                 )
-            result[g.offset + 4 :] = controls.ravel()
+            result[g.control_offset :] = controls.ravel()
         return result
 
     def vjp(self, w):
@@ -728,6 +916,11 @@ class PathBatch:
     def __init__(self, spec, geometries, framework="numpy", backward=None):
         spec._guard_auto_options()
         backward = _backward(spec.mu, backward)
+        if any(
+            g.kinds != spec.endpoint_kinds or g.layout != spec.velocity_layout
+            for g in geometries
+        ):
+            raise ValueError("incompatible jerk layout")
         if spec.model == "D" and geometries:
             geometries = [_continuous_geometry(g) for g in geometries]
             first = geometries[0]
@@ -866,12 +1059,32 @@ def retime_jerk(
 
     if torque_limits is not None or rnea is not None:
         raise ValueError("jerk retiming does not support torque limits or RNEA")
+    from .toppra.constraint import JointVelocityConstraintVarying
+
+    varying = isinstance(constraint, JerkConstraint) and isinstance(
+        constraint.v_lim, JointVelocityConstraintVarying
+    )
+    if not isinstance(path, (PiecewisePolynomial, DynamicNurbsPath)):
+        if model == "D":
+            raise ValueError("model D requires polynomial geometry")
+        raise TypeError("expected PiecewisePolynomial or DynamicNurbsPath")
+    if varying and (
+        backend != "cpu"
+        or _namespace(path.c if isinstance(path, PiecewisePolynomial) else path.ctrlpts)
+        is not np
+    ):
+        raise ValueError("varying callbacks require a host path")
     if model == "D":
+        if isinstance(constraint, JerkConstraint) and (
+            varying
+            or constraint.velocity_layout == "node"
+            or any(isinstance(v, (tuple, str)) for v in boundary[::2])
+        ):
+            raise ValueError("model D requires fixed speeds and constant limits")
         if (
             backend != "cpu"
             or isinstance(mu, str)
             or not isinstance(constraint, JerkConstraint)
-            or not isinstance(path, (PiecewisePolynomial, DynamicNurbsPath))
         ):
             raise ValueError(
                 "model D requires CPU, fixed positive mu, polynomial geometry and joint limits"
@@ -883,7 +1096,12 @@ def retime_jerk(
         constraint = JerkConstraint(
             *_continuous_value((constraint.v_lim, constraint.a_lim, constraint.j_lim))
         )
+        if getattr(constraint.v_lim, "ndim", 0) >= 2 and (
+            isinstance(path, PiecewisePolynomial) or path.ctrlpts.ndim == 2
+        ):
+            raise ValueError("model D requires constant limits")
         boundary = _continuous_value(boundary)
+        constraint = replace(constraint, velocity_layout="constant")
         gridpoints = _continuous_value(gridpoints)
         fraction = _continuous_value(fraction)
         tensor = _continuous_tensor(
@@ -899,8 +1117,6 @@ def retime_jerk(
         if tensor is not None:
             return tensor
     backward = _backward(mu, backward)
-    if not isinstance(path, (PiecewisePolynomial, DynamicNurbsPath)):
-        raise TypeError("expected PiecewisePolynomial or DynamicNurbsPath")
     if mu == "auto":
         _guard((fraction, gridpoints), static=True)
         if isinstance(path, PiecewisePolynomial):
@@ -913,7 +1129,8 @@ def retime_jerk(
                 _guard(path.weights),
             )
         constraint = JerkConstraint(
-            *_guard((constraint.v_lim, constraint.a_lim, constraint.j_lim))
+            *_guard((constraint.v_lim, constraint.a_lim, constraint.j_lim)),
+            velocity_layout=constraint.velocity_layout,
         )
         boundary = _guard(boundary)
     if (
@@ -932,20 +1149,22 @@ def retime_jerk(
             backend,
             backward,
         )
-    if isinstance(path, PiecewisePolynomial):
-        path = PiecewisePolynomial(np.array(path.x, float), np.array(path.c, float))
-    else:
-        path = DynamicNurbsPath(
-            np.array(path.knots, float),
-            path.degree,
-            np.array(path.ctrlpts, float),
-            None if path.weights is None else np.array(path.weights, float),
-        )
     g = Geometry(path, constraint, gridpoints, boundary)
-    spec = Spec(gridpoints, g.d, stops, model, mu, fraction, backend, c2=g.c2)
+    spec = Spec(
+        gridpoints,
+        g.d,
+        stops,
+        model,
+        mu,
+        fraction,
+        backend,
+        c2=g.c2,
+        endpoint_kinds=g.kinds,
+        velocity_layout=g.layout,
+    )
     framework = "numpy"
     if backend == "cuda":
-        framework = "jax" if spec.auto and find_spec("torch") is None else "torch"
+        framework = "jax" if find_spec("torch") is None else "torch"
     return PathBatch(spec, [g], framework, backward).results[0]
 
 

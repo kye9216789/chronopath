@@ -1,4 +1,6 @@
-use chronopath::jerk::{AUTO_DIAGNOSTICS, AutoSolution, Batch, Inputs, Model, Options, Spec};
+use chronopath::jerk::{
+    AUTO_DIAGNOSTICS, AutoSolution, Batch, Inputs, Layout, Model, Options, Spec,
+};
 use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::PyByteArray};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -154,16 +156,20 @@ fn parse(
     grid: Vec<f64>,
     stops: Vec<usize>,
     settings: (usize, usize, f64, f64, f64),
-    params: PyBuffer<f64>,
+    params: &Bound<'_, PyAny>,
+    flags: u32,
 ) -> PyResult<(Spec, Vec<f64>)> {
     let (d, model, mu, fraction, beta) = settings;
-    let spec = Spec::new(
+    let spec = Spec::with_layout(
         &grid,
         d,
         &stops,
         options(model, mu, fraction, beta).map_err(PyValueError::new_err)?,
+        Layout::from_flags(flags).map_err(|e| PyValueError::new_err(format!("{e:?}")))?,
     )
     .map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+    let params = PyBuffer::<f64>::get(params)
+        .map_err(|_| PyValueError::new_err("expected float64 jerk parameters"))?;
     let p = spec.param_len();
     if !matches!(params.shape(),[b,w] if *b>0 && *w==p) || !params.is_c_contiguous() {
         return Err(PyValueError::new_err(
@@ -172,17 +178,19 @@ fn parse(
     }
     Ok((spec, params.to_vec(py)?))
 }
-#[pyfunction]
+#[pyfunction(signature = (grid, stops, settings, params, c2, acc, flags=0))]
+#[allow(clippy::too_many_arguments)]
 pub fn jerk_prepare(
     py: Python<'_>,
     grid: Vec<f64>,
     stops: Vec<usize>,
     settings: (usize, usize, f64, f64, f64),
-    params: PyBuffer<f64>,
+    params: &Bound<'_, PyAny>,
     c2: bool,
     acc: [f64; 2],
+    flags: u32,
 ) -> PyResult<PreparedJerk> {
-    let (spec, data) = parse(py, grid, stops, settings, params)?;
+    let (spec, data) = parse(py, grid, stops, settings, params, flags)?;
     let (p, y) = (spec.param_len(), spec.output_len());
     let batch = py
         .detach(|| prepare(&spec, &data, c2, acc))
@@ -236,17 +244,19 @@ impl ControlJerk {
 fn no_products() -> PyErr {
     PyValueError::new_err("auto is inference only; choose a positive fixed mu for derivatives")
 }
-#[pyfunction]
+#[pyfunction(signature = (grid, stops, settings, params, c2, acc, flags=0))]
+#[allow(clippy::too_many_arguments)]
 pub fn jerk_prepare_auto(
     py: Python<'_>,
     grid: Vec<f64>,
     stops: Vec<usize>,
     settings: (usize, usize, f64, f64, f64),
-    params: PyBuffer<f64>,
+    params: &Bound<'_, PyAny>,
     c2: bool,
     acc: [f64; 2],
+    flags: u32,
 ) -> PyResult<ControlJerk> {
-    let (spec, data) = parse(py, grid, stops, settings, params)?;
+    let (spec, data) = parse(py, grid, stops, settings, params, flags)?;
     let lanes = py
         .detach(|| prepare_auto(&spec, &data, c2, acc))
         .map_err(PyValueError::new_err)?;
