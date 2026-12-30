@@ -1,0 +1,269 @@
+from importlib.util import find_spec
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+
+from chronopath import jerk, retime_jerk
+from chronopath.nurbs import DynamicNurbsPath
+from chronopath.paths import PolynomialPath, PiecewisePolynomial
+from _jerk_oracle import (
+    Path,
+    Poly,
+    bezier,
+    cubic_spline,
+    s_curve,
+    verify_continuous_jerk,
+)
+
+GRID = np.linspace(0, 1, 13)
+KNOTS = np.repeat([0.0, 1.0], 4)
+CONTROLS = np.array([[0.0, 0.0], [1 / 3, 0.22], [2 / 3, 0.51], [1.0, 1.0]])
+LIMITS = jerk.JerkConstraint(2.0, 3.0, 20.0)
+LINE = PolynomialPath([0, 1])
+
+
+def run(path=LINE, limits=LIMITS, **kwargs):
+    return retime_jerk(path, limits, gridpoints=GRID, model="D", **kwargs)
+
+
+def curve(c=CONTROLS, k=KNOTS):
+    return DynamicNurbsPath(k, 3, c)
+
+
+def values(r):
+    return np.r_[r.duration, r.x, r.u, r.j.ravel(), r.sample]
+
+
+@pytest.mark.parametrize(
+    "limits", [(3.0, 5.0, 4.0), (2.0, 1.0, 4.0), (0.5, 1.0, 4.0), (0.25, 3.0, 4.0)]
+)
+def test_line(limits):
+    r = run(LINE, jerk.JerkConstraint(*limits))
+    optimum = s_curve(*limits)[0].knots_t[-1]
+    assert r.feasible and optimum - 1e-6 <= r.duration <= 1.4 * optimum
+    assert r.x.shape == r.u.shape == (14,) and r.j.shape == (14, 1)
+    assert len(r.traj.sides) == 15
+    verify_continuous_jerk(Path((0, 1), ((Poly([0, 1]),),)), r.traj, *limits, tol=1e-9)
+    assert_allclose(r.traj(0.37 * r.duration), r.sample[0], atol=1e-12)
+    assert_allclose(r.traj([0, r.duration]), [0, 1], atol=1e-12)
+
+
+def test_control_products():
+    r = run(curve())
+    c = (
+        np.array([[1, 0, 0, 0], [-3, 3, 0, 0], [3, -6, 3, 0], [-1, 3, -3, 1]])
+        @ CONTROLS
+    )
+    p = run(PiecewisePolynomial([0, 1], c[::-1, None, :]))
+    assert_allclose(values(r), values(p), atol=1e-9)
+    direction = np.arange(8).reshape(4, 2) / 8
+    v = np.r_[np.zeros(7), direction.ravel()]
+    w = np.linspace(-0.7, 0.2, len(values(r)))
+    push = r.sensitivities.jvp(v)
+    pull = r.sensitivities.vjp(w)
+    for h in (1e-5, 2e-6):
+        fd = (
+            values(run(curve(CONTROLS + h * direction)))
+            - values(run(curve(CONTROLS - h * direction)))
+        ) / (2 * h)
+        assert_allclose(push, fd, rtol=2e-5, atol=2e-6)
+        assert_allclose(pull @ v, w @ fd, rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize("breaks", [(0.0, 0.31, 0.64, 1.0), (0.0, 0.25, 0.5, 1.0)])
+def test_robot_spline(breaks):
+    k = np.r_[np.zeros(3), breaks, np.ones(3)]
+    g = np.array([k[i + 1 : i + 4].mean() for i in range(6)])
+    c = np.stack(
+        [g, *[(0.3 + 0.08 * j) * g + 0.025 * np.sin((j + 1) * g) for j in range(6)]],
+        axis=1,
+    )
+    r = run(curve(c, k), jerk.JerkConstraint(np.full(7, 2.0), 3.0, 20.0))
+    assert r.feasible and r.j.shape == (14, 7)
+    verify_continuous_jerk(cubic_spline(breaks, c), r.traj, 2.0, 3.0, 20.0, tol=1e-9)
+    assert_allclose(r.sample, curve(c, k)(r.traj(0.37 * r.duration)), atol=1e-11)
+
+
+def test_descent():
+    c = CONTROLS.copy()
+    times = []
+    for _ in range(7):
+        r = run(curve(c))
+        verify_continuous_jerk(bezier(c), r.traj, 2.0, 3.0, 20.0, tol=1e-9)
+        times.append(r.duration)
+        w = np.zeros_like(values(r))
+        w[0] = 1.0
+        c[1:-1] -= 0.025 * r.sensitivities.vjp(w)[7:].reshape(c.shape)[1:-1]
+    assert np.all(np.diff(times) < 0)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"mu": "auto"},
+        {"mu": 0},
+        {"torque_limits": (1.0,)},
+        {"rnea": object()},
+        *({"backend": b} for b in ("cuda", "cuda32", "cuda64", "metal")),
+    ],
+)
+def test_options(options):
+    with pytest.raises(ValueError):
+        run(**options)
+
+
+def test_paths():
+    for path in (
+        object(),
+        PolynomialPath([0, 1, 0, 0, 1]),
+        DynamicNurbsPath(KNOTS, 3, CONTROLS, np.arange(1.0, 5.0)),
+        curve(CONTROLS.astype("f"), KNOTS.astype("f")),
+    ):
+        with pytest.raises(ValueError):
+            run(path)
+    assert run(stops=(6,)).status is jerk.Status.Unresolved
+    assert run(backward=False).sensitivities is None
+
+
+def test_reduction():
+    def lane(v):
+        return jerk.Geometry(curve(), LIMITS, GRID, (v, 0, 0, 0))
+
+    spec = jerk.Spec(GRID, 2, model="D")
+    for v in (0.0, 3.0):
+        batch = jerk.PathBatch(spec, [lane(v), lane(3.0)])
+        assert not batch.results[1].feasible
+        expected = np.zeros(15)
+        weights = np.ones((2, 59))
+        if v == 0:
+            expected = batch.results[0].sensitivities.vjp(weights[0])
+        for weight in (np.nan, 17.0):
+            weights[1] = weight
+            result = batch.reduce(weights)
+            assert result.shape == (15,)
+            assert_allclose(result, expected)
+
+
+def expected_products():
+    r = run(curve())
+    w = np.zeros_like(values(r))
+    w[0] = 1
+    w[-2:] = 1
+    return w @ values(r), r.sensitivities.vjp(w)[7:].reshape(4, 2)
+
+
+if find_spec("torch"):
+
+    def test_torch():
+        import torch
+        from torch.autograd import forward_ad as ad
+
+        t = torch.tensor(CONTROLS, requires_grad=True)
+
+        def fn(c):
+            r = run(curve(c, torch.tensor(KNOTS, dtype=c.dtype, device=c.device)))
+            return r.duration + r.sample.sum()
+
+        value, grad = expected_products()
+        assert_allclose(torch.autograd.grad(fn(t), t)[0], grad, atol=1e-9)
+        assert_allclose(torch.vmap(fn)(torch.stack([t, t])).detach(), [value, value])
+        with ad.dual_level():
+            dual = ad.make_dual(t, torch.ones_like(t))
+            push = ad.unpack_dual(fn(dual)).tangent
+        assert_allclose(push.detach(), grad.sum(), atol=1e-9)
+        with pytest.raises(NotImplementedError):
+            torch.autograd.grad(push, t)
+        with pytest.raises(NotImplementedError):
+            torch.autograd.grad(fn(t), t, create_graph=True)
+        with pytest.raises(ValueError):
+            fn(t.float())
+        if torch.cuda.is_available():
+            with pytest.raises(ValueError):
+                fn(t.cuda())
+
+
+if find_spec("jax"):
+
+    def test_jax():
+        import jax
+        import jax.numpy as jnp
+
+        def fn(c):
+            r = run(curve(c, jnp.asarray(KNOTS, dtype=c.dtype)))
+            return r.duration + r.sample.sum()
+
+        with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64():
+            t = jnp.asarray(CONTROLS)
+            value, grad = expected_products()
+            assert_allclose(jax.jit(jax.grad(fn))(t), grad, atol=1e-9)
+            assert_allclose(jax.jit(jax.vmap(fn))(jnp.stack([t, t])), [value, value])
+            assert_allclose(
+                jax.jit(lambda x: jax.jvp(fn, (x,), (jnp.ones_like(x),))[1])(t),
+                grad.sum(),
+                atol=1e-9,
+            )
+            with pytest.raises(NotImplementedError):
+                jax.grad(lambda x: jax.jvp(fn, (x,), (jnp.ones_like(x),))[1])(t)
+            with pytest.raises(NotImplementedError):
+                jax.jacfwd(jax.grad(fn))(t)
+            with pytest.raises(ValueError):
+                fn(t.astype(jnp.float32))
+            if jax.devices()[0].platform == "gpu":
+                with pytest.raises(ValueError):
+                    fn(jax.device_put(t, jax.devices()[0]))
+        with jax.enable_x64(False), pytest.raises(ValueError):
+            fn(jnp.asarray(CONTROLS))
+
+
+def test_native_batch_products():
+    spec = jerk.Spec(GRID, 2, model="D")
+    lanes = [jerk.Geometry(curve(), LIMITS, GRID, (v, 0, 0, 0)) for v in (0.0, 3.0)]
+    batch = jerk.PathBatch(spec, lanes).batch
+    w = np.ones_like(batch.y)
+    w[1] = np.nan
+    pull = batch.product("vjp", w)
+    assert np.all(pull[1] == 0.0)
+    assert_allclose(batch.product("batch_reduce", w)[0], pull[0])
+    v = np.ones_like(pull)
+    v[1] = np.nan
+    assert np.all(batch.product("jvp", v)[1] == 0.0)
+
+
+def failed_pair(c, k, v):
+    result = run(curve(c, k), boundary=(v, 0.0, 0.0, 0.0))
+    return result.duration + result.sample.sum(-1)
+
+
+if find_spec("torch"):
+
+    def test_torch_nan_cotangent():
+        import torch
+
+        c = torch.tensor(np.stack([CONTROLS] * 2), requires_grad=True)
+        y = failed_pair(c, torch.tensor(KNOTS), torch.tensor([0.0, 3.0], dtype=c.dtype))
+        pull = torch.autograd.grad(
+            y, c, torch.tensor([1.0, float("nan")], dtype=c.dtype)
+        )[0]
+        assert y[0] > 0 and y[1] == 0 and torch.all(pull[1] == 0)
+        assert_allclose(pull[0], expected_products()[1], atol=1e-9)
+
+
+if find_spec("jax"):
+
+    def test_jax_nan_cotangent():
+        import jax
+        import jax.numpy as jnp
+
+        with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64():
+
+            def fn(c):
+                return failed_pair(c, jnp.asarray(KNOTS), jnp.asarray([0.0, 3.0]))
+
+            c = jnp.stack([CONTROLS] * 2)
+            ir = jax.jit(fn).lower(c).as_text()
+            assert "chronopath_jerk_cpu_v1" in ir and "callback" not in ir.lower()
+            y, back = jax.vjp(fn, c)
+            pull = back(jnp.array([1.0, jnp.nan]))[0]
+            assert y[0] > 0 and y[1] == 0 and jnp.all(pull[1] == 0)
+            assert_allclose(pull[0], expected_products()[1], atol=1e-9)

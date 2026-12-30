@@ -456,6 +456,28 @@ d_duration = result.sensitivities.jvp(np.array([0., 0., 1., 0., 0., 0., 0.]))[0]
 print(result.duration, result.sample, d_duration)
 ```
 
+For continuous-time retiming use `cp.retime_jerk(line, limits, gridpoints=np.linspace(0, 1, 13), model="D")`.
+This CPU FP64 solver optimizes a C² quintic Hermite clock with free span
+durations. It verifies motion between nodes with outward-rounded FP64
+Bernstein bounds. A feasible result certifies the limits for the supplied
+polynomial geometry. Global time optimality is not guaranteed.
+
+Use a C² polynomial or piecewise polynomial of degree 1–3, including cubic
+splines with fixed knots and unit weights. Supply an odd uniform grid on
+[0, 1], no internal stops and a fixed positive `mu`. Unsupported grids and
+stops return `Unresolved`. Torque constraints and GPU execution are unsupported.
+Resident CUDA support is planned.
+
+On success, `result.traj(t, order=0)` evaluates the path coordinate in seconds.
+The clock knots, local coefficients and selected sides are metadata. The
+differentiable outputs are duration, squared speed `x`, acceleration `u`,
+joint jerk `j` and the joint position `sample`. The state arrays sample both
+half-times inclusively, so the midpoint appears twice. At knots the products
+use the selected side. PyTorch and JAX (x64 enabled) support first-order
+products only. Host products use the original limit shapes, four boundary
+entries and flattened spline controls. Keep fixed rest boundaries constant
+when perturbing the inputs.
+
 For tuning-free sampled control, pass `mu="auto"` to `cp.retime_jerk` or
 `cp.jerk.Spec` with model `"A"`, `"B"` or `"C->B"`. Packed arrays and
 tensor inputs require float64 (enable JAX x64). Host geometry is widened
@@ -472,7 +494,7 @@ The gap ratio estimates a sampled duration bound only for A. For B and
 C→B it measures complementarity. Sampled feasibility gives no continuous
 S-curve guarantee.
 
-Limits may be scalars or per-joint vectors. The boundary is
+For sampled models, limits may be scalars or per-joint vectors. The boundary is
 `(v0, a0, v1, a1)`. Zero acceleration entries are placeholders. Nonzero
 accelerations, adjacent fixed nodes and paths without established C² joins
 return `Unresolved`. Stops are sorted interior node indices. At a knot the

@@ -8,7 +8,11 @@ qualify_only=false
 regressions=false
 strict_cuda=false
 jerk_only=false
-if [[ ${1:-} == --jerk-check ]]; then
+cpu_wheel_dir=
+if [[ $# == 1 && -d $1 ]]; then
+    cpu_wheel_dir=$(cd "$1" && pwd)
+    set --
+elif [[ ${1:-} == --jerk-check ]]; then
     [[ $# == 3 ]] || { echo "Expected --jerk-check PYTHON BACKEND" >&2; exit 2; }
     jerk_only=true
     interpreter=$2
@@ -157,8 +161,12 @@ for module in modules:
     if module.name == "test_jerk_contract.py":
         import hashlib
         digest = hashlib.sha256(("\n".join(sorted(names))+"\n").encode()).hexdigest()
-        assert len(names) == 216 and sum("Native" in n for n in names) == 44
-        assert digest == "fef38b60ad221460cbd5947086490b69e45e45dc673704bdffb854259fdf575c", digest
+        if os.environ.get("CP_JERK_BACKEND", "cpu") in ("torch-cuda", "jax-cuda"):
+            assert len(names) == 216 and sum("Native" in n for n in names) == 44
+            assert digest == "fef38b60ad221460cbd5947086490b69e45e45dc673704bdffb854259fdf575c", digest
+        else:
+            assert len(names) == 245 and sum("Native" in n for n in names) == 73
+            assert digest == "447f1aa365d7e4f70dcc1a73312a68955ccaa6583b6ec8f77c744ed8127ef475", digest
     if module.name == "test_jerk_torch.py" and framework == "torch":
         assert "test_graph_replay" in names
     if module.name == "test_jerk_jax.py":
@@ -172,7 +180,7 @@ PY
 jerk_tests=("$root"/bindings/tests/test_jerk_{contract,native}.py)
 jerk_check() {
     local python=$1 backend=$2
-    local suites=("${jerk_tests[@]}")
+    local suites=("${jerk_tests[@]}" "$root/bindings/tests/test_jerk_continuous.py")
     case "$backend" in
         cpu) ;;
         torch-cpu|jax-cpu) suites+=("$root/bindings/tests/test_jerk_${backend%-cpu}.py") ;;
@@ -369,11 +377,19 @@ for backend in cpu "$accelerator"; do
     set --
     if [[ $backend != cpu ]]; then set -- --features "$backend"; fi
     cargo clippy --locked "$@" -- -D warnings
-    "$d/build/bin/maturin" build -r --locked "$@" -i "$d/build/bin/python" -o "$d/$backend"
+    if [[ $backend == cpu && -n $cpu_wheel_dir ]]; then
+        mkdir "$d/cpu"
+        cp "$(single_wheel "$cpu_wheel_dir")" "$d/cpu/"
+    else
+        "$d/build/bin/maturin" build -r --locked "$@" -i "$d/build/bin/python" -o "$d/$backend"
+    fi
 done
 cd "$d"
 for backend in cpu "$accelerator"; do
     qualify "$d/build/bin/python" "$d/$backend" "$d/compat"
+    if [[ -n $cpu_wheel_dir ]]; then
+        jerk_check "$d/$backend-dropin/bin/python" cpu
+    fi
 done
 check_install cpu minimal "" numpy==1.26.4
 if [[ $accelerator == metal ]]; then

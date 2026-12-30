@@ -82,6 +82,9 @@ static BATCHES: Mutex<VecDeque<Cached>> = Mutex::new(VecDeque::new());
 
 pub(super) fn execute(f: &FramePrefix, cuda: bool) -> Result<Ptr, String> {
     let attr = f.attribute::<f64>(0, b"config", F64, 1)?;
+    if !cuda && attr.first() == Some(&-1.) {
+        return continuous(f, attr);
+    }
     let &[mode, n, d, model, mu, fraction, beta, ref extra @ ..] = attr else {
         return Err("invalid jerk config".into());
     };
@@ -375,4 +378,114 @@ pub fn jerk_cuda_launch(
         .getattr("cuda_stream")?
         .extract::<usize>()?;
     launch(&layout, &ptrs, stream as _, ordinal).map_err(PyValueError::new_err)
+}
+fn continuous(f: &FramePrefix, attr: &[f64]) -> Result<Ptr, String> {
+    use crate::jerk_continuous::{metadata, spec};
+    use chronopath::jerk::Status;
+    let &[-1., 1., mode, k, backward, ref config @ ..] = attr else {
+        return Err("invalid continuous version".into());
+    };
+    if !matches!(mode, 0. | 1. | 2.)
+        || !matches!(backward, 0. | 1.)
+        || k.fract() != 0.
+        || !(2. ..=16777216.).contains(&k)
+        || config.len() < 5
+    {
+        return Err("invalid continuous settings".into());
+    }
+    let k = k as usize;
+    let (n, d) = (config[0], config[1]);
+    if [n, d]
+        .iter()
+        .any(|x| x.fract() != 0. || !(1. ..=16777216.).contains(x))
+        || n < 3.
+    {
+        return Err("invalid continuous dimensions".into());
+    }
+    let (n, d) = (n as usize, d as usize);
+    let (_, dims) = f.buffer(&f.args, 0, F64)?;
+    let &[b, _] = dims else {
+        return Err("expected continuous matrix".into());
+    };
+    if !(1..=65536).contains(&b) {
+        return Err("invalid batch".into());
+    }
+    let b = b as usize;
+    let m = 2 * (n / 2 + 1);
+    let p = 3 * d + 4 + 4 * d * (k - 1) + k;
+    let y = 1 + (2 + d) * m + d;
+    let diag = 16 + n + 6 * (n - 1) + m + 1;
+    let product = mode != 0.;
+    let w = if mode == 2. { p } else { y };
+    let seed = if mode == 2. { y } else { p };
+    let mut shapes = vec![(F64, b, seed)];
+    if product {
+        shapes.extend([(F64, b, p), (I32, b, 1)])
+    }
+    let args = shapes.len();
+    shapes.push((F64, b, w));
+    if !product {
+        shapes.push((F64, b, p))
+    }
+    shapes.extend([(I32, b, 1), (F64, b, if product { 1 } else { diag })]);
+    if f.args.len != args as i64 || f.rets.len != (shapes.len() - args) as i64 {
+        return Err("invalid continuous arity".into());
+    }
+    let mut a = Vec::new();
+    for (i, &(ty, r, c)) in shapes.iter().enumerate() {
+        let (buf, dims) = if i < args {
+            f.buffer(&f.args, i, ty)?
+        } else {
+            f.buffer(&f.rets, i - args, ty)?
+        };
+        if dims != [r as i64, c as i64] {
+            return Err("invalid continuous shape".into());
+        }
+        a.push(buf.data as usize);
+    }
+    validate(&a, &shapes)?;
+    for (&ptr, &(ty, r, c)) in a[args..].iter().zip(&shapes[args..]) {
+        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, r * c * if ty == F64 { 8 } else { 4 }) }
+    }
+    let params = f.slice(a[usize::from(product)] as *const f64, b * p)?;
+    let write = |slot: usize, i: usize, data: &[f64]| {
+        let width = shapes[slot].2;
+        assert!(data.len() <= width);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                (a[slot] as *mut f64).add(i * width),
+                data.len(),
+            )
+        }
+    };
+    for (i, row) in params.chunks_exact(p).enumerate() {
+        if product && unsafe { *(a[2] as *const i32).add(i) } != 0 {
+            continue;
+        }
+        let (x, breaks) = row.split_at(p - k);
+        let s = spec(config, breaks)?;
+        let lane = s.prepare(x, backward == 1.).map_err(|e| format!("{e:?}"))?;
+        if product {
+            if lane.status() != Status::Ok {
+                return Err("inconsistent continuous state".into());
+            }
+            let v = f.slice(unsafe { (a[0] as *const f64).add(i * seed) }, seed)?;
+            let out = if mode == 1. {
+                lane.jvp(&v[..p - k])
+            } else {
+                lane.vjp(v)
+            }
+            .map_err(|e| format!("{e:?}"))?;
+            write(3, i, &out);
+        } else {
+            unsafe { (a[3] as *mut i32).add(i).write(lane.status() as i32) }
+            if lane.status() == Status::Ok {
+                write(1, i, lane.output());
+                write(2, i, row);
+                write(4, i, &metadata(&lane, backward == 1.));
+            }
+        }
+    }
+    Ok(null_mut())
 }

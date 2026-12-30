@@ -96,7 +96,9 @@ def _launch(spec, mode, seed, *saved):
 def _product(ctx, seed, mode):
     if ctx.spec.auto:
         raise ValueError(_NO_AD)
-    if (torch.is_grad_enabled() and mode == 2) or (mode == 1 and seed.requires_grad):
+    if (torch.is_grad_enabled() and mode == 2) or (
+        mode == 1 and seed.requires_grad and ctx.spec.model != "D"
+    ):
         raise NotImplementedError("jerk supports first-order differentiation only")
     if ctx.spec.backend == "cuda":
         return _launch(ctx.spec, mode, seed, *ctx.saved_tensors[-2:])
