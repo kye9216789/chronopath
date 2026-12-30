@@ -542,9 +542,15 @@ struct Work : Path {
             }
         return true;
     }
-    D __noinline__ bool ranges() {
-        bool empty = false;
+    D __noinline__ int ranges() {
+        int first = n, status = Ok;
         EACH(i, n) {
+            bool narrow = false;
+            if (end(i) && !fixed[i]) {
+                double lo = lo_speed(i), hi = hi_speed(i);
+                narrow = !square_ok(lo) || (boxed(i) && (!square_ok(hi) ||
+                         nextafter(lo, INF) >= hi || nextafter(sq(lo), INF) >= sq(hi)));
+            }
             double lo = fixed[i] ? x[i] : sq(lo_speed(i));
             double hi = fixed[i] ? upper(x[i]) : upper(sq(hi_speed(i)));
             if (!fixed[i])
@@ -555,16 +561,23 @@ struct Work : Path {
                 }
             step[i] = fmax(0., lower(lo));
             trial[i] = hi;
-            empty |= step[i] > hi;
+            if (first == n && (narrow || step[i] > hi)) {
+                first = i;
+                status = narrow ? Accuracy : Infeasible;
+            }
+        }
+        if (any(first < n)) {
+            int node = (int)low(first);
+            return __shfl_sync(~0u, status, node % 32);
         }
         __syncwarp();
         int ok = threadIdx.x ? 0 : intervals();
         __syncwarp();
-        return root(ok) && !any(empty);
+        return root(ok) ? Ok : Infeasible;
     }
     D bool square_ok(double a) const { return isfinite(a * a) && (!a || a * a > 0); }
     D __noinline__ int check(double *z, bool automatic) {
-        bool bad = false, adjacent = false, equal = false, infeasible = false, overflow = false,
+        bool bad = false, adjacent = false, equal = false, overflow = false,
              missing = false, tie = false;
         EACH(i, P()) {
             bad |= !isfinite(p[i]) || (i < boundary(0) && p[i] <= 0);
@@ -582,39 +595,37 @@ struct Work : Path {
             return Unresolved;
         if (any(overflow))
             return Accuracy;
+        for (int i = 0; i < n; i += n - 1) {
+            if (!pin(i))
+                continue;
+            double speed = p[boundary(i)];
+            if (speed < 0)
+                return Infeasible;
+            if (!square_ok(speed))
+                return Accuracy;
+            bool infeasible = false;
+            EACH(j, d) {
+                double value = fabs(p[q(i, j)]) * speed;
+                infeasible |= value > p[velocity(i, j)];
+                equal |= value == p[velocity(i, j)];
+            }
+            if (any(infeasible))
+                return Infeasible;
+        }
+        if (any(equal))
+            return Unresolved;
         EACH(i, n) {
-            double speed = pin(i) ? p[boundary(i)] : 0;
-            z[i] = sq(speed);
-            overflow |= !square_ok(speed);
-            infeasible |= speed < 0;
-            if (pin(i))
-                for (int j = 0; j < d; j++) {
-                    double value = fabs(p[q(i, j)]) * speed;
-                    infeasible |= value > p[velocity(i, j)];
-                    equal |= value == p[velocity(i, j)];
-                }
+            z[i] = pin(i) ? sq(p[boundary(i)]) : 0;
             if (model == 0 && center(i)) {
                 auto a = cap(i);
                 missing |= !isfinite(a.alpha) || a.alpha == 0;
                 tie |= a.tie;
             }
         }
-        if (any(overflow))
-            return Accuracy;
-        if (any(infeasible))
-            return Infeasible;
-        if (any(equal))
-            return Unresolved;
-        EACH(i, n) if (end(i) && !fixed[i]) {
-            double lo = lo_speed(i), hi = hi_speed(i);
-            overflow |= !square_ok(lo) || (boxed(i) && (!square_ok(hi) ||
-                        nextafter(lo, INF) >= hi || nextafter(sq(lo), INF) >= sq(hi)));
-        }
-        if (any(overflow))
-            return Accuracy;
         __syncwarp();
-        if (!ranges())
-            return Infeasible;
+        int status = ranges();
+        if (status != Ok)
+            return status;
         if (automatic && !model && !both_pinned()) {
             EACH(i, n) missing |= !fixed[i] && !isfinite(trial[i]);
         }
@@ -1034,7 +1045,7 @@ struct Work : Path {
         if (!centered(sum(slope)))
             return 2;
         __syncwarp();
-        if (!model && !both_pinned() && !ranges())
+        if (!model && !both_pinned() && ranges() != Ok)
             return 3;
         double gap = mu * terms();
         if (!model && !threadIdx.x)

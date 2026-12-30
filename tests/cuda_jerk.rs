@@ -1295,6 +1295,70 @@ fn bounds_auto_screens() {
 }
 
 #[test]
+fn bounds_status_priority() {
+    use EndpointKind::*;
+    use Status::{Infeasible, InsufficientAccuracy, Unresolved};
+    let s = [0., 0.5, 1.];
+    let o = Options::default();
+    let thin = f64::from_bits(1f64.to_bits() + 1);
+    for (d, velocity) in [(1, VelocityLayout::Constant), (2, VelocityLayout::Node)] {
+        let check = |endpoints, cases: &[(&[f64], Status)]| {
+            let layout = Layout {
+                endpoints,
+                velocity,
+            };
+            let spec = Spec::with_layout(&s, d, &[], o, layout).unwrap();
+            let pack = layout.packing(s.len(), d).unwrap();
+            let mut batch = Vec::new();
+            let mut expected = Vec::new();
+            for &(ends, status) in cases {
+                let mut p = vec![1.6; pack.acceleration(0)];
+                p.extend(vec![5.; d]);
+                p.extend(vec![40.; d]);
+                p.extend(ends);
+                p.extend(vec![1.; s.len() * d]);
+                p.extend(vec![0.; 2 * s.len() * d]);
+                let input = Inputs::new(&p, true);
+                assert_eq!(
+                    spec.solve(input).unwrap().result().status,
+                    status,
+                    "{ends:?}"
+                );
+                assert_eq!(spec.solve_auto(input).unwrap().status, status, "{ends:?}");
+                batch.extend(p);
+                expected.push(status as i32);
+            }
+            let mut run = Run::with_layout(&s, d, &[], o, &batch, layout);
+            assert_eq!(run.status(), expected, "fixed {layout:?}");
+            run.auto();
+            assert_eq!(run.status(), expected, "auto {layout:?}");
+        };
+        check(
+            [Fixed, Free],
+            &[
+                (&[-1e-200], Infeasible),
+                (&[0.4], Status::Ok),
+                (&[-1e200], Infeasible),
+                (&[-0.01], Infeasible),
+                (&[1e200], InsufficientAccuracy),
+            ],
+        );
+        check(
+            [Box, Box],
+            &[
+                (&[1.9, 2., 1., thin], Infeasible),
+                (&[1.9, 2., 1., 1.1], Infeasible),
+                (&[1., thin, 1.9, 2.], InsufficientAccuracy),
+                (&[1.6, 1.6, 2., 2.], Infeasible),
+                (&[1.6, 1.6, 1., thin], Unresolved),
+                (&[2., 2., 1e200, 1e200], Infeasible),
+                (&[1e200, 1e200, 2., 2.], InsufficientAccuracy),
+            ],
+        );
+    }
+}
+
+#[test]
 fn bounds_graph_and_batch() {
     use EndpointKind::*;
     let layout = Layout {
