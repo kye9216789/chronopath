@@ -114,7 +114,7 @@ impl Point<'_> {
         let mut winner = 0;
         let mut tie = false;
         for j in 0..self.s.d {
-            let ratio = self.p[self.s.jet(i, j)[0]].abs() / self.p[j];
+            let ratio = self.p[self.s.jet(i, j)[0]].abs() / self.p[self.s.pack.velocity(i, j)];
             if ratio > peak {
                 peak = ratio;
                 winner = j;
@@ -130,11 +130,16 @@ impl Point<'_> {
         for i in 0..s.n() {
             let t = x[i];
             if s.free[i].is_some() {
-                visit(Slack::affine(i, t, [1., 0., 0.], 1.));
+                let [lo, hi] = s.bounds(p, i).map(|v| v * v);
+                let scale = if hi.is_finite() { hi - lo } else { lo.max(1.) };
+                visit(Slack::affine(i, t - lo, [1., 0., 0.], scale));
+                if hi.is_finite() {
+                    visit(Slack::affine(i, hi - t, [-1., 0., 0.], scale));
+                }
             }
             for j in 0..s.d {
                 let q = p[s.jet(i, j)[0]];
-                let bound = p[j] * p[j];
+                let bound = p[s.pack.velocity(i, j)].powi(2);
                 visit(Slack::affine(i, bound - q * q * t, [-q * q, 0., 0.], bound));
             }
             if i + 1 < s.n() {
@@ -143,7 +148,7 @@ impl Point<'_> {
                 for k in [i, i + 1] {
                     for j in 0..s.d {
                         let [q, r, _] = s.jet(k, j).map(|a| p[a]);
-                        let bound = p[s.d + j];
+                        let bound = p[s.pack.acceleration(j)];
                         let a = q * u + r * x[k];
                         let mut coeff = [-q / h, q / h, 0.];
                         coeff[k - i] += r;
@@ -158,7 +163,7 @@ impl Point<'_> {
                     }
                 }
             }
-            if s.free[i].is_none() {
+            if !s.center(i) {
                 continue;
             }
             let st = Stencil::new(s, i);
@@ -173,7 +178,7 @@ impl Point<'_> {
                 let jet = s.jet(i, j).map(|a| p[a]);
                 let a = dot(jet, basis);
                 let l = st.coefficients(jet);
-                let limit = p[2 * s.d + j];
+                let limit = p[s.pack.jerk(j)];
                 if matches!(stage, Stage::Exact) {
                     visit(Slack {
                         start: i - 1,
@@ -183,7 +188,11 @@ impl Point<'_> {
                         paired: Some((a, l)),
                     });
                 } else {
-                    let bound = limit * alpha * (3. - t * alpha * alpha) * 0.5;
+                    let bound = if matches!(stage, Stage::Restore(_)) && !s.fixed_ends() {
+                        limit / t.sqrt()
+                    } else {
+                        limit * alpha * (3. - t * alpha * alpha) * 0.5
+                    };
                     for sign in [-1., 1.] {
                         visit(Slack::affine(
                             i - 1,

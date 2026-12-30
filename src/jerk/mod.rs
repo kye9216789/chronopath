@@ -73,6 +73,9 @@ pub struct Prepared {
     factor: Option<Factor>,
 }
 impl Prepared {
+    pub fn resolved_indices(&self) -> &[Option<usize>] {
+        self.spec.free_indices()
+    }
     pub fn result(&self) -> &Solution {
         &self.result
     }
