@@ -456,6 +456,22 @@ d_duration = result.sensitivities.jvp(np.array([0., 0., 1., 0., 0., 0., 0.]))[0]
 print(result.duration, result.sample, d_duration)
 ```
 
+For tuning-free sampled control, pass `mu="auto"` to `cp.retime_jerk` or
+`cp.jerk.Spec` with model `"A"`, `"B"` or `"C->B"`. Packed arrays and
+tensor inputs require float64 (enable JAX x64). Host geometry is widened
+to float64. Auto selects a positive barrier per path and rejects AD and
+`backward=True`. For training, choose a positive fixed `mu` (default 0.01).
+
+A feasible auto result may retain the last safe iterate before convergence.
+Check `result.diagnostics["converged"]`. Tensor diagnostics append
+`mu_final`, `continuation_steps`, `attempts`, `gap_ratio`, `last_rel_dt`,
+`min_physical_margin`, `converged` and `stop_code` at indices 16–23.
+Stop codes 0–7 mean target reached, conditioning, Newton failure, replay
+failure, duration regression, barrier floor, attempt limit or no checkpoint.
+The gap ratio estimates a sampled duration bound only for A. For B and
+C→B it measures complementarity. Sampled feasibility gives no continuous
+S-curve guarantee.
+
 Limits may be scalars or per-joint vectors. The boundary is
 `(v0, a0, v1, a1)`. Zero acceleration entries are placeholders. Nonzero
 accelerations, adjacent fixed nodes and paths without established C² joins
