@@ -224,6 +224,12 @@ fn optimize(s: &Spec, x: &[f64], diag: &mut Diagnostics) -> Result<Vec<f64>, Sta
         let mut sys = System::evaluate(s, x, &z, mu, false).ok_or(Status::InsufficientAccuracy)?;
         'stage: for iter in 0..=120 {
             let residual = sys.residual();
+            let record = |diag: &mut Diagnostics| {
+                diag.residual = norm(&sys.g);
+                diag.scaled_residual = residual;
+                diag.objective = sys.value;
+                diag.min_slack = sys.slack;
+            };
             let mut accepted = None;
             for shift in [0., 1e-6, 1e-4, 0.01, 0.1, 1., 10., 100., 1e4] {
                 let Some(f) = sys.h.factor(shift, None) else {
@@ -234,11 +240,14 @@ fn optimize(s: &Spec, x: &[f64], diag: &mut Diagnostics) -> Result<Vec<f64>, Sta
                         .refined(&sys.h, &sys.g)
                         .ok_or(Status::InsufficientAccuracy)?;
                     diag.linear_residual = error;
-                    if norm(&y) < 2e-13 && residual < 1e-9 {
-                        diag.residual = norm(&sys.g);
-                        diag.scaled_residual = residual;
-                        diag.objective = sys.value;
-                        diag.min_slack = sys.slack;
+                    let scale = 1. + norm(&z);
+                    let converged = if mu > s.mu {
+                        residual < 1e-7 && norm(&y) < 1e-8 * scale
+                    } else {
+                        residual < 1e-9 && norm(&y) < 2e-13 * scale
+                    };
+                    if converged {
+                        record(diag);
                         break 'stage;
                     }
                     y
@@ -261,6 +270,16 @@ fn optimize(s: &Spec, x: &[f64], diag: &mut Diagnostics) -> Result<Vec<f64>, Sta
                         let gain = scale * decrease;
                         let floor =
                             64. * f64::EPSILON * (1. + sys.value.abs()) * s.spans.len() as f64;
+                        if gain <= floor
+                            && shift == 0.
+                            && mu == s.mu
+                            && residual < 1e-9
+                            && norm(&step) <= 1e-11 * (1. + norm(&z))
+                            && next.residual() >= residual
+                        {
+                            record(diag);
+                            break 'stage;
+                        }
                         if (gain > floor && next.value <= sys.value - 1e-4 * gain)
                             || (gain <= floor
                                 && next.value <= sys.value + floor

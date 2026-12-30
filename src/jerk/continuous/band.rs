@@ -111,17 +111,29 @@ impl Band {
         })
     }
 }
+pub(super) trait SolveValue: Copy {
+    fn add_scaled(self, x: Self, scale: f64) -> Self;
+    fn divide(self, d: f64) -> Self;
+}
+impl SolveValue for f64 {
+    fn add_scaled(self, x: Self, scale: f64) -> Self {
+        scale.mul_add(x, self)
+    }
+    fn divide(self, d: f64) -> Self {
+        self / d
+    }
+}
 impl Factor {
-    pub fn solve_tail(&self, x: &mut [f64], start: usize) {
+    pub fn solve_tail<T: SolveValue>(&self, x: &mut [T], start: usize) {
         for p in &self.pivots[start..] {
             for &(j, l) in &p.edges {
-                x[j] = (-l).mul_add(x[p.i], x[j])
+                x[j] = x[j].add_scaled(x[p.i], -l)
             }
-            x[p.i] /= p.d;
+            x[p.i] = x[p.i].divide(p.d);
         }
         for p in self.pivots[start..].iter().rev() {
             for &(j, l) in &p.edges {
-                x[p.i] = (-l).mul_add(x[j], x[p.i])
+                x[p.i] = x[p.i].add_scaled(x[j], -l)
             }
         }
     }

@@ -166,17 +166,8 @@ impl Spec {
                 if c[self.degree + 1..].iter().any(|&v| v != 0.) {
                     return Err(Status::InvalidInput);
                 }
-                if k > 0 {
-                    let a = self.coeff(k - 1, j).map(|p| x[p]);
-                    let t = self.breaks[k] - self.breaks[k - 1];
-                    let diff = [
-                        ((a[3] * t + a[2]) * t + a[1]) * t + a[0] - c[0],
-                        (3. * a[3] * t + 2. * a[2]) * t + a[1] - c[1],
-                        6. * a[3] * t + 2. * (a[2] - c[2]),
-                    ];
-                    if !finite(&diff) || norm(&diff) > 1e-10 {
-                        return Err(Status::InvalidInput);
-                    }
+                if k > 0 && !verify::regular_join(self, x, k, j) {
+                    return Err(Status::InvalidInput);
                 }
             }
         }

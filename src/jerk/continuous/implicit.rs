@@ -1,5 +1,5 @@
 use super::{
-    band::{Band, Factor},
+    band::{Band, Factor, SolveValue},
     bernstein::{Clock, Jet},
     solve::System,
     *,
@@ -18,6 +18,34 @@ pub struct Trajectory {
     pub velocity: Vec<f64>,
     pub acceleration: Vec<f64>,
 }
+#[derive(Clone, Copy, Default)]
+struct Sum(f64, f64);
+impl Sum {
+    fn plus(self, x: f64) -> Self {
+        let s = self.0 + x;
+        let t = s - self.0;
+        let e = ((self.0 - (s - t)) + (x - t)) + self.1;
+        let hi = s + e;
+        Self(hi, e - (hi - s))
+    }
+    fn scaled(self, a: f64) -> Self {
+        let p = self.0 * a;
+        Self(p, self.0.mul_add(a, -p) + self.1 * a)
+    }
+    fn value(self) -> f64 {
+        self.0 + self.1
+    }
+}
+impl SolveValue for Sum {
+    fn add_scaled(self, x: Self, scale: f64) -> Self {
+        let p = x.scaled(scale);
+        Self(self.0, self.1 + p.1).plus(p.0)
+    }
+    fn divide(self, d: f64) -> Self {
+        let q = self.0 / d;
+        Self(q, ((-q).mul_add(d, self.0) + self.1) / d)
+    }
+}
 #[derive(Clone, Default)]
 pub(super) struct Row(Vec<(usize, f64)>, std::collections::HashMap<usize, usize>);
 impl Row {
@@ -32,12 +60,14 @@ impl Row {
             self.0.push((i, a))
         }
     }
-    fn dot(&self, x: &[f64]) -> f64 {
-        self.0.iter().fold(0., |v, &(i, a)| a.mul_add(x[i], v))
+    fn dot(&self, x: &[f64], init: Sum) -> Sum {
+        self.0
+            .iter()
+            .fold(init, |v, &(i, a)| v.add_scaled(Sum(x[i], 0.), a))
     }
-    fn scatter(&self, a: f64, y: &mut [f64]) {
+    fn scatter(&self, a: Sum, y: &mut [Sum]) {
         for &(i, t) in &self.0 {
-            y[i] = a.mul_add(t, y[i])
+            y[i] = y[i].add_scaled(a, t)
         }
     }
     fn merge(&mut self, b: &Self, k: f64) {
@@ -97,6 +127,9 @@ pub(super) fn outputs(s: &Spec, x: &[f64], z: &[f64]) -> (Trajectory, Vec<f64>, 
             tr.acceleration.push(local[4])
         }
         let mut c = powers(p.r - p.l, local, p.l);
+        if i + 1 < s.spans.len() && p.r == s.breaks[*p.pieces.end() + 1] {
+            verify::round_break(&mut c, y[0], y[0] + z[p.h], p.r);
+        }
         if local[3] == 0. {
             verify::round_terminal(&mut c, y[0], y[0] + z[p.h], local[4] == 0.)
         }
@@ -259,7 +292,7 @@ impl Products {
         })
     }
     pub fn apply(&self, v: &[f64], transpose: bool, m: usize) -> Option<Vec<f64>> {
-        let mut y = vec![0.; m];
+        let mut y = vec![Sum::default(); m];
         let f = &self.f;
         let maps = &self.maps;
         let (input, output, original) = if transpose {
@@ -267,79 +300,85 @@ impl Products {
         } else {
             (&self.b, &self.a, &self.mixed)
         };
-        let mut prefix = vec![0.; maps.hours.len() + 1];
-        let mut time = vec![0.; f.scale.len()];
+        let mut prefix = vec![Sum::default(); maps.hours.len() + 1];
+        let mut time = vec![Sum::default(); f.scale.len()];
         if transpose {
+            let mut total = Sum(v[0], 0.);
             for (i, c) in maps.c.iter().enumerate() {
-                c.scatter(v[i], &mut y);
+                let weight = Sum(v[i], 0.);
+                c.scatter(weight, &mut y);
                 let (j, frac, rate) = maps.time[i];
-                prefix[j] -= rate * v[i];
-                *prefix.last_mut()? += frac * rate * v[i];
+                prefix[j] = prefix[j].add_scaled(weight, -rate);
+                total = total.add_scaled(weight.scaled(rate), frac);
             }
-            let mut t = prefix[maps.hours.len()] + v[0];
             for (i, &id) in maps.hours.iter().enumerate().rev() {
-                time[id] = t;
-                t += prefix[i]
+                time[id] = total;
+                total = total.add_scaled(prefix[i], 1.);
             }
         } else {
             for (out, c) in y.iter_mut().zip(&maps.c) {
-                *out = c.dot(v)
+                *out = c.dot(v, Sum::default())
             }
         }
         let rhs: Vec<_> = original
             .iter()
             .zip(&time)
-            .map(|(r, t)| r.dot(v) + t)
+            .map(|(r, &t)| r.dot(v, t).value())
             .collect();
-        for (x, e) in time.iter_mut().zip(&f.scale) {
-            *x *= e
+        if rhs.iter().all(|&r| r == 0.) {
+            return Some(y.into_iter().map(Sum::value).collect());
+        }
+        for (x, &e) in time.iter_mut().zip(&f.scale) {
+            *x = x.scaled(e)
         }
         for p in &f.pivots[..f.reduced] {
             for &(j, l) in &p.edges {
-                time[j] -= l * time[p.i]
+                time[j] = time[j].add_scaled(time[p.i], -l)
             }
         }
-        let mut sol: Vec<_> = input.iter().zip(&time).map(|(r, t)| r.dot(v) + t).collect();
+        let mut sol: Vec<_> = input.iter().zip(&time).map(|(r, &t)| r.dot(v, t)).collect();
         for p in &f.pivots[..f.reduced] {
-            sol[p.i] /= p.d
+            sol[p.i] = sol[p.i].divide(p.d)
         }
         f.solve_tail(&mut sol, f.reduced);
         for (row, &x) in output.iter().zip(&sol) {
-            row.scatter(-x, &mut y)
+            row.scatter(x.scaled(-1.), &mut y)
         }
         for p in f.pivots[..f.reduced].iter().rev() {
             for &(j, l) in &p.edges {
-                sol[p.i] = (-l).mul_add(sol[j], sol[p.i])
+                sol[p.i] = sol[p.i].add_scaled(sol[j], -l)
             }
         }
-        for (x, e) in sol.iter_mut().zip(&f.scale) {
-            *x *= e
+        for (x, &e) in sol.iter_mut().zip(&f.scale) {
+            *x = x.scaled(e)
         }
-        let r = self.h.residual(&rhs, &sol);
-        if f.error(&rhs, &sol, &r)? > 64. * f64::EPSILON {
+        let mut full: Vec<_> = sol.iter().map(|x| x.value()).collect();
+        let r = self.h.residual(&rhs, &full);
+        if f.error(&rhs, &full, &r)? > 64. * f64::EPSILON {
             let (dx, _) = f.refined(&self.h, &r)?;
-            for (i, (t, d)) in sol.iter_mut().zip(dx).enumerate() {
-                *t += d;
+            for (i, d) in dx.into_iter().enumerate() {
+                sol[i] = sol[i].plus(d);
+                full[i] = sol[i].value();
                 if transpose {
-                    self.mixed[i].scatter(-d, &mut y)
+                    self.mixed[i].scatter(Sum(-d, 0.), &mut y)
                 } else {
-                    maps.a[i].scatter(-d, &mut y)
+                    maps.a[i].scatter(Sum(-d, 0.), &mut y)
                 }
             }
-            if f.error(&rhs, &sol, &self.h.residual(&rhs, &sol))? > 64. * f64::EPSILON {
+            if f.error(&rhs, &full, &self.h.residual(&rhs, &full))? > 64. * f64::EPSILON {
                 return None;
             }
         }
         if !transpose {
             for (i, &id) in maps.hours.iter().enumerate() {
-                prefix[i + 1] = prefix[i] - sol[id]
+                prefix[i + 1] = prefix[i].add_scaled(sol[id], -1.)
             }
             let total = *prefix.last()?;
             y[0] = total;
             for (out, &(j, frac, rate)) in y.iter_mut().zip(&maps.time) {
-                *out += rate * (frac * total - prefix[j])
+                *out = out.add_scaled(total.scaled(frac).add_scaled(prefix[j], -1.), rate)
             }
         }
-        Some(y)
+        Some(y.into_iter().map(Sum::value).collect())
     }
 }

@@ -22,6 +22,12 @@ impl I {
 impl Add for I {
     type Output = Self;
     fn add(self, b: Self) -> Self {
+        if b.0 == 0. && b.1 == 0. {
+            return self;
+        }
+        if self.0 == 0. && self.1 == 0. {
+            return b;
+        }
         Self((self.0 + b.0).next_down(), (self.1 + b.1).next_up())
     }
 }
@@ -37,6 +43,15 @@ impl Mul for I {
         if !self.valid() || !b.valid() {
             return I(f64::NAN, f64::NAN);
         }
+        if (self.0 == 0. && self.1 == 0.) || (b.0 == 0. && b.1 == 0.) {
+            return point(0.);
+        }
+        if self.0 == self.1 && b.0 == b.1 {
+            let p = self.0 * b.0;
+            if p.abs() >= 2. * f64::MIN_POSITIVE / f64::EPSILON && self.0.mul_add(b.0, -p) == 0. {
+                return point(p);
+            }
+        }
         let v = [self.0 * b.0, self.0 * b.1, self.1 * b.0, self.1 * b.1];
         Self(
             v.into_iter().fold(f64::INFINITY, f64::min).next_down(),
@@ -51,6 +66,29 @@ fn jets(c: [f64; 4], t: I) -> [I; 3] {
         point(2.) * b + point(6.) * c * t,
         point(6.) * c,
     ]
+}
+fn geometry(s: &Spec, x: &[f64], p: usize, j: usize, pos: I) -> [I; 3] {
+    let c = s.coeff(p, j).map(|i| x[i]);
+    let t = pos - point(s.breaks[p]);
+    let [q, r, _] = jets(c, t);
+    let [a, b, d, e] = c.map(point);
+    [a + t * (b + t * (d + t * e)), q, r]
+}
+fn jump(left: [I; 3], right: [I; 3]) -> [I; 3] {
+    std::array::from_fn(|i| right[i] - left[i])
+}
+fn geometry_jump(s: &Spec, x: &[f64], p: usize, j: usize) -> [I; 3] {
+    let pos = point(s.breaks[p]);
+    jump(geometry(s, x, p - 1, j, pos), geometry(s, x, p, j, pos))
+}
+pub(super) fn regular_join(s: &Spec, x: &[f64], p: usize, j: usize) -> bool {
+    geometry_jump(s, x, p, j).iter().all(|v| v.within(1e-10))
+}
+fn compose([q, r, t]: [I; 3], u: I, a: I) -> [I; 3] {
+    [q, r * u, t * u * u + r * a]
+}
+fn continuous(diff: [I; 3]) -> bool {
+    diff.iter().all(|v| v.within(1e-9))
 }
 pub(super) fn necessary(s: &Spec, x: &[f64]) -> Result<(), Status> {
     let [v, a, w, b] = std::array::from_fn(|i| x[3 * s.d + i]);
@@ -112,6 +150,18 @@ fn controls(c: [f64; 6], time: I) -> Hull {
             .collect()
     })
 }
+fn end_position(c: [f64; 6], time: I) -> I {
+    c.into_iter()
+        .rev()
+        .fold(point(0.), |v, k| v * time + point(k))
+}
+pub(super) fn round_break(c: &mut [f64; 6], start: f64, end: f64, bound: f64) {
+    let time = point(end) - point(start);
+    let excess = end_position(*c, time).1 - bound;
+    if excess > 0. {
+        c[5] = (c[5] - 2. * excess / time.0.powi(5)).next_down();
+    }
+}
 pub(super) fn round_terminal(c: &mut [f64; 6], start: f64, end: f64, rest_acceleration: bool) {
     let time = point(end) - point(start);
     let speed = &controls(*c, time)[1];
@@ -134,7 +184,14 @@ fn split(p: &[I]) -> (Vec<I>, Vec<I>) {
     r.reverse();
     (l, r)
 }
-fn certify(s: &Spec, x: &[f64], h: &Hull, depth: u32, budget: &mut usize) -> bool {
+fn certify(
+    s: &Spec,
+    x: &[f64],
+    pieces: &std::ops::RangeInclusive<usize>,
+    h: &Hull,
+    depth: u32,
+    budget: &mut usize,
+) -> bool {
     if *budget == 0 || h.iter().flatten().any(|v| !v.valid()) {
         return false;
     }
@@ -151,8 +208,11 @@ fn certify(s: &Spec, x: &[f64], h: &Hull, depth: u32, budget: &mut usize) -> boo
             .min(s.breaks.len() - 2)
     };
     let mut ok = true;
-    for p in piece(pos.0)..=piece(pos.1) {
+    for p in piece(pos.0).max(*pieces.start())..=piece(pos.1).min(*pieces.end()) {
         for j in 0..s.d {
+            if p > *pieces.start() && pos.0 <= s.breaks[p] {
+                ok &= continuous(compose(geometry_jump(s, x, p, j), u, a));
+            }
             let [q, r, t] = jets(s.coeff(p, j).map(|i| x[i]), pos - point(s.breaks[p]));
             let values = [
                 q * u,
@@ -178,7 +238,7 @@ fn certify(s: &Spec, x: &[f64], h: &Hull, depth: u32, budget: &mut usize) -> boo
     for i in 0..4 {
         (l[i], r[i]) = split(&h[i])
     }
-    certify(s, x, &l, depth - 1, budget) && certify(s, x, &r, depth - 1, budget)
+    certify(s, x, pieces, &l, depth - 1, budget) && certify(s, x, pieces, &r, depth - 1, budget)
 }
 pub fn verify(s: &Spec, x: &[f64], duration: f64, tr: &Trajectory) -> bool {
     let n = s.grid.len();
@@ -228,6 +288,26 @@ pub fn verify(s: &Spec, x: &[f64], duration: f64, tr: &Trajectory) -> bool {
                 return false;
             }
         }
+        if let Some(next) = s.spans.get(i + 1) {
+            let last = *p.pieces.end();
+            let first = *next.pieces.start();
+            let pos = end_position(c, time);
+            if !pos.valid()
+                || pos.1 > s.breaks[last + 1]
+                || (last > *p.pieces.start() && pos.0 < s.breaks[last])
+            {
+                return false;
+            }
+            let u = *hull[1].last().unwrap();
+            let acc = *hull[2].last().unwrap();
+            for j in 0..s.d {
+                let left = compose(geometry(s, x, last, j, pos), u, acc);
+                let right = compose(geometry(s, x, first, j, point(p.r)), point(w), point(b));
+                if !continuous(jump(left, right)) {
+                    return false;
+                }
+            }
+        }
         let structural = [
             v == 0.,
             v == 0. && a == 0.,
@@ -244,7 +324,7 @@ pub fn verify(s: &Spec, x: &[f64], duration: f64, tr: &Trajectory) -> bool {
                 return false;
             }
         }
-        if !certify(s, x, &hull, 24, &mut 8192) {
+        if !certify(s, x, &p.pieces, &hull, 24, &mut 8192) {
             return false;
         }
     }

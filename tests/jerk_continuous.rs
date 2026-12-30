@@ -688,3 +688,141 @@ fn seven_axis_bspline() {
     assert_eq!(p.sample().unwrap().len(), 7);
     println!("seven axis spline T {}", p.duration())
 }
+fn uniform(n: usize) -> Vec<f64> {
+    (0..n).map(|i| i as f64 / (n - 1) as f64).collect()
+}
+fn coincident(cubics: &[f64], limits: [f64; 3]) -> (Spec, Vec<f64>) {
+    let breaks = uniform(cubics.len() + 1);
+    let mut x = [&limits[..], &[0.; 4]].concat();
+    let mut c = [0., 1., 0., 0.];
+    for (&k, b) in cubics.iter().zip(breaks.windows(2)) {
+        c[3] = k;
+        x.extend(c);
+        let h = b[1] - b[0];
+        c[0] += h * (c[1] + h * (c[2] + h * k));
+        c[1] += h * (2. * c[2] + 3. * h * k);
+        c[2] += 3. * h * k;
+    }
+    (Spec::new(&uniform(13), &breaks, 1, 3, 0.01).unwrap(), x)
+}
+fn exact() -> (Spec, Vec<f64>, Trajectory) {
+    let grid = [0., 0.9, 1.];
+    let h = 0.2074385283414626;
+    let v = 0.5 - 1.25 * h * h;
+    let a = -2.5 * h;
+    (
+        Spec::new(&grid, &grid, 1, 3, 0.01).unwrap(),
+        vec![
+            10., 10., 2.5, 0.5, 0., v, a, 0., 1., 0., 0., 0.9, 1., 0., 4.,
+        ],
+        Trajectory {
+            knots_t: vec![0., 1.8, 1.8 + h],
+            local_seconds: vec![[0., 0.5, 0., 0., 0., 0.], [0.9, 0.5, 0., -2.5 / 6., 0., 0.]],
+            velocity: vec![0.5, 0.5, v],
+            acceleration: vec![0., 0., a],
+            sides: vec![],
+        },
+    )
+}
+
+#[test]
+fn composed_joins() {
+    let grid = uniform(3);
+    let s = Spec::new(&grid, &[0., 0.47, 1.], 1, 2, 0.01).unwrap();
+    let mut x = [
+        12., 108., 4320., 0., 0., 0., 0., 0., 1., 0., 0., 0.47, 1., 4.5e-11, 0.,
+    ];
+    assert_eq!(
+        s.prepare(&x, true).unwrap().status(),
+        Status::InsufficientAccuracy
+    );
+    x[13] = 0.;
+    solve(&s, &x);
+    let mut t = Trajectory {
+        knots_t: grid.clone(),
+        local_seconds: vec![[0., 1., 0., 5e-10 / 3., 0., 0.], [0.5, 1., 0., 0., 0., 0.]],
+        velocity: vec![1.; 3],
+        acceleration: vec![0.; 3],
+        sides: vec![],
+    };
+    let s = Spec::new(&grid, &[0., 1.], 1, 1, 0.01).unwrap();
+    let x = [20., 20., 20., 1., 0., 1., 0., 0., 10., 0., 0.];
+    assert!(!verify(&s, &x, 1., &t));
+    t.local_seconds[0][3] = 0.;
+    assert!(verify(&s, &x, 1., &t));
+    let s = Spec::new(&grid, &grid, 1, 1, 0.01).unwrap();
+    let x = [
+        20.,
+        20.,
+        20.,
+        1.,
+        0.,
+        1.,
+        0.,
+        1e8,
+        0.2,
+        0.,
+        0.,
+        100000000.1,
+        0.2,
+        0.,
+        0.,
+    ];
+    assert!(s.prepare(&x, true).is_err());
+    assert!(!verify(&s, &x, 1., &t));
+}
+
+#[test]
+fn coincident_breaks() {
+    let (s, x, mut t) = exact();
+    assert!(verify(&s, &x, t.knots_t[2], &t));
+    t.local_seconds[0][3] = 1e-11;
+    assert!(!verify(&s, &x, t.knots_t[2], &t));
+    for (s, x) in [
+        coincident(&[4., -4., 4., -4.], [2., 3., 10.]),
+        coincident(&[2., -2.], [5., 10., 10.]),
+    ] {
+        solve(&s, &x);
+    }
+}
+
+#[test]
+fn nearby_limits() {
+    let s = spec(1, 1, 0.01);
+    for l in [
+        [3. - 1e-5, 5., 4.],
+        [3., 5. + 1e-5, 4.],
+        [3., 5., 4. - 1e-6],
+    ] {
+        solve(&s, &line(l));
+    }
+    for (k, h) in [(100, 1e-7), (25, 1e-6)] {
+        for i in -k..=k {
+            let p = s
+                .prepare(&line([3., 5., 4. + f64::from(i) * h]), false)
+                .unwrap();
+            assert_eq!(p.status(), Status::Ok, "{i} {h} {:?}", p.diagnostics());
+            assert!(p.diagnostics().scaled_residual < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn moving_adjoint() {
+    for (n, d, mu) in [(49, 2, 0.01), (13, 3, 0.0001)] {
+        let s = Spec::new(&uniform(n), &[0., 1.], d, 3, mu).unwrap();
+        let (_, x) = curved(d, true);
+        let p = solve(&s, &x);
+        let mut seed = 419;
+        let mut max = 0f64;
+        for _ in 0..1024 {
+            let v = draw(&mut seed, x.len());
+            let w = draw(&mut seed, s.output_len());
+            let e = (dot(&p.jvp(&v).unwrap(), &w) - dot(&p.vjp(&w).unwrap(), &v)).abs();
+            assert!(e.is_finite());
+            max = max.max(e);
+        }
+        println!("n={n} mu={mu} adjoint {max:.3e}");
+        assert!(max < 1e-12);
+    }
+}
