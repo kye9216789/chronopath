@@ -235,7 +235,7 @@ mod gpu {
     use super::*;
     use chronopath::cuda::smooth_v2 as cu;
     impl Call {
-        fn device(mut self) -> Checked<Self> {
+        pub(super) fn device(mut self) -> Checked<Self> {
             let size = if self.mode == 0 {
                 cu::forward_scratch_bytes
             } else {
