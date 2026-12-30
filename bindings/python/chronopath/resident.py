@@ -55,24 +55,40 @@ def solve(spec, params, terminal=None):
     return Result(profile, ok)
 
 
-def retime(nodes, *, velocity=None, linear=None, **options):
+def retime(
+    nodes,
+    *,
+    velocity=None,
+    acceleration=None,
+    linear=None,
+    xbound=None,
+    safety_margin=0.0,
+    linear_margin="reject",
+    xbound_margin="reject",
+    **options,
+):
     """Compile joint velocity and affine acceleration or torque constraints.
 
     nodes is a static sequence. velocity=(q_s, lo, hi), linear=(a,b,c,lo,hi)
     constrain lo <= a*u + b*x + c <= hi with (..., nodes, rows) coefficients.
-    Use backend='cuda' or 'metal' for accelerators. Collocation includes a
-    separate final feasibility check. See compile_constraints for options.
+    On CPU or CUDA, acceleration=(q_s, q_ss, lo, hi) adds joint rows and
+    xbound supplies node intervals on squared speed. Metal supports the
+    legacy velocity and linear fields. Collocation checks the terminal
+    rows separately. See compile_constraints for options.
     """
-    from .constraints import compile_constraints
+    from .constraints import _reference, compile_constraints
 
-    if velocity is None and linear is None:
-        raise ValueError("expected velocity or linear constraints")
-    xp = clock._namespace((velocity if velocity is not None else linear)[0])
+    xp = clock._namespace(_reference(velocity, acceleration, linear, xbound))
     return solve(
         *compile_constraints(
             nodes,
             velocity=velocity,
+            acceleration=acceleration,
             linear=linear,
+            xbound=xbound,
+            safety_margin=safety_margin,
+            linear_margin=linear_margin,
+            xbound_margin=xbound_margin,
             xp=xp,
             check_terminal=True,
             **options,

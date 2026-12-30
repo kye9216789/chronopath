@@ -238,3 +238,7 @@ class Prepared:
 
     def vjp(self, loss):
         return self._product(2, loss)
+
+constraints = importlib.import_module(".constraints", __name__)
+PackedConstraints = constraints.PackedConstraints
+pack_constraints = constraints.pack_constraints
