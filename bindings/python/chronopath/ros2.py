@@ -5,7 +5,7 @@ interpolation separately. Verification covers velocity and acceleration before
 timestamp rounding. Sampled jerk does not exclude acceleration jumps.
 """
 
-from collections.abc import Sequence
+from collections.abc import Buffer, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from numbers import Real
@@ -18,6 +18,11 @@ import chronopath as cp
 from . import paths, toppra as ta
 from ._endpoints import Speed, parse_speed
 from ._margin import MarginError, validate_margin
+
+try:
+    from numpy.lib.array_utils import byte_bounds
+except ImportError:
+    from numpy import byte_bounds
 
 __all__ = [
     "DurationLike",
@@ -82,7 +87,7 @@ class JointSamples:
 
 def _real(value):
     return isinstance(value, Real) and not isinstance(
-        value, (bool, np.bool_, np.timedelta64)
+        value, (bool, np.bool_, np.datetime64, np.timedelta64)
     )
 
 
@@ -190,14 +195,22 @@ class _RetimeError(RuntimeError):
         self.status, self.diagnostics, self.report = status, diagnostics, report
 
 
+def _speed(endpoint):
+    if endpoint.is_point:
+        return float(endpoint.lo)
+    if np.isinf(endpoint.hi):
+        return "free" if endpoint.lo == 0 else (float(endpoint.lo), None)
+    return float(endpoint.lo), float(endpoint.hi)
+
+
 def _solve(path, grid, limits, caps, mu, start, end, margin, certify):
     if caps is None:
         r = cp.retime(
             path,
             limits,
             gridpoints=grid,
-            v_start=start,
-            v_end=end,
+            v_start=_speed(start),
+            v_end=_speed(end),
             mu=mu,
             safety_margin=margin,
             certify=certify,
@@ -219,7 +232,7 @@ def _solve(path, grid, limits, caps, mu, start, end, margin, certify):
             path,
             cp.JerkConstraint(*caps),
             gridpoints=grid,
-            boundary=(start, 0.0, end, 0.0),
+            boundary=(float(start.lo), 0.0, float(end.lo), 0.0),
             model="A",
             mu=mu,
             backward=False,
@@ -232,10 +245,21 @@ def _solve(path, grid, limits, caps, mu, start, end, margin, certify):
         )
         if not r.feasible or (mu == "auto" and not diagnostics.get("converged")):
             raise _RetimeError("jerk retiming failed", r.status, diagnostics, None)
-        duration = r.duration
+        speeds = np.sqrt(r.x)
+        ends = np.cumsum(np.diff(grid) / ((speeds[:-1] + speeds[1:]) * 0.5))
+        duration = float(ends[-1])
+        if not (
+            np.isfinite(r.duration)
+            and r.duration > 0
+            and np.isfinite(duration)
+            and duration > 0
+            and abs(r.duration - duration)
+            <= 8 * len(grid) * np.finfo(float).eps * duration
+        ):
+            raise _RetimeError("invalid jerk duration", r.status, diagnostics, None)
         try:
             curve = ta.ParametrizeConstAccel(
-                path, grid, np.sqrt(r.x), packed=np.r_[r.x, r.u, duration]
+                path, grid, speeds, packed=np.r_[r.x, r.u, duration]
             )
         except ValueError as exc:
             raise _RetimeError(
@@ -351,7 +375,7 @@ def retime_waypoints(
     )
     try:
         curve, status, diagnostics, report = _solve(
-            path, grid, limits, caps, mu, v_start, v_end, margin, certify
+            path, grid, limits, caps, mu, start, end, margin, certify
         )
     except (_RetimeError, MarginError):
         raise
@@ -416,6 +440,51 @@ def _extract(msg):
         raise TypeError("incompatible JointTrajectory message") from exc
 
 
+_FIELDS = ("positions", "velocities", "accelerations")
+
+
+def _members(msg, points):
+    yield msg
+    yield msg.header
+    yield getattr(msg.header, "stamp", None)
+    yield msg.joint_names
+    yield msg.points
+    for point in points:
+        yield point
+        yield point.time_from_start
+        for field in _FIELDS:
+            yield getattr(point, field, None)
+
+
+def _check_detached(msg, result, points):
+    used = set()
+    buffers = []
+    for copied, members in (
+        (False, _members(msg, msg.points)),
+        (True, _members(result, points)),
+    ):
+        for value in members:
+            if value is None or isinstance(value, tuple):
+                continue
+            if id(value) in used:
+                if copied:
+                    raise TypeError("expected independent trajectory fields")
+                continue
+            used.add(id(value))
+            if isinstance(value, Buffer):
+                view = np.asarray(memoryview(value))
+                if view.size:
+                    lo, hi = byte_bounds(view)
+                    buffers.append((lo, hi, copied, view))
+    active = []
+    for lo, hi, copied, view in sorted(buffers, key=lambda entry: entry[0]):
+        active = [entry for entry in active if entry[0] > lo]
+        for _, other_copied, other in active:
+            if (copied or other_copied) and np.shares_memory(view, other):
+                raise TypeError("expected independent trajectory buffers")
+        active.append((hi, copied, view))
+
+
 def _copy_message(msg, samples):
     result = deepcopy(msg)
     if (
@@ -427,51 +496,41 @@ def _copy_message(msg, samples):
             hasattr(getattr(msg.header, "stamp", None), "sec")
             and result.header.stamp is msg.header.stamp
         )
-        or (isinstance(msg.joint_names, list) and result.joint_names is msg.joint_names)
+        or (
+            not isinstance(msg.joint_names, tuple)
+            and result.joint_names is msg.joint_names
+        )
         or tuple(result.joint_names) != samples.joint_names
     ):
         raise TypeError("expected a detached trajectory and header")
-    used = {id(msg), id(msg.header), id(getattr(msg.header, "stamp", None))}
-    fields = ("positions", "velocities", "accelerations")
-    for source in msg.points:
-        used.update((id(source), id(source.time_from_start)))
-        used.update(id(getattr(source, field, None)) for field in fields)
     template = msg.points[0]
-    points = []
-    for i in range(len(samples.times)):
-        point = deepcopy(template)
+    points = [deepcopy(template) for _ in samples.times]
+    _check_detached(msg, result, points)
+    for i, point in enumerate(points):
         stamp = point.time_from_start
-        if (
-            type(point) is not type(template)
-            or type(stamp) is not type(template.time_from_start)
-            or id(point) in used
-            or id(stamp) in used
+        if type(point) is not type(template) or type(stamp) is not type(
+            template.time_from_start
         ):
-            raise TypeError("expected independent points and durations")
-        used.update((id(point), id(stamp)))
-        for field in fields:
-            old = getattr(point, field, None)
-            if old is not None and not isinstance(old, tuple) and id(old) in used:
-                raise TypeError("expected independent point arrays")
-            values = getattr(samples, field)[i].tolist()
-            setattr(point, field, values)
-            if list(getattr(point, field)) != values:
-                raise TypeError(f"message rejected {field}")
+            raise TypeError("expected matching points and durations")
+        for field in _FIELDS:
+            setattr(point, field, getattr(samples, field)[i].tolist())
         stamp.sec = int(samples.sec[i])
         stamp.nanosec = int(samples.nanosec[i])
-        if (point.time_from_start.sec, point.time_from_start.nanosec) != (
-            samples.sec[i],
-            samples.nanosec[i],
-        ):
-            raise TypeError("message rejected duration")
-        points.append(point)
+    expected = tuple(points)
     header = result.header
     result.header = header
     result.points = points
-    if len(result.points) != len(points) or any(
-        actual is not expected for actual, expected in zip(result.points, points)
-    ):
+    if len(result.points) != len(expected):
         raise TypeError("message rejected replacement points")
+    for i, point in enumerate(result.points):
+        if point is not expected[i]:
+            raise TypeError("message rejected replacement points")
+        for field in _FIELDS:
+            if not np.array_equal(getattr(point, field), getattr(samples, field)[i]):
+                raise TypeError(f"message rejected {field}")
+        stamp = point.time_from_start
+        if (stamp.sec, stamp.nanosec) != (int(samples.sec[i]), int(samples.nanosec[i])):
+            raise TypeError("message rejected duration")
     return result
 
 

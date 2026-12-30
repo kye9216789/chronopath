@@ -1,4 +1,5 @@
 from array import array
+from collections import UserList
 from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
@@ -87,8 +88,13 @@ def test_jerk_reference(mu):
         model="A",
         backward=False,
     )
+    speeds = np.sqrt(ref.x)
+    duration = np.cumsum(np.diff(GRID) / ((speeds[:-1] + speeds[1:]) * 0.5))[-1]
+    assert (
+        abs(ref.duration - duration) <= 8 * len(GRID) * np.finfo(float).eps * duration
+    )
     curve = ta.ParametrizeConstAccel(
-        LINE, GRID, np.sqrt(ref.x), packed=np.r_[ref.x, ref.u, ref.duration]
+        LINE, GRID, speeds, packed=np.r_[ref.x, ref.u, duration]
     )
     t = np.array([0.0, 0.37 * curve.duration, curve.duration])
     result = solve(
@@ -111,17 +117,8 @@ def test_jerk_reference(mu):
         safety_margin=0.1,
         certify="sample",
     )
-    try:
-        report = cp.verify_between_nodes(curve.path, curve, limits, method="sample")
-    except ValueError as exc:
-        assert "inconsistent packed profile timing" in str(exc)
-        with pytest.raises(
-            RuntimeError, match="inconsistent packed profile timing"
-        ) as failure:
-            solve(**options)
-        assert failure.value.report is None and failure.value.diagnostics
-    else:
-        assert solve(**options).report.verdict == report.verdict
+    report = cp.verify_between_nodes(curve.path, curve, limits, method="sample")
+    assert solve(**options).report.verdict == report.verdict
     caps = result.jerk_diagnostics["effective_limits"]
     for key, expected in (("velocity", 1.8), ("acceleration", 3.6), ("jerk", 25.0)):
         np.testing.assert_array_equal(caps[key], [expected])
@@ -129,6 +126,69 @@ def test_jerk_reference(mu):
         (result.positions, result.velocities, result.accelerations)
     ):
         np.testing.assert_allclose(value[:, 0], curve(t, k), rtol=2e-13, atol=2e-14)
+
+
+@pytest.mark.parametrize("mu", ["auto", 0.01])
+@pytest.mark.parametrize("seed", range(20) if find_spec("scipy") else [0])
+def test_jerk_splines(mu, seed):
+    rng = np.random.default_rng(seed)
+    s = np.linspace(0, 1, 3 + seed % 4)
+    q = np.column_stack((rng.uniform(0.75, 1.25) * s, rng.uniform(-0.03, 0.03, len(s))))
+    options = dict(mu=mu, jerk_limits=25, certify="sample", safety_margin=0.1)
+    if find_spec("scipy") is None:
+        with pytest.raises(ImportError, match="SciPy"):
+            solve(q, **options)
+        return
+    result = solve(q, **options)
+    assert result.report.verdict in ("sampled", "proven")
+    np.testing.assert_allclose(result.positions[[0, -1]], q[[0, -1]], atol=1e-14)
+
+
+@pytest.mark.parametrize("duration", [0, -1, np.inf, np.nan, 1.0])
+def test_invalid_jerk_duration(monkeypatch, duration):
+    ref = cp.retime_jerk(
+        LINE,
+        cp.JerkConstraint([2], [4], [25]),
+        gridpoints=GRID,
+        mu=0.01,
+        model="A",
+        backward=False,
+    )
+    bad = SimpleNamespace(
+        feasible=True,
+        diagnostics=ref.diagnostics,
+        status=ref.status,
+        x=ref.x,
+        u=ref.u,
+        duration=duration,
+    )
+    monkeypatch.setattr(cp, "retime_jerk", lambda *a, **kw: bad)
+    with pytest.raises(RuntimeError, match="invalid jerk duration"):
+        solve(mu=0.01, jerk_limits=25)
+
+
+@pytest.mark.parametrize("scalar", [np.int64, np.float32, Fraction])
+@pytest.mark.parametrize("mu, jerk", [(0, None), (0.01, None), (0.01, 25)])
+@pytest.mark.parametrize("interval", [False, True])
+def test_endpoint_types(scalar, mu, jerk, interval):
+    start = (scalar(0), scalar(1)) if interval else scalar(0)
+    end = (scalar(0), None) if interval else scalar(0)
+    options = dict(mu=mu, jerk_limits=jerk, v_start=start, v_end=end)
+    if jerk and interval:
+        for q in ([[0]], [[0], [1]]):
+            with pytest.raises(ValueError, match="scalar endpoint"):
+                solve(q, **options)
+        return
+    assert solve([[0]], **options).status == "Stationary"
+    result = solve(**options)
+    ref = solve(
+        mu=mu,
+        jerk_limits=jerk,
+        v_start=(0.0, 1.0) if interval else 0.0,
+        v_end="free" if interval else 0.0,
+    )
+    np.testing.assert_array_equal(result.velocities, ref.velocities)
+    np.testing.assert_array_equal(result.times, ref.times)
 
 
 def test_endpoints_filter_and_ownership():
@@ -181,6 +241,7 @@ def test_stationary():
         [[np.inf]],
         np.array([[True]]),
         [[np.timedelta64(1, "s")]],
+        [[np.datetime64("2026-01-01")]],
         [[[1]]],
     ],
 )
@@ -389,6 +450,96 @@ def test_stale_fields(field, bad):
     msg = message()
     setattr(msg.points[-1], field, bad)
     with pytest.raises(ValueError):
+        ros2.retime_joint_trajectory(msg, **LIMITS)
+
+
+class InPlace(SimpleNamespace):
+    def __setattr__(self, key, value):
+        if key in ("velocities", "accelerations"):
+            getattr(self, key)[:] = value
+        else:
+            super().__setattr__(key, value)
+
+
+def test_shared_derivatives():
+    msg = message()
+    point = msg.points[0]
+    point.velocities = point.accelerations = []
+    msg.points[0] = InPlace(**vars(point))
+    with pytest.raises(TypeError):
+        ros2.retime_joint_trajectory(msg, **LIMITS)
+    assert point.velocities == point.accelerations == []
+
+
+def test_view_rejected_before_write():
+    class View(np.ndarray):
+        def __deepcopy__(self, memo):
+            return self.view()
+
+    class LateFailure(InPlace):
+        def __setattr__(self, key, value):
+            if key == "accelerations":
+                raise ValueError("read-only")
+            super().__setattr__(key, value)
+
+    msg = message()
+    point = msg.points[0]
+    point.velocities = np.array([99.0]).view(View)
+    msg.points[0] = LateFailure(**vars(point))
+    original = point.velocities.tobytes()
+    with pytest.raises(TypeError):
+        ros2.retime_joint_trajectory(msg, **LIMITS)
+    assert point.velocities.tobytes() == original
+
+
+@pytest.mark.parametrize("cross_point", [False, True])
+def test_copied_buffer_overlap(cross_point):
+    shared = np.array([99.0])
+
+    class SharedCopy(np.ndarray):
+        def __deepcopy__(self, memo):
+            return shared.view()
+
+    msg = message()
+    point = msg.points[0]
+    point.velocities = np.array([99.0]).view(SharedCopy)
+    if not cross_point:
+        point.accelerations = np.array([0.0]).view(SharedCopy)
+    msg.points[0] = InPlace(**vars(point))
+    with pytest.raises(TypeError):
+        ros2.retime_joint_trajectory(msg, **LIMITS)
+    np.testing.assert_array_equal(shared, [99.0])
+
+
+@pytest.mark.parametrize(
+    "field", ["positions", "velocities", "accelerations", "sec", "nanosec"]
+)
+def test_final_readback(field):
+    class Corrupt(SimpleNamespace):
+        def __setattr__(self, key, value):
+            super().__setattr__(key, value)
+            if key == "points":
+                point = self.points[-1]
+                if field in ("sec", "nanosec"):
+                    setattr(point.time_from_start, field, 123)
+                else:
+                    getattr(point, field)[0] = 123.0
+
+    msg = Corrupt(**vars(message()))
+    original = deepcopy(msg)
+    with pytest.raises(TypeError):
+        ros2.retime_joint_trajectory(msg, **LIMITS)
+    assert msg == original
+
+
+def test_shared_joint_names():
+    class Names(UserList):
+        def __deepcopy__(self, memo):
+            return self
+
+    msg = message()
+    msg.joint_names = Names(msg.joint_names)
+    with pytest.raises(TypeError):
         ros2.retime_joint_trajectory(msg, **LIMITS)
 
 
