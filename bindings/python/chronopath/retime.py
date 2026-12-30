@@ -600,8 +600,7 @@ def retime(
     """Solve a path or a list of exact paths sharing one grid and constraints.
 
     Endpoint path speeds are scalars, closed (lower, upper) pairs or "free".
-    None as the upper bound means unbounded. Only exact solves support
-    nonpoint speeds and safety_margin. The latter scales joint velocity
+    None as the upper bound means unbounded. The safety_margin option scales joint velocity
     and acceleration limits by 1 - safety_margin for the solve alone.
     Certification checks the original limits, including the last executed u.
 
@@ -632,12 +631,27 @@ def retime(
         )
         return [result for _ in paths] if batch else result
 
-    try:
-        start, end = parse_speed(v_start), parse_speed(v_end)
-    except ValueError as error:
-        return invalid(error)
-    if mu > 0 and not (start.is_point and end.is_point):
-        raise ValueError("interval/free endpoint speeds require mu=0")
+    from ._smooth_v2 import bounds
+    from .toppra.constraint.constraint import _is_conic
+
+    ref = _path_reference(paths[0], None)
+    extended = mu > 0 and (
+        margin or any(isinstance(v,str) or (isinstance(v,tuple) and (len(v)!=2 or any(hasattr(x,"ndim") for x in v) or v[0]!=v[1])) or hasattr(v, "ndim") for v in (v_start,v_end))
+        or (_namespace(ref) is not np and any(map(_is_conic,constraints)))
+    )
+    if extended:
+        start,end=bounds(v_start),bounds(v_end)
+        for v in (ref,*start,*end):
+            xp=_namespace(v)
+            if backend in ("cuda32","metal") or (hasattr(v,"dtype") and v.dtype!=xp.float64) or (
+                xp.__name__=="torch" and v.device.type not in ("cpu","cuda")
+            ):
+                raise ValueError("smooth endpoint bounds require FP64 CPU or CUDA")
+    else:
+        try:
+            start, end = parse_speed(v_start), parse_speed(v_end)
+        except ValueError as error:
+            return invalid(error)
 
     if certify is not None:
         from .validation import _physical_constraints, verify_between_nodes
@@ -719,6 +733,9 @@ def _solve(
     _validate_constraints(constraints)
     if batch and mu:
         raise NotImplementedError("use a single path for positive mu")
+    if mu and isinstance(start,tuple):
+        from ._smooth_v2 import facade
+        return facade(paths[0],constraints,grid,start,end,mu,backend,parametrizer,return_data,margin)
     if any(map(_is_conic, constraints)):
         results = [
             _conic(

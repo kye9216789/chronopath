@@ -123,10 +123,18 @@ print(result.profile.T, result.trajectory(result.profile.T / 2))
 For example, `cp.retime(path, limits, v_start=0.2, v_end=(0., 0.5))` starts
 at a measured speed and lets the solver choose a finish up to 0.5.
 Use `(lo, None)` for no upper bound or `"free"` for `(0., None)`.
-All constraints still apply. Only exact retiming (`mu=0`) accepts nonpoint
-intervals. Positive `mu` and `TOPPRAsd` require point speeds.
+All constraints still apply. Smooth interval solves support linear and conic
+constraints on FP64 CPU and CUDA tensors. Use a fixed host grid for first-order
+Torch or JAX derivatives and check `result.diagnostics.converged` per lane.
+`TOPPRAsd` requires point speeds.
 
-For exact solves, `safety_margin=m` with `0 <= m < 1` scales both sides of
+```python
+smooth = cp.retime(path, limits, gridpoints=grid, mu=0.01,
+                   v_start=(0.1, 0.4), v_end="free", safety_margin=0.05)
+print(smooth.diagnostics.converged, smooth.profile.T)
+```
+
+For exact and smooth solves, `safety_margin=m` with `0 <= m < 1` scales both sides of
 joint velocity (including varying) and acceleration limits by `1 - m`.
 A nonzero margin requires unmodified limits containing zero. Certification
 checks the original limits. Headroom alone gives no inter-node guarantee.

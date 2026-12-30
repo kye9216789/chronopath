@@ -18,8 +18,6 @@ def validate_margin(value, mu):
         raise MarginError("expected 0 <= safety_margin < 1") from error
     if not 0 <= margin < 1 or not 0 <= value < 1:
         raise MarginError("expected 0 <= safety_margin < 1")
-    if margin and mu:
-        raise MarginError("safety_margin requires mu=0")
     return margin
 
 

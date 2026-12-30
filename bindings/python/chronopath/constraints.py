@@ -194,6 +194,15 @@ def compile_constraints(
     if discretization not in ("collocation", "interpolation"):
         raise ValueError("expected collocation or interpolation")
     reference = (velocity if velocity is not None else linear)[0]
+    if options.get("mu",0)>0 and any(isinstance(v,tuple) or isinstance(v,str) and v=="free" or hasattr(v,"ndim") for v in (start,end)):
+        from ._smooth_v2 import pack
+        blocks=[]
+        if linear is not None:
+            blocks.append((discretization,linear_rows(*linear,xp=xp),None))
+        if velocity is not None:
+            blocks.append(("node",velocity_rows(*velocity,xp=xp),None))
+        spec,p=pack(nodes,blocks,start,end,**options)
+        return (spec,p,None) if check_terminal else (spec,p)
     if reference.dtype not in (xp.float32, xp.float64):
         raise TypeError("expected float32 or float64 coefficients")
     batch = reference.shape[:-2]

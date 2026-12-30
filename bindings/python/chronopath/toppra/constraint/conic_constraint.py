@@ -23,6 +23,15 @@ class RobustLinearConstraint(ConicConstraint):
         _validate_constraints([cnst])
         if cnst.get_constraint_type() != ConstraintType.CanonicalLinear:
             raise ValueError("expected a canonical linear constraint")
+        from ...paths import _namespace
+        if _namespace(ellipsoid_axes_lengths) is not np:
+            if ellipsoid_axes_lengths.shape!=(3,):
+                raise ValueError("expected three ellipsoid axes")
+            self.ellipsoid_axes_lengths=ellipsoid_axes_lengths
+            self.base_constraint=cnst
+            self.dof=cnst.get_dof()
+            self.set_discretization_type(discretization_scheme)
+            return
         axes = np.asarray(ellipsoid_axes_lengths, dtype=float)
         if axes.shape != (3,) or not np.isfinite(axes).all():
             raise ValueError("expected three finite nonnegative ellipsoid axes")

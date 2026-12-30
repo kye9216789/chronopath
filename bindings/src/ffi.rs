@@ -1,4 +1,5 @@
 pub(crate) mod jerk;
+pub(crate) mod smooth;
 use super::{Lane, Layout, Options, Prepared};
 use std::{
     collections::VecDeque,
@@ -107,7 +108,7 @@ impl FramePrefix {
 
     fn buffer(&self, list: &Buffers, index: usize, dtype: i32) -> Checked<(&Buffer, &[i64])> {
         if list.size < size_of::<Buffers>()
-            || !(1..=5).contains(&list.len)
+            || !(1..=6).contains(&list.len)
             || index >= list.len as usize
             || self.slice(list.types, list.len as usize)?[index] != BUFFER
         {
@@ -511,7 +512,12 @@ impl FramePrefix {
     }
 }
 
-unsafe fn dispatch(frame: *const Frame, cuda: bool, is_jerk: bool) -> Result<Ptr, String> {
+enum Target {
+    Original,
+    Jerk,
+    Smooth,
+}
+unsafe fn dispatch(frame: *const Frame, cuda: bool, target: Target) -> Result<Ptr, String> {
     let api = unsafe { (*frame).prefix.api };
     let (major, minor) = unsafe { ((*api).version.major, (*api).version.minor) };
     if major != 0 || !matches!(minor, 5 | 6) {
@@ -541,7 +547,10 @@ unsafe fn dispatch(frame: *const Frame, cuda: bool, is_jerk: bool) -> Result<Ptr
         return Ok(null_mut());
     }
     let prefix = unsafe { &(*frame).prefix };
-    if is_jerk {
+    if matches!(target, Target::Smooth) {
+        return smooth::execute(prefix, cuda);
+    }
+    if matches!(target, Target::Jerk) {
         return jerk::execute(prefix, cuda);
     }
     if cuda {
@@ -554,15 +563,15 @@ unsafe fn dispatch(frame: *const Frame, cuda: bool, is_jerk: bool) -> Result<Ptr
 }
 
 pub(super) unsafe extern "C" fn handler(frame: *const Frame) -> Ptr {
-    unsafe { handle(frame, false, false) }
+    unsafe { handle(frame, false, Target::Original) }
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub(super) unsafe extern "C" fn cuda_handler(frame: *const Frame) -> Ptr {
-    unsafe { handle(frame, true, false) }
+    unsafe { handle(frame, true, Target::Original) }
 }
 
-unsafe fn handle(frame: *const Frame, cuda: bool, is_jerk: bool) -> Ptr {
+unsafe fn handle(frame: *const Frame, cuda: bool, target: Target) -> Ptr {
     if !unsafe { sized(frame, offset_of!(FramePrefix, context)) } {
         return null_mut();
     }
@@ -574,7 +583,7 @@ unsafe fn handle(frame: *const Frame, cuda: bool, is_jerk: bool) -> Ptr {
         return null_mut();
     };
     let (code, message) =
-        match std::panic::catch_unwind(|| unsafe { dispatch(frame, cuda, is_jerk) }) {
+        match std::panic::catch_unwind(|| unsafe { dispatch(frame, cuda, target) }) {
             Ok(Ok(error)) => return error,
             Ok(Err(e)) => (3, e),
             Err(_) => (13, "ChronoPath native handler panicked".into()),

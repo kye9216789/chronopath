@@ -8,6 +8,8 @@ from .constraint import _like
 
 
 def _tracing(value):
+    if _namespace(value).__name__=="torch" and value.is_cuda:
+        return _namespace(value).cuda.is_current_stream_capturing()
     if _namespace(value).__name__ != "jax.numpy":
         return False
     from jax import core
@@ -39,7 +41,7 @@ class ParametrizeConstAccel(AbstractGeometricPath):
     @classmethod
     def _from_prefix(cls, path, grid, packed, times):
         curve = cls.__new__(cls)
-        curve.path, curve.xp, curve.s = path, np, grid
+        curve.path, curve.xp, curve.s = path, _namespace(packed), grid
         curve.packed, curve.times = packed, times
         return curve
 
@@ -59,7 +61,7 @@ class ParametrizeConstAccel(AbstractGeometricPath):
 
     @property
     def path_interval(self):
-        return self.times[0], self.times[-1]
+        return self.times[..., 0], self.times[..., -1]
 
     @property
     def dof(self):

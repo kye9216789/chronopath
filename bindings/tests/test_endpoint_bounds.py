@@ -136,13 +136,13 @@ def test_invalid_per_lane(bad):
 
 @pytest.mark.parametrize(
     "backend",
-    ["cpu", "metal", "cuda", "cuda64", "cuda32"],
+    ["metal", "cuda32"],
 )
 @pytest.mark.parametrize("speed", ["free", (0, 0.5)])
 def test_smooth_rejection_before_dispatch(backend, speed):
     for rows in ([ACC], [c.RobustLinear(ACC, [0.1] * 3)]):
         with pytest.raises(
-            ValueError, match="interval/free endpoint speeds require mu=0"
+            ValueError, match="FP64"
         ):
             cp.retime(
                 LINE, rows, mu=0.01, backend=backend, v_start=speed, certify="sample"
