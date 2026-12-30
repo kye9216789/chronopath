@@ -1,6 +1,8 @@
 """Pointwise canonical constraints and their optional interval contracts."""
 
+from copy import copy
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 
@@ -52,9 +54,37 @@ class Checker:
     constant: bool
     conic: bool | None
     second_order: bool = False
+    axes: object = None
+    strict: bool = False
+    acceleration: bool = False
 
 
-def checker(c, index):
+def strict_params(constraint):
+    from .enclosed import _finite
+    from .robot import RobotModel
+
+    if not isinstance(constraint, SecondOrderConstraint):
+        return constraint._raw_params
+
+    def checked(callback, name):
+        def evaluate(*args):
+            result = callback(*args)
+            _finite(result, name)
+            return result
+
+        return evaluate
+
+    local = copy(constraint)
+    for name in ("inv_dyn", "constraint_F", "constraint_g", "custom_term"):
+        callback = getattr(local, name)
+        if callback is not None and not isinstance(callback, RobotModel):
+            setattr(local, name, checked(callback, name))
+    return local._raw_params
+
+
+def checker(c, index, *, strict=False):
+    axes = None
+    acceleration = False
     conic = isinstance(c, ConicConstraint)
     if not isinstance(c, (LinearConstraint, ConicConstraint)) or isinstance(
         c, (JointVelocityConstraint, SecondOrderConstraint, JointAccelerationConstraint)
@@ -88,6 +118,13 @@ def checker(c, index):
 
         def evaluate(path, z):
             return c._params(path, z, False)
+
+        if strict:
+            axes = c.ellipsoid_axes_lengths
+            acceleration = type(base) is JointAccelerationConstraint
+            evaluate = strict_params(base)
+            provider = getattr(base, "continuous_bounds", None)
+            conic = False
     elif type(c) is LinearConstraint:
         if (
             _canonical_override(c) is not None
@@ -118,6 +155,9 @@ def checker(c, index):
         constant,
         conic,
         second_order,
+        axes,
+        strict,
+        acceleration,
     )
 
 
@@ -194,8 +234,43 @@ def normalize(raw, n, conic):
     return tuple(fields)
 
 
+def violates(row, fields, i, j, u, x):
+    if isinstance(j, tuple):
+        index, side = j
+        value = (u, x)[index]
+        bound = fields[-2 + index][i, side]
+        return value < bound if side == 0 else value > bound
+
+    a, b, c, matrix, *rest = fields
+
+    def affine(p, q, r):
+        return Fraction(p) * u + Fraction(q) * x + Fraction(r)
+
+    if row.conic:
+        slack = -affine(a[i, j], b[i, j], c[i, j])
+        projection = (affine(*column) for column in matrix[i, j].T)
+    else:
+        slack = Fraction(rest[0][i, j]) - sum(
+            Fraction(weight) * affine(p, q, r)
+            for weight, p, q, r in zip(matrix[i, j], a[i], b[i], c[i])
+        )
+        if row.axes is None:
+            return slack < 0
+        projection = (Fraction(v) * t for v, t in zip(row.axes, (u, x, 1)))
+    return slack < 0 or slack**2 < sum(v**2 for v in projection)
+
+
 def sample_rows(row, path, z, u, x):
-    fields = normalize(row.evaluate(path, z), len(z), row.conic)
+    raw = tuple(row.evaluate(path, z))
+    if row.strict:
+        from .enclosed import _finite
+
+        for field in raw:
+            if field is not None:
+                _finite(field, "continuous field")
+    fields = normalize(raw, len(z), row.conic)
+    if row.axes is not None and fields[0] is None:
+        raise ValueError("robust constraints require canonical inequality rows")
     a, b, c, matrix, *rest = fields
     gaps = []
     with np.errstate(over="ignore", invalid="ignore"):
@@ -210,28 +285,42 @@ def sample_rows(row, path, z, u, x):
                 gap = -y - np.hypot.reduce(projection, axis=-1)
             else:
                 gap = rest[0] - (matrix @ y[..., None])[..., 0]
+                if row.axes is not None:
+                    radius = np.hypot(
+                        np.hypot(row.axes[0] * u, row.axes[1] * x), row.axes[2]
+                    )
+                    gap -= radius[:, None]
             gap = np.where(np.isfinite(gap), gap, np.nan)
             for j, values in enumerate(gap.T):
-                gaps.append((f"{row.name} row {j} (raw residual units)", values))
-        for label, v, bound in zip(
-            ("u (d²s/dt²)", "x ((ds/dt)²)"), (u, x), fields[-2:]
+                gaps.append((f"{row.name} row {j} (raw residual units)", values, j))
+        for index, (label, v, bound) in enumerate(
+            zip(("u (d²s/dt²)", "x ((ds/dt)²)"), (u, x), fields[-2:])
         ):
             if bound is not None:
-                for side, values in (
-                    ("lower", v - bound[:, 0]),
-                    ("upper", bound[:, 1] - v),
+                for side, (name, values) in enumerate(
+                    (
+                        ("lower", v - bound[:, 0]),
+                        ("upper", bound[:, 1] - v),
+                    )
                 ):
-                    gaps.append((f"{row.name} {label} {side}", values))
+                    gaps.append((f"{row.name} {label} {name}", values, (index, side)))
     return fields, gaps
 
 
-def checked_box(pair, samples, *, bound=False):
+def checked_box(pair, samples, *, bound=False, strict=False):
     if (
         not isinstance(pair, (tuple, list, np.ndarray))
         or (isinstance(pair, np.ndarray) and pair.ndim == 0)
         or len(pair) != 2
     ):
         raise ValueError("expected lower and upper envelope")
+    if strict:
+        from .enclosed import _finite
+
+        for side in pair:
+            if type(side) is not np.ndarray:
+                raise ValueError("expected ndarray envelope")
+            _finite(side, "envelope")
     lo, hi = map(array, pair)
     if lo.shape != samples.shape[1:] or hi.shape != lo.shape or not np.all(lo <= hi):
         raise ValueError("invalid envelope shape or order")
@@ -258,6 +347,8 @@ def boxes(row, path, left, right, fields, selection):
         result.append(
             None
             if v is None
-            else checked_box(pair, v[selection], bound=j >= len(fields) - 2)
+            else checked_box(
+                pair, v[selection], bound=j >= len(fields) - 2, strict=row.strict
+            )
         )
     return result
