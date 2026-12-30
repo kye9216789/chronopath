@@ -252,6 +252,49 @@ def pack(
     return spec, xp.concatenate(parts, -1)
 
 
+def _checked_constraint(c, backend, ref):
+    from copy import copy
+
+    from .toppra.constraint import JointVelocityConstraintVarying, RobustLinearConstraint
+    from .toppra.constraint.constraint import _canonical_params
+    from .toppra.constraint.linear_constraint import _canonical_override, _leaves
+
+    def checked(values):
+        for v in _leaves(values):
+            if v is None or type(v) in (float, int):
+                continue
+            if getattr(v, "dtype", None) != _namespace(v).float64:
+                raise ValueError("expected FP64 smooth callback values")
+            if _namespace(v) is not np:
+                validate_arrays(backend, ref, v)
+        return values
+
+    if isinstance(c, RobustLinearConstraint):
+        result = copy(c)
+        result.base_constraint = _checked_constraint(c.base_constraint, backend, ref)
+        return result
+    override = _canonical_override(c)
+    if override is not None:
+        result = copy(c)
+        result.compute_constraint_params = lambda path, grid: checked(
+            tuple(_canonical_params(override, path, grid))
+        )
+        return result
+    if isinstance(c, JointVelocityConstraintVarying):
+        result = copy(c)
+        result.vlim_func = lambda s: checked(c.vlim_func(s))
+        return result
+    params = getattr(c, "params", None)
+    if isinstance(params, tuple) and params and callable(params[0]):
+        result = copy(c)
+        result.params = (
+            lambda path, grid: checked(tuple(params[0](path, grid))),
+            *params[1:],
+        )
+        return result
+    return c
+
+
 def facade(
     path, constraints, grid, start, end, mu, backend, parametrizer, return_data, margin
 ):
@@ -268,6 +311,7 @@ def facade(
         DiscretizationType,
         RobustLinearConstraint,
         JointAccelerationConstraint,
+        JointVelocityConstraint,
         LinearConstraint,
     )
     from .toppra.constraint.constraint import _is_conic
@@ -277,6 +321,7 @@ def facade(
     from .paths import PiecewisePolynomial
 
     s, jets = _sample(path, grid, smooth_backend=backend)
+    original_path, original_jets = path, jets
     ref = jets[0]
     if _namespace(ref) is np:
         ref = next((v for v in (*start, *end) if _namespace(v) is not np), ref)
@@ -300,7 +345,8 @@ def facade(
         )
 
     ordinary = []
-    for c in constraints:
+    for constraint in constraints:
+        c = _checked_constraint(constraint, backend, ref)
         if not _is_conic(c):
             ordinary.append(c)
             continue
@@ -329,9 +375,9 @@ def facade(
             axes = xp.where((axes >= 0) & xp.isfinite(axes), axes, xp.nan)
             matrix = xp.broadcast_to(xp.diag(axes), (*values.shape[:-1], 3, 3))
         else:
-            if _namespace(jets[0]) is not np:
+            if _namespace(original_jets[0]) is not np:
                 raise NotImplementedError("canonical callbacks require host geometry")
-            a, b, d, p, u, x = c.compute_constraint_params(path, grid)
+            a, b, d, p, u, x = c.compute_constraint_params(original_path, grid)
             a, b, d, p = map(np.asarray, (a, b, d, p))
             if (
                 a.ndim != 2
@@ -351,10 +397,14 @@ def facade(
             ):
                 kind = "paired"
         blocks.append((kind, values, matrix))
-    for kind, rows in _blocks(path, ordinary, grid, jets):
-        blocks.append(
-            ("node" if kind == "node" else scheme(kind), _like(rows, ref), None)
-        )
+    for c in ordinary:
+        native = isinstance(c, (JointAccelerationConstraint, JointVelocityConstraint))
+        native = native and _canonical_override(c) is None
+        row_path, row_jets = (path, jets) if native else (original_path, original_jets)
+        for kind, rows in _blocks(row_path, [c], grid, row_jets):
+            blocks.append(
+                ("node" if kind == "node" else scheme(kind), _like(rows, ref), None)
+            )
     spec, p = pack(
         grid,
         blocks,
@@ -385,19 +435,17 @@ def facade(
         )[int(code)]
         return RetimeResult(status, None, None, diag, data)
     x, u = y[..., : len(grid)], y[..., len(grid) : -1]
-    sd = clock._speeds(xp, x)
+    sd = xp.where(ok[..., None], clock._speeds(xp, x), xp.nan)
 
-    def endpoint(pair, speed):
-        lo, hi = pair
-        if lo is hi and hasattr(lo, "shape"):
-            return xp.where(ok, lo, speed)
-        return speed
+    def endpoint(offset, speed):
+        lo, hi = p[..., offset], p[..., offset + 1]
+        return xp.where(ok & (lo == hi), 0.5 * (lo + hi), speed)
 
     sd = xp.concatenate(
         (
-            endpoint(start, sd[..., 0])[..., None],
+            endpoint(0, sd[..., 0])[..., None],
             sd[..., 1:-1],
-            endpoint(end, sd[..., -1])[..., None],
+            endpoint(2, sd[..., -1])[..., None],
         ),
         -1,
     )

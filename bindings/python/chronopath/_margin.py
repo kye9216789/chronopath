@@ -59,7 +59,8 @@ def tighten(constraints, margin):
 
     def clone(c):
         if type(c) is JointVelocityConstraintVarying:
-            result = JointVelocityConstraintVarying(lambda s: scaled(c.vlim_func(s)))
+            result = JointVelocityConstraintVarying(c.vlim_func)
+            result._limit_transform = scaled
         elif type(c) is JointVelocityConstraint:
             result = JointVelocityConstraint(scaled(c.vlim))
         else:

@@ -259,11 +259,17 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
         LinearConstraint.__init__(self)
         self.vlim_func = vlim_func
 
+    _limit_transform = None
+
+    def _sample_limit(self, s):
+        value = self.vlim_func(s)
+        return value if self._limit_transform is None else self._limit_transform(value)
+
     def get_dof(self):
         """Use sampled limits when available, or probe zero if in domain."""
         if self.dof is None:
             try:
-                limits = self.vlim_func(0.0)
+                limits = self._sample_limit(0.0)
             except ValueError:
                 return None
             return len(_limits(limits))
@@ -271,7 +277,7 @@ class JointVelocityConstraintVarying(JointVelocityConstraint):
 
     def limits(self, grid, tangent, *, one_sided=False):
         host = _namespace(tangent) is np
-        values = [_limits(self.vlim_func(s), one_sided=one_sided or host) for s in grid]
+        values = [_limits(self._sample_limit(s), one_sided=one_sided or host) for s in grid]
         bounds = _tensor_array(values)
         if _namespace(bounds) is np:
             bounds = np.stack(values)

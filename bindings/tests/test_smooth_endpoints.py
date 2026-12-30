@@ -365,7 +365,7 @@ def derivative(xp, f, v):
     if xp.__name__ == "torch":
         v = v.requires_grad_()
         return torch.autograd.grad(f(v), v)[0].item()
-    return float(jax.grad(f)(v))
+    return jax.grad(f)(v).item()
 
 
 @pytest.mark.parametrize("v,status", [(-0.1, "InvalidInput"), (2.0, "Infeasible")])
@@ -574,3 +574,139 @@ if CUDA:
         base = c.JointAccelerationConstraint([1.0] if axes else cpu)
         with pytest.raises(ValueError):
             smooth_case(a(0.1), rows=[c.RobustLinear(base, cpu) if axes else base])
+
+
+@pytest.mark.parametrize("at_end", [False, True])
+@pytest.mark.parametrize("component", ["sd", "duration", "prefix", "velocity"])
+def test_repeated_stop_index(arrays, at_end, component):
+    from chronopath.toppra import PolynomialPath
+
+    xp, a = arrays
+
+    def f(z):
+        tie = (z[0], z[0])
+        other = (0.1, 0.55)
+        r = cp.retime(
+            PolynomialPath([0.0, 1.0]),
+            [c.JointAccelerationConstraint([1.0])],
+            gridpoints=(0.0, 0.24, 0.55, 0.82, 1.0),
+            mu=0.01,
+            backend=DEVICE,
+            v_start=other if at_end else tie,
+            v_end=tie if at_end else other,
+        )
+        if component == "sd":
+            return r.profile.sd[-1 if at_end else 0]
+        if component == "duration":
+            return r.profile.T
+        if component == "prefix":
+            return r.trajectory.times[1]
+        return r.trajectory(a(0.1), 1)
+
+    h = 1e-5
+    fd = (-3 * f(a([0.0])) + 4 * f(a([h])) - f(a([2 * h]))) / (2 * h)
+    assert derivative(xp, f, a([0.0])) == pytest.approx(float(fd), abs=1e-6)
+
+
+@pytest.mark.parametrize("robust", [False, True])
+@pytest.mark.parametrize("free", [False, True])
+def test_host_canonical_tensor_endpoint(arrays, robust, free):
+    from chronopath.toppra import PolynomialPath
+
+    xp, a = arrays
+    row = c.LinearConstraint(ubound=[-1.0, 1.0])
+    if robust:
+        base = c.JointAccelerationConstraint([2.0])
+        base.compute_constraint_params = c.JointAccelerationConstraint(
+            [1.0], 0
+        ).compute_constraint_params
+        row = c.RobustLinear(base, [0.02] * 3)
+
+    def f(v):
+        r = cp.retime(
+            PolynomialPath([0.0, 1.0]),
+            [row],
+            gridpoints=GRID,
+            mu=0.01,
+            backend=DEVICE,
+            v_start="free" if free else v,
+            v_end=(v, 0.55) if free else (0.1, 0.55),
+        )
+        return r.profile.T + r.trajectory(r.profile.T / 2)
+
+    h = 1e-5
+    fd = (f(a(0.1 + h)) - f(a(0.1 - h))) / (2 * h)
+    assert derivative(xp, f, a(0.1)) == pytest.approx(float(fd), abs=1e-6)
+
+
+def callback_case(value, kind, start, backend, mu=0.01):
+    from chronopath.toppra import PolynomialPath
+
+    if kind == "canonical":
+        row = c.LinearConstraint(lambda p, g: (None,) * 5 + (value, None))
+    else:
+        row = c.JointVelocityConstraintVarying(lambda s: [value])
+    return cp.retime(
+        PolynomialPath([0.0, 1.0]),
+        [c.JointAccelerationConstraint([1.0]), row],
+        gridpoints=GRID,
+        mu=mu,
+        v_start=start,
+        v_end=(0.1, 0.55),
+        backend=backend,
+        safety_margin=0.05 if kind == "margin" else 0.0,
+    )
+
+
+@pytest.mark.parametrize("kind", ["varying", "margin", "canonical"])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.bool_])
+def test_raw_callback_precision(arrays, kind, dtype):
+    _, a = arrays
+    value = np.array([-1, 1], dtype=dtype) if kind == "canonical" else dtype(0.5)
+    with pytest.raises(ValueError, match="FP64"):
+        callback_case(value, kind, a(0.1), DEVICE)
+
+
+@pytest.mark.parametrize("kind", ["varying", "margin", "canonical"])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.bool_])
+def test_numpy_raw_callback_precision(kind, dtype):
+    value = np.array([0, 1], dtype=dtype) if kind == "canonical" else dtype(0.5)
+    with pytest.raises(ValueError, match="FP64"):
+        callback_case(value, kind, "free", "cpu")
+    assert callback_case(value, kind, "free", "cpu", mu=0.0).status == "Ok"
+
+
+@pytest.mark.parametrize("kind", ["varying", "margin", "canonical"])
+def test_tensor_callback_precision(arrays, kind):
+    xp, a = arrays
+    data = [-1.0, 1.0] if kind == "canonical" else 0.5
+    bad = a(data)
+    bad = bad.float() if xp.__name__ == "torch" else bad.astype(xp.float32)
+    with pytest.raises(ValueError, match="FP64"):
+        callback_case(bad, kind, a(0.1), DEVICE)
+    if CUDA:
+        cpu = (
+            torch.tensor(data, dtype=torch.float64)
+            if xp.__name__ == "torch"
+            else jax.device_put(np.asarray(data), jax.devices("cpu")[0])
+        )
+        with pytest.raises(ValueError, match="device"):
+            callback_case(cpu, kind, a(0.1), DEVICE)
+
+
+def test_tied_lanes(arrays):
+    xp, a = arrays
+
+    def f(q):
+        return smooth_case((q[:, 0], q[:, 1])).profile.sd[:, 0]
+
+    q = a([[0.0, 0.0], [0.1, 0.55], [-0.1, -0.1]])
+    if xp.__name__ == "torch":
+        sd = f(q.requires_grad_())
+        grad = torch.autograd.grad(sd[0], q)[0].cpu().numpy()
+        sd = sd.detach().cpu().numpy()
+    else:
+        sd = np.asarray(jax.jit(f)(q))
+        grad = np.asarray(jax.grad(lambda z: f(z)[0])(q))
+    assert sd[0] == 0.0 and 0.1 < sd[1] < 0.55 and np.isnan(sd[2])
+    np.testing.assert_allclose(grad, [[0.5, 0.5], [0.0, 0.0], [0.0, 0.0]])
