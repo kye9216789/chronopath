@@ -146,6 +146,8 @@ def pack(
                 add(1, slice(1, None))
             elif scheme == "node":
                 add(2, slice(-1, None))
+            elif scheme == "paired":
+                continue
             elif scheme == "collocation":
                 add(3, slice(-1, None))
             else:
@@ -251,7 +253,7 @@ def facade(
                 shifted = right[..., 0] + step[:, None] * right[..., 1]
                 right = xp.stack((shifted, right[..., 1], right[..., 2]), -1)
                 values = xp.concatenate((values, right), 1)
-                kind = "collocation"
+                kind = "paired"
             axes = _like(c.ellipsoid_axes_lengths, ref)
             axes = xp.where((axes >= 0) & xp.isfinite(axes), axes, xp.nan)
             matrix = xp.broadcast_to(xp.diag(axes), (*values.shape[:-1], 3, 3))
@@ -273,8 +275,8 @@ def facade(
             matrix = _like(p[:, : a.shape[1]].swapaxes(-1, -2), ref)
             if u is not None or x is not None:
                 ordinary.append(LinearConstraint(ubound=u, xbound=x))
-            if getattr(c, "interpolation_rows_paired", False):
-                kind = "collocation"
+            if kind == "interpolation" and getattr(c, "interpolation_rows_paired", False):
+                kind = "paired"
         blocks.append((kind, values, matrix))
     for kind, rows in _blocks(path, ordinary, grid, jets):
         blocks.append(
