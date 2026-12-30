@@ -42,6 +42,12 @@ D double det(double a, double b, double c, double d) {
     double p = a * b;
     return fma(-c, d, p) + fma(a, b, -p);
 }
+D double normPair(double x, double y) {
+    double large = fmax(fabs(x), fabs(y)), small = fmin(fabs(x), fabs(y));
+    if (isfinite(x) && isfinite(y) && small <= 0x1p-27 * large)
+        return large;
+    return hypot(x, y);
+}
 struct Vec {
     double a, b, c;
     D double operator[](int i) const { return i == 0 ? a : i == 1 ? b : c; }
@@ -102,7 +108,7 @@ struct Face {
     D double norm(double x, double y) const {
         double s = 0;
         for (int j = 0; j < count; j++)
-            s = hypot(s, eval(j, x, y));
+            s = normPair(s, eval(j, x, y));
         return s;
     }
 };
@@ -342,7 +348,7 @@ FN bool saturated(Stage &s, const Face &f) {
         double norm = 0;
         for (int j = 0; j < f.count; j++)
             if (t.parallel(z[j], k))
-                norm = hypot(norm, z[j][k]);
+                norm = normPair(norm, z[j][k]);
         if (norm != fabs(t[k]))
             return false;
     }
@@ -392,7 +398,7 @@ FN void Stage::build(Face *start, bool reverse, double margin) {
             peak = fmax(peak, v.peak());
             if (v.a || v.b)
                 constant = false;
-            norm = hypot(norm, v.c);
+            norm = normPair(norm, v.c);
         }
         if (margin)
             t.c = nextafter(t.c - margin * peak, -INF);
@@ -554,7 +560,7 @@ FN bool Stage::tangent(double x, Range dy) const {
         for (Face *f = head; f; f = f->next) {
             double t = fma(f->t.a, u, f->t.b * v), norm = 0;
             for (int j = 0; j < f->count; j++)
-                norm = hypot(norm, fma(f->z[j].a, u, f->z[j].b * v));
+                norm = normPair(norm, fma(f->z[j].a, u, f->z[j].b * v));
             if (!isfinite(t) || !(t >= norm)) {
                 good = false;
                 break;
@@ -715,7 +721,7 @@ FN int Lane::extremum(double v, double u, double sign, Face *out) {
         double size = fabs(f->t.b), curve = 0;
         for (int j = 0; j < f->count; j++) {
             double b = f->z[j].b;
-            size = hypot(size, b);
+            size = normPair(size, b);
             curve += b * b;
         }
         if (fabs(first.b) > 512 * eps * fmax(size, fabs(first.a)) ||

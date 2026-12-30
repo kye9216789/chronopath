@@ -775,3 +775,46 @@ fn conic_neighbors_across_blocks() {
         }
     }
 }
+
+#[test]
+fn tilted_parabola_batch() {
+    let l = layout(&[1.], 0, &[[1, 3, 0, 2]]);
+    let mut p = vec![];
+    let mut add =
+        |tilt, slope| p.extend([0.5, 0.5, 0., 1., -1., 0., 1., 1., 0., -1., tilt, slope, 0.]);
+    for slope in [0.3, 0.7, 1.5, 2., 2.3, 3., 5.] {
+        for i in 1..=100 {
+            add(i as f64 / 1000., slope);
+        }
+    }
+    let mut state = 112u64;
+    let mut rand = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    for _ in 0..3000 {
+        add(0.001 + 0.099 * rand(), 0.1 + rand());
+    }
+    let cpu = solve_batch(&l, &p).unwrap();
+    let gpu = solve_batch_cuda(&l, &p).unwrap();
+    for (i, lane) in p.chunks_exact(l.input_width()).enumerate() {
+        assert_eq!(cpu.status[i], 0);
+        assert_eq!(gpu.status[i], 0, "{i} {lane:?}");
+    }
+    let y = compare(&cpu.y, &gpu.y);
+    let state = compare(&cpu.state, &gpu.state);
+    println!("tilted {y:e} {state:e}");
+    for mode in [1, 2] {
+        let seed = vec![0.25; if mode == 1 { p.len() } else { cpu.y.len() }];
+        let a = products_batch(&l, &p, &cpu.state, &cpu.status, mode, &seed).unwrap();
+        let b = products_batch_cuda(&l, &p, &gpu.state, &gpu.status, mode, &seed).unwrap();
+        for (i, (&x, &z)) in a.product_status.iter().zip(&b.product_status).enumerate() {
+            assert_eq!(x, z, "{i} {:?}", &p[i * 13..i * 13 + 13]);
+        }
+        let error = compare(&a.out, &b.out);
+        println!(
+            "tilted mode {mode} error {error:e} regular {}",
+            a.product_status.iter().filter(|&&s| s == 0).count()
+        );
+    }
+}
