@@ -1,7 +1,7 @@
 #![cfg(all(feature = "cuda", target_os = "linux"))]
 use chronopath::{
     barrier::Options,
-    cuda::{has_cuda, smooth_v2::*},
+    cuda::{Error, has_cuda, smooth_v2::*},
     smooth_v2::{products_batch, solve_batch},
 };
 use std::{
@@ -546,6 +546,92 @@ fn sm89_resources() {
     println!("{log}");
 }
 #[test]
+fn raw_buffer_overlap() {
+    let mut dev = Device::new();
+    let stream = dev.stream;
+    let program = unsafe { Program::for_stream(stream, 0).unwrap() };
+    let l = layout(&[1.25], 0, &[]);
+    let bytes = forward_scratch_bytes(&l, 1).unwrap();
+    let p = dev.put(&[0.5f64, 0.5, 0.75, 0.75, 0., 0., 0., 0.]);
+    let out = p.wrapping_add(4);
+    let state = dev.alloc::<f64>(l.state_width());
+    let status = dev.alloc::<i32>(1);
+    let b = Buffers {
+        h: dev.put(l.spans()) as _,
+        rows: out.wrapping_add(1) as _,
+        p: p as _,
+        out: out as _,
+        state: state as _,
+        status: status as _,
+        scratch: dev.alloc::<u8>(bytes) as _,
+        ..Default::default()
+    };
+    let forward = |buffers| unsafe { program.launch_forward_raw(stream, &l, 1, buffers, bytes) };
+    forward(b).unwrap();
+    assert_eq!(dev.get(status, 1), [0]);
+    let seed = dev.put(&[1f64, 1., 0., 0.]);
+    let product_status = dev.alloc::<i32>(1);
+    let state_bits = || dev.get(state.cast::<u64>(), l.state_width());
+    let saved = state_bits();
+    let push = Buffers {
+        prior: b.status,
+        status: product_status as _,
+        seed: seed as _,
+        ..b
+    };
+    let products =
+        |mode, buffers| unsafe { program.launch_products_raw(stream, &l, 1, mode, buffers, bytes) };
+    products(1, push).unwrap();
+    assert_eq!(dev.get(product_status, 1), [0]);
+    compare(&dev.get(out, 4), &[1., 0., -0.8, -0.8]);
+    for mode in [1, 2] {
+        products(mode, Buffers { seed: b.p, ..push }).unwrap();
+        assert_eq!(dev.get(product_status, 1), [0]);
+        for buffers in [
+            Buffers {
+                out: push.seed,
+                ..push
+            },
+            Buffers {
+                out: b.state + 8,
+                ..push
+            },
+            Buffers {
+                status: push.prior,
+                ..push
+            },
+            Buffers {
+                seed: b.scratch,
+                ..push
+            },
+        ] {
+            assert_eq!(products(mode, buffers), Err(Error::Shape));
+            assert_eq!(state_bits(), saved);
+        }
+    }
+    for buffers in [
+        Buffers { out: b.p, ..b },
+        Buffers { h: b.state, ..b },
+        Buffers {
+            out: b.out - 8,
+            ..b
+        },
+        Buffers {
+            state: b.scratch,
+            ..b
+        },
+        Buffers { status: b.out, ..b },
+        Buffers {
+            status: b.out + 28,
+            ..b
+        },
+    ] {
+        assert_eq!(forward(buffers), Err(Error::Shape));
+        assert_eq!(state_bits(), saved);
+    }
+}
+
+#[test]
 fn raw_stream_reuse() {
     let mut dev = Device::new();
     let stream = dev.stream;
@@ -625,6 +711,11 @@ fn raw_stream_reuse() {
         .each_ref()
         .map(|x| std::ptr::from_ref(x).cast_mut().cast::<c_void>());
     assert!(unsafe { program.launch_forward_raw(stream, &l, 1, b, bytes - 1) }.is_err());
+    let overlapping_rows = Buffers { rows: b.out, ..b };
+    assert_eq!(
+        unsafe { program.launch_forward_raw(stream, &l, 1, overlapping_rows, bytes) },
+        Err(Error::Shape)
+    );
     let mut graph = null_mut();
     let mut exec = null_mut();
     driver!(

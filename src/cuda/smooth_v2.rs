@@ -182,20 +182,37 @@ impl Program {
         if stream.is_null() || scratch_bytes < bytes[8] {
             return Err(Error::Shape);
         }
-        for (i, p) in [
-            b.h, b.rows, b.p, b.out, b.state, b.status, b.seed, b.prior, b.scratch,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let spans = [
+            (b.h, bytes[0], false),
+            (b.rows, bytes[1], false),
+            (b.p, bytes[2], false),
+            (b.out, bytes[3], true),
+            (b.state, bytes[4], args.mode == 0),
+            (b.status, bytes[5], true),
+            (b.seed, bytes[6], false),
+            (b.prior, bytes[7], false),
+            (b.scratch, bytes[8], true),
+        ];
+        for (i, &(start, len, writable)) in spans.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
             let alignment = match i {
                 1 | 5 | 7 => 4,
                 _ => 8,
             };
-            if bytes[i] != 0
-                && (p == 0 || p % alignment != 0 || p.checked_add(bytes[i] as u64).is_none())
-            {
+            if start == 0 || start % alignment != 0 {
                 return Err(Error::Shape);
+            }
+            let end = start.checked_add(len as u64).ok_or(Error::Shape)?;
+            for &(other, size, writes) in &spans[..i] {
+                if size == 0 || !(writable || writes) {
+                    continue;
+                }
+                let other_end = other.checked_add(size as u64).ok_or(Error::Shape)?;
+                if start < other_end && other < end {
+                    return Err(Error::Shape);
+                }
             }
         }
         args.buffers = b;
