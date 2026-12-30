@@ -8,6 +8,22 @@ import numpy as np
 from .paths import AbstractGeometricPath, PiecewisePolynomial, UnivariateSpline
 
 
+def _require_binary64():
+    """Check gradual underflow and both sides of a nearest-even midpoint."""
+    tiny = np.float64(float.fromhex("0x1p-1022"))
+    half_ulp = np.float64(float.fromhex("0x1p-53"))
+    with np.errstate(under="ignore"):
+        half_tiny = tiny * 0.5
+        if (
+            half_tiny + half_tiny != tiny
+            or 1.0 + half_ulp != 1.0
+            or 1.0 + 1.5 * half_ulp == 1.0
+        ):
+            raise ValueError(
+                "certification requires gradual underflow and round-to-nearest binary64"
+            )
+
+
 def _finite(value, name, shape=None):
     if isinstance(value, (tuple, list)):
         for item in value:
@@ -79,6 +95,8 @@ class EnclosedPath(AbstractGeometricPath):
         d = self.path.dof
         if isinstance(d, (bool, np.bool_)) or index(d) <= 0:
             raise ValueError("expected positive path dimension")
+        if getattr(self.path, "frame", self.frame) != self.frame:
+            raise ValueError("path and certificate frames must agree")
         if self.frame == "joint":
             if self.pose is not None:
                 raise ValueError("pose requires a body or spatial frame")
@@ -110,7 +128,12 @@ class EnclosedPath(AbstractGeometricPath):
         self.jets(knots[0])
         if self.pose is not None:
             n = 3 if d == 3 else 4
-            _finite(self.pose(knots[0]), "pose", (n, n))
+            for knot in knots:
+                matrix = _finite(self.pose(knot), "pose", (n, n))
+                if n == 4 and not np.array_equal(matrix[3], [0.0, 0.0, 0.0, 1.0]):
+                    raise ValueError("expected homogeneous pose")
+                if not np.linalg.det(matrix[:3, :3]) > 0:
+                    raise ValueError("expected orientation-preserving pose")
 
     @property
     def path_interval(self):
@@ -159,6 +182,7 @@ def taylor_bounds(a, b, coefficients, tangent_error, curvature_error):
     ]
 
     def bounds(left, right):
+        _require_binary64()
         _finite((left, right), "Taylor query", (2,))
         if not a <= left <= right <= b:
             raise ValueError("interval outside Taylor domain")

@@ -190,6 +190,8 @@ def test_frame_contract():
         dict(frame="world"),
         dict(frame="body"),
         dict(frame="spatial", pose=lambda s: np.eye(3)),
+        dict(frame="body", pose=lambda s: np.diag([-1.0, 1.0, 1.0, 1.0])),
+        dict(frame="body", pose=lambda s: np.diag([1.0, 1.0, 1.0, 0.0])),
         dict(pose=Body.pose),
     ):
         with pytest.raises(ValueError):

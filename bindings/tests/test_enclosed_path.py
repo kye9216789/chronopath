@@ -333,3 +333,19 @@ def test_clock_overshoot_cannot_skip_a_join():
     report = verify(A, path=path, profile=curve)
     assert report.stages[0].verdict == "sampled"
     assert report.stages[1].verdict == "violated"
+
+
+def test_subnormal_projection():
+    from importlib.util import find_spec
+
+    row = c.LinearConstraint([0.0], [0.0], [np.finfo(float).tiny], [[0.25]], [0.0])
+    assert verify(row).verdict == "violated"
+    if find_spec("torch") is not None:
+        import torch
+
+        try:
+            if torch.set_flush_denormal(True):
+                with pytest.raises(ValueError, match="gradual underflow"):
+                    verify(row)
+        finally:
+            torch.set_flush_denormal(False)

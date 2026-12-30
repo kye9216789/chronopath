@@ -9,7 +9,7 @@ import numpy as np
 from . import _native
 from .clock import _stage_data
 from .grid import _mesh
-from .enclosed import EnclosedPath, _finite
+from .enclosed import EnclosedPath, _finite, _require_binary64
 from .paths import PiecewisePolynomial, _namespace
 from .retime import Profile, _host, _path_reference
 
@@ -1174,6 +1174,7 @@ def verify_between_nodes(
     enclosed = isinstance(path, EnclosedPath)
     mismatch = False
     if enclosed:
+        _require_binary64()
         if remainders is not None:
             raise ValueError("cannot combine EnclosedPath with remainders")
         constraints = tuple(constraints)
