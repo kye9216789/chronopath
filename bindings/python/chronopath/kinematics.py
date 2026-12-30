@@ -68,6 +68,7 @@ def joint_constraints(nodes, q_s, q_ss, v_lo, v_hi, a_lo, a_hi, *, xp, **options
         raise ValueError("expected matching path derivatives")
     return compile_constraints(
         nodes,
+        _problem_points=True,
         velocity=(q_s, v_lo, v_hi),
         linear=(q_s, q_ss, 0, a_lo, a_hi),
         xp=xp,

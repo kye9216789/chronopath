@@ -8,6 +8,8 @@ from .constraint import _like
 
 
 def _tracing(value):
+    if _namespace(value).__name__ == "torch" and value.is_cuda:
+        return _namespace(value).cuda.is_current_stream_capturing()
     if _namespace(value).__name__ != "jax.numpy":
         return False
     from jax import core
@@ -21,6 +23,8 @@ def _check(valid, message):
 
 
 class ParametrizeConstAccel(AbstractGeometricPath):
+    _speeds = None
+
     @staticmethod
     def _prefixes(grid, profiles):
         x = profiles[:, :len(grid)]
@@ -39,7 +43,7 @@ class ParametrizeConstAccel(AbstractGeometricPath):
     @classmethod
     def _from_prefix(cls, path, grid, packed, times):
         curve = cls.__new__(cls)
-        curve.path, curve.xp, curve.s = path, np, grid
+        curve.path, curve.xp, curve.s = path, _namespace(packed), grid
         curve.packed, curve.times = packed, times
         return curve
 
@@ -53,13 +57,14 @@ class ParametrizeConstAccel(AbstractGeometricPath):
             raise ValueError("expected one speed per node")
         _check(velocities >= 0, "negative path speed")
         self.packed = velocities**2 if packed is None else packed
-        state = clock.evaluate(self.s, self.packed, self.s[:1] * 0)
+        self._speeds = velocities if packed is not None else None
+        state = clock.evaluate(self.s, self.packed, self.s[:1] * 0, _speeds_override=self._speeds)
         _check(state.profile_valid, "invalid time profile")
         self.times = state.prefix
 
     @property
     def path_interval(self):
-        return self.times[0], self.times[-1]
+        return self.times[..., 0], self.times[..., -1]
 
     @property
     def dof(self):
@@ -97,7 +102,9 @@ class ParametrizeConstAccel(AbstractGeometricPath):
     def __call__(self, t, order=0):
         if order not in (0, 1, 2):
             raise ValueError("expected order 0, 1 or 2")
-        state = trajectory.evaluate(self.path, self.s, self.packed, _like(t, self.s))
+        state = trajectory.evaluate(
+            self.path, self.s, self.packed, _like(t, self.s), _speeds_override=self._speeds
+        )
         _check(state.valid, "invalid trajectory query")
         value = state[order]
         mask = state.valid.reshape(

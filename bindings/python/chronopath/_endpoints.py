@@ -57,3 +57,13 @@ def parse_speed(value: Speed) -> Endpoint:
     if lo > hi:
         raise ValueError("reversed endpoint speed interval")
     return Endpoint(lo, hi, (x_lo, x_hi))
+
+
+def needs_smooth_bounds(value):
+    if isinstance(value, tuple):
+        return (
+            len(value) != 2
+            or any(hasattr(x, "ndim") for x in value)
+            or value[0] != value[1]
+        )
+    return isinstance(value, str) or hasattr(value, "ndim")

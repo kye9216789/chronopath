@@ -8,7 +8,7 @@ from .constraint import (
     DiscretizationType,
     _validate_constraints,
 )
-from .linear_constraint import _linear_blocks
+from .linear_constraint import _fp64_inputs, _linear_blocks, _tensor_array
 
 
 class RobustLinearConstraint(ConicConstraint):
@@ -23,20 +23,33 @@ class RobustLinearConstraint(ConicConstraint):
         _validate_constraints([cnst])
         if cnst.get_constraint_type() != ConstraintType.CanonicalLinear:
             raise ValueError("expected a canonical linear constraint")
-        axes = np.asarray(ellipsoid_axes_lengths, dtype=float)
-        if axes.shape != (3,) or not np.isfinite(axes).all():
+        from ...paths import _namespace
+
+        self._fp64_inputs = _fp64_inputs(ellipsoid_axes_lengths)
+        axes = _tensor_array(ellipsoid_axes_lengths)
+        if _namespace(axes) is np:
+            axes = np.array(axes, dtype=float, copy=True)
+            if not np.isfinite(axes).all():
+                raise ValueError("expected three finite nonnegative ellipsoid axes")
+            if np.any(axes < 0):
+                raise ValueError(
+                    f"Perturbation must be non-negative. Input {ellipsoid_axes_lengths}"
+                )
+        if axes.shape != (3,):
             raise ValueError("expected three finite nonnegative ellipsoid axes")
-        if np.any(axes < 0):
-            raise ValueError(f"Perturbation must be non-negative. Input {ellipsoid_axes_lengths}")
-        self.ellipsoid_axes_lengths = axes.copy()
+        self.ellipsoid_axes_lengths = axes
         self.base_constraint = cnst
         self.dof = cnst.get_dof()
         self.set_discretization_type(discretization_scheme)
 
+    @staticmethod
+    def _base_params(base, path, grid):
+        return base.compute_constraint_params(path, grid)
+
     def _params(self, path, grid, interpolate):
         base = copy(self.base_constraint)
         base.set_discretization_type(DiscretizationType.Collocation)
-        params = base.compute_constraint_params(path, grid)
+        params = self._base_params(base, path, grid)
         if params[0] is None:
             raise ValueError("robust constraints require canonical inequality rows")
         _, block = next(_linear_blocks(params, grid, self.discretization_type))

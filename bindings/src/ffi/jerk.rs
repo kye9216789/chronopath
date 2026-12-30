@@ -3,11 +3,11 @@ use crate::jerk::{diagnostics, options, prepare, prepare_auto};
 use chronopath::jerk::{AUTO_DIAGNOSTICS, Batch, Spec};
 
 pub(crate) unsafe extern "C" fn handler(frame: *const Frame) -> Ptr {
-    unsafe { handle(frame, false, true) }
+    unsafe { handle(frame, false, Target::Jerk) }
 }
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub(crate) unsafe extern "C" fn cuda_handler(frame: *const Frame) -> Ptr {
-    unsafe { handle(frame, true, true) }
+    unsafe { handle(frame, true, Target::Jerk) }
 }
 
 const I32: i32 = 4;

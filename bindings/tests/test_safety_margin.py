@@ -153,8 +153,8 @@ def test_unsupported_families_and_overrides():
     ):
         with pytest.raises(ValueError, match="safety_margin"):
             cp.retime(LINE, [ACC, obj], gridpoints=[0, 1], safety_margin=0.1)
-    with pytest.raises(ValueError, match="mu=0"):
-        cp.retime(LINE, [ACC], mu=0.01, safety_margin=0.1, certify="enclose")
+    result = cp.retime(LINE, [ACC], gridpoints=[0,.5,1], mu=0.01, safety_margin=0.1, certify="enclose")
+    assert result.status == "Ok" and result.diagnostics.safety_margin == 0.1
 
 
 def test_zero_bypass_and_facade():

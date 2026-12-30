@@ -126,7 +126,7 @@ def _grid(path, gridpoints):
     return grid
 
 
-def _sample(path, grid):
+def _sample(path, grid, *, smooth_backend=None):
     from .toppra.constraint import _like
     from .toppra.parametrizer import _check
 
@@ -135,6 +135,10 @@ def _sample(path, grid):
     _check(s[1:] > s[:-1], "grid collapsed in path precision")
     jets = trajectory._path_jets(path, s)
     xp = _namespace(jets[0])
+    if smooth_backend is not None:
+        from ._smooth_v2 import validate_arrays
+
+        validate_arrays("cpu" if xp is np else smooth_backend, *jets)
     for value in jets:
         if (
             value.shape != jets[0].shape
@@ -600,8 +604,7 @@ def retime(
     """Solve a path or a list of exact paths sharing one grid and constraints.
 
     Endpoint path speeds are scalars, closed (lower, upper) pairs or "free".
-    None as the upper bound means unbounded. Only exact solves support
-    nonpoint speeds and safety_margin. The latter scales joint velocity
+    None as the upper bound means unbounded. The safety_margin option scales joint velocity
     and acceleration limits by 1 - safety_margin for the solve alone.
     Certification checks the original limits, including the last executed u.
 
@@ -616,6 +619,8 @@ def retime(
     paths = [_geometry(p) for p in path] if batch else [_geometry(path)]
     if batch and not paths:
         raise ValueError("expected a nonempty path batch")
+    if mu > 0 and backend == "mps":
+        raise ValueError("smooth endpoints require FP64 CPU or CUDA")
     if backend not in ("cpu", "metal", "cuda", "cuda32", "cuda64"):
         raise NotImplementedError(f"unsupported backend {backend}")
     if parametrizer not in ("const_accel", "spline"):
@@ -632,12 +637,24 @@ def retime(
         )
         return [result for _ in paths] if batch else result
 
-    try:
-        start, end = parse_speed(v_start), parse_speed(v_end)
-    except ValueError as error:
-        return invalid(error)
-    if mu > 0 and not (start.is_point and end.is_point):
-        raise ValueError("interval/free endpoint speeds require mu=0")
+    from ._endpoints import needs_smooth_bounds
+    from ._smooth_v2 import bounds, validate_inputs
+    from .toppra.constraint.constraint import _is_conic
+
+    ref = _path_reference(path, None) if mu > 0 else None
+    extended = mu > 0 and (
+        margin
+        or any(map(needs_smooth_bounds, (v_start, v_end)))
+        or (_namespace(ref) is not np and any(map(_is_conic, constraints)))
+    )
+    if extended:
+        start, end = bounds(v_start), bounds(v_end)
+        validate_inputs(path, constraints, backend, ref, start, end)
+    else:
+        try:
+            start, end = parse_speed(v_start), parse_speed(v_end)
+        except ValueError as error:
+            return invalid(error)
 
     if certify is not None:
         from .validation import _physical_constraints, verify_between_nodes
@@ -663,6 +680,8 @@ def retime(
     except MarginError:
         raise
     except (ValueError, OverflowError, FloatingPointError) as error:
+        if extended and isinstance(error, ValueError):
+            raise
         return invalid(error)
 
     if certify is not None:
@@ -719,6 +738,21 @@ def _solve(
     _validate_constraints(constraints)
     if batch and mu:
         raise NotImplementedError("use a single path for positive mu")
+    if mu and isinstance(start, tuple):
+        from ._smooth_v2 import facade
+
+        return facade(
+            paths[0],
+            constraints,
+            grid,
+            start,
+            end,
+            mu,
+            backend,
+            parametrizer,
+            return_data,
+            margin,
+        )
     if any(map(_is_conic, constraints)):
         results = [
             _conic(

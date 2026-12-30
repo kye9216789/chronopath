@@ -100,14 +100,14 @@ def _valid_profiles(xp, s, profile):
     )
 
 
-def _stage_data(xp, s, profile):
+def _stage_data(xp, s, profile, speeds=None):
     k = s.shape[-1]
     ok = _valid_profiles(xp, s, profile)
     s = xp.where(ok[..., None], s, 0.0)
     profile = xp.where(ok[..., None], profile, 0.0)
     x = profile[..., :k]
     x = xp.where(x > 0, x, 0.0)
-    v = _speeds(xp, x)
+    v = _speeds(xp, x) if speeds is None else xp.where(ok[..., None], speeds, 0.0)
     ds = s[..., 1:] - s[..., :-1]
     speed = (v[..., :-1] + v[..., 1:]) * 0.5
     dt = ds / xp.where(ok[..., None], speed, 1.0)
@@ -119,7 +119,7 @@ def _stage_data(xp, s, profile):
     return ok, v, prefix, u
 
 
-def evaluate(s, profile, t):
+def evaluate(s, profile, t, *, _speeds_override=None):
     """s[..., K], profile[..., K] = x or profile[..., 2K] = [x, u, T], t[..., Q] or scalar.
     Packed T defines the final knot. Packed u and T must be solver-consistent.
     Zero x denotes a fixed stop. Invalid outputs are zero with false validity masks.
@@ -144,7 +144,7 @@ def evaluate(s, profile, t):
     batch = np.broadcast_shapes(s.shape[:-1], profile.shape[:-1], t.shape[:-1])
     s, profile, t = (xp.broadcast_to(a, batch + a.shape[-1:]) for a in (s, profile, t))
 
-    ok, v, prefix, u = _stage_data(xp, s, profile)
+    ok, v, prefix, u = _stage_data(xp, s, profile, _speeds_override)
     total = prefix[..., -1]
     valid = ok[..., None] & xp.isfinite(t) & (t >= 0) & (t <= total[..., None])
     t = xp.where(valid, t, 0.0)

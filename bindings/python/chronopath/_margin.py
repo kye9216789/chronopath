@@ -18,8 +18,6 @@ def validate_margin(value, mu):
         raise MarginError("expected 0 <= safety_margin < 1") from error
     if not 0 <= margin < 1 or not 0 <= value < 1:
         raise MarginError("expected 0 <= safety_margin < 1")
-    if margin and mu:
-        raise MarginError("safety_margin requires mu=0")
     return margin
 
 
@@ -45,6 +43,15 @@ def tighten(constraints, margin):
         )
 
     def scaled(values):
+        from .paths import _namespace
+
+        xp = _namespace(values)
+        if xp is not np:
+            bounds = _limits(values)
+            valid = (
+                (bounds[:, 0] <= 0) & (bounds[:, 1] >= 0) & xp.isfinite(bounds).all(-1)
+            )
+            return xp.where(valid[:, None], bounds * (1.0 - margin), xp.nan)
         bounds = np.asarray(_limits(values), dtype=float)
         if (bounds[:, 0] > 0).any() or (bounds[:, 1] < 0).any():
             raise MarginError("safety_margin requires joint limits containing zero")
@@ -52,7 +59,8 @@ def tighten(constraints, margin):
 
     def clone(c):
         if type(c) is JointVelocityConstraintVarying:
-            result = JointVelocityConstraintVarying(lambda s: scaled(c.vlim_func(s)))
+            result = JointVelocityConstraintVarying(c.vlim_func)
+            result._limit_transform = scaled
         elif type(c) is JointVelocityConstraint:
             result = JointVelocityConstraint(scaled(c.vlim))
         else:

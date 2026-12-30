@@ -553,6 +553,97 @@ def stress(framework, d):
     )
 
 
+def smooth_graph_nodes(graph):
+    driver = C.CDLL("libcuda.so.1")
+    raw = C.c_void_p(graph.raw_cuda_graph())
+    size = C.c_size_t()
+    Driver.check(driver.cuGraphGetNodes(raw, None, C.byref(size)))
+    nodes = (C.c_void_p * size.value)()
+    Driver.check(driver.cuGraphGetNodes(raw, nodes, C.byref(size)))
+    kinds = Counter()
+    for node in nodes:
+        kind = C.c_int()
+        Driver.check(driver.cuGraphNodeGetType(C.c_void_p(node), C.byref(kind)))
+        kinds[kind.value] += 1
+    if not kinds[0] or set(kinds) - {0, 2, 5}:
+        raise RuntimeError(f"Unexpected graph nodes {kinds}")
+    return dict(kinds)
+
+
+def smooth_work(framework, driver):
+    from chronopath import resident
+
+    data = np.array([[.1, .8, 0., np.inf], [0., 0., .2, .2], [-1., .4, 0., .3]])
+    grid = (0., .27, .63, 1.)
+
+    def solve(q):
+        a = xp.broadcast_to(xp.ones_like(q[:, :1, None]), (len(q), len(grid), 1))
+        return resident.retime(
+            grid, linear=(a, 0., 0., -1., 1.), velocity=(a, -2., 2.),
+            start=(q[:, 0], q[:, 1]), end=(q[:, 2], q[:, 3]),
+            mu=.01, backend="cuda",
+        ).profile
+
+    def report(op, events, **extra):
+        emit("smooth_v2", framework=framework, operation=op,
+             **counters(events, require_no_alloc=True), **extra)
+
+    if framework == "torch":
+        xp = torch
+        ad = torch.autograd.forward_ad
+        q = torch.tensor(data, device="cuda", requires_grad=True)
+        v = torch.ones_like(q)
+        w = torch.ones_like(solve(q))
+
+        def run():
+            y = solve(q)
+            g, = torch.autograd.grad(y, q, w)
+            with ad.dual_level():
+                j = ad.unpack_dual(solve(ad.make_dual(q, v))).tangent
+            return y, g, j
+
+        run()
+        pool = torch.cuda.graph_pool_handle()
+        warm = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(warm, pool=pool, stream=torch.cuda.current_stream()):
+            run()
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(graph, pool=pool, stream=torch.cuda.current_stream()):
+            with driver.trace() as events:
+                outputs = run()
+        report("capture", events, nodes=smooth_graph_nodes(graph))
+        graph.instantiate()
+        q.detach().copy_(torch.tensor(np.roll(data, 1, axis=0), device="cuda"))
+        with driver.trace() as events:
+            graph.replay()
+        report("replay", events)
+        for actual, expected in zip(outputs, run()):
+            torch.testing.assert_close(actual, expected, equal_nan=True)
+        assert outputs[0][0].isnan().all() and outputs[0][1:].isfinite().all()
+    else:
+        import jax.numpy as xp
+
+        q = jax.device_put(data)
+        funcs = {
+            "jit": solve,
+            "jvp": lambda p: jax.jvp(solve, (p,), (xp.ones_like(p),))[1],
+            "vjp": jax.grad(lambda p: solve(p).sum()),
+        }
+        for op, fn in funcs.items():
+            compiled = jax.jit(fn)
+            compiled(q).block_until_ready()
+            compiled(q).block_until_ready()
+            with driver.trace() as events:
+                output = compiled(q)
+            report(op, events)
+            value = np.asarray(output)
+            assert np.isfinite(value[:-1]).all()
+            if op == "jit":
+                assert np.isnan(value[-1]).all()
+            else:
+                assert not value[-1].any()
+
+
 def worker(framework, quick, trace):
     global torch, ct, jax, cj, kin, curves
     sys.path.insert(0, str(SCRIPT.parents[1] / "bindings/tests"))
@@ -597,6 +688,8 @@ def worker(framework, quick, trace):
         reps=reps,
         quick=quick,
     )
+    if DTYPE == np.dtype('float64'):
+        smooth_work(framework, driver)
     if framework == "torch":
         micro(reps)
     shapes = WORK[:1] if quick else SCALING + [(15, 32), (17, 32), (512, 32)]

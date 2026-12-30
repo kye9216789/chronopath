@@ -801,9 +801,38 @@ mod _native {
     #[pymodule_export]
     use super::ffi::jerk::jerk_cuda_launch;
     #[pymodule_export]
+    use super::ffi::smooth::chronopath_smooth_v2;
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[pymodule_export]
+    use super::ffi::smooth::{
+        smooth_v2_cuda_forward_raw, smooth_v2_cuda_products_raw, smooth_v2_forward_scratch_bytes,
+        smooth_v2_products_scratch_bytes,
+    };
+    #[pymodule_export]
     use super::jerk::{PreparedJerk, jerk_counts, jerk_prepare, jerk_prepare_auto};
     #[pymodule_export]
     use super::jerk_continuous::{continuous_prepare, continuous_prepare_batch};
+    #[pyfunction]
+    fn smooth_ffi_handler(py: Python<'_>, cuda: bool) -> PyResult<Bound<'_, PyAny>> {
+        let handler = if cuda {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            {
+                ffi::smooth::cuda_handler
+            }
+            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+            {
+                return Err(PyValueError::new_err("CUDA unavailable"));
+            }
+        } else {
+            ffi::smooth::handler
+        };
+        unsafe {
+            Bound::from_owned_ptr_or_err(
+                py,
+                pyo3::ffi::PyCapsule_New(handler as *mut _, std::ptr::null(), None),
+            )
+        }
+    }
     #[pyfunction]
     fn jerk_ffi_handler(py: Python<'_>, cuda: bool) -> PyResult<Bound<'_, PyAny>> {
         let handler = if cuda {

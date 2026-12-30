@@ -27,6 +27,11 @@ def solve(spec, params, terminal=None):
     internally (enable JAX x64), Metal uses FP32 and CUDA accepts either.
     Warm the static layout before CUDA graph capture.
     """
+    from ._smooth_v2 import Spec, solve as smooth
+
+    if isinstance(spec, Spec):
+        y, code = smooth(spec, params)
+        return Result(y, code == 0)
     xp = clock._namespace(params)
     if params.ndim < 1 or params.shape[-1] != spec.inputs or 0 in params.shape:
         raise ValueError("expected nonempty batches of packed parameters")
