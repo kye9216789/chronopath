@@ -5,8 +5,8 @@ import numpy as np
 from chronopath import jerk, _native, has_cuda
 
 
-def inputs(n, b):
-    row = np.r_[2.0, 3.0, 1e5, 0.1, 0.1, np.ones(n), np.zeros(2 * n)]
+def inputs(n, b, limit=1e5):
+    row = np.r_[2.0, 3.0, limit, 0.1, 0.1, np.ones(n), np.zeros(2 * n)]
     return np.tile(row, (b, 1))
 
 
@@ -31,7 +31,7 @@ def graph(spec, p):
     from chronopath._jerk_torch import _launch
 
     data = torch.tensor(p, device="cuda")
-    y, state, status, diag = _launch(spec, 0, data)
+    y, state, status, diag = _launch(spec, spec.mode, data)
     v, w = torch.ones_like(data), torch.ones_like(y)
 
     def capture(fn):
@@ -53,10 +53,10 @@ def graph(spec, p):
     calls = tuple(
         capture(fn)
         for fn in (
-            lambda: _launch(spec, 0, data),
+            lambda: _launch(spec, spec.mode, data),
             lambda: _launch(spec, 1, v, state, status),
             lambda: _launch(spec, 2, w, state, status),
-        )
+        )[: 1 if spec.auto else 3]
     )
     return status.cpu().numpy(), diag.cpu().numpy(), calls, torch.cuda.synchronize
 
@@ -67,7 +67,7 @@ def compiled(spec, p):
     from chronopath._jerk_jax import _forward, _product
 
     data = jax.device_put(p, jax.devices("gpu")[0])
-    forward = jax.jit(lambda a: _forward.bind(a, spec=spec, mode=0))
+    forward = jax.jit(lambda a: _forward.bind(a, spec=spec, mode=spec.mode))
     y, state, status, diag = forward(data)
     v, w = jnp.ones_like(data), jnp.ones_like(y)
     push = jax.jit(lambda a, b, c: _product.bind(a, b, c, spec=spec, mode=1))
@@ -100,6 +100,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("backend", choices=("cpu", "torch", "jax"))
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--auto", action="store_true")
     parser.add_argument("--trace", action="store_true")
     args = parser.parse_args()
     if args.repeat < 1 or (args.trace and args.backend == "cpu"):
@@ -111,21 +112,31 @@ def main():
     if args.trace:
         driver, counters = trace_driver(args.backend)
         traced = 0
-    print(
-        "model n batch failures max_iter max_condition scratch_bytes forward_ms_p50 p95 jvp_ms_p50 p95 vjp_ms_p50 p95"
+    columns = (
+        "model n batch failures max_iter max_condition scratch_bytes forward_ms_p50 p95"
     )
-    for model, n, b in itertools.product(
-        ("A", "C->B"), (13, 49, 256), (1, 32, 256, 1024)
-    ):
+    print(
+        "mu jerk_limit " + columns
+        if args.auto
+        else columns + " jvp_ms_p50 p95 vjp_ms_p50 p95"
+    )
+    cases = itertools.product(("A", "C->B"), (13, 49, 256), (1, 32, 256, 1024))
+    if args.auto:
+        cases = itertools.product(("A", "B", "C->B"), (13, 49), (1, 32))
+    settings = ((0.01, 1e5),)
+    if args.auto:
+        settings = tuple(itertools.product((0.01, "auto"), (4.0, 1e5)))
+    for (model, n, b), (mu, limit) in itertools.product(cases, settings):
         spec = jerk.Spec(
             np.linspace(0, 1, n),
             1,
             model=model,
+            mu=mu,
             backend="cpu" if args.backend == "cpu" else "cuda",
         )
-        status, diag, calls, sync = build(spec, inputs(n, b))
+        status, diag, calls, sync = build(spec, inputs(n, b, limit))
         metrics = []
-        for i, call in enumerate(calls):
+        for i, call in enumerate(calls[:1] if args.auto else calls):
             out = call()
             sync()
             if i:
@@ -150,6 +161,7 @@ def main():
                 samples.append((time.perf_counter() - start) * 1e3)
             metrics.extend(f"{value:.5f}" for value in np.percentile(samples, [50, 95]))
         print(
+            *((mu, limit) if args.auto else ()),
             model,
             n,
             b,

@@ -1,7 +1,22 @@
 from functools import lru_cache
 import torch
 from . import _native
-from .jerk import _CPU
+from .jerk import _CPU, _FP64, _NO_AD
+
+
+def guard(value, *, static=False):
+    ft = torch._C._functorch
+    while ft.is_functorch_wrapped_tensor(value):
+        if value.requires_grad or ft.is_gradtrackingtensor(value):
+            raise ValueError(_NO_AD)
+        value = ft.get_unwrapped(value)
+    if (
+        value.requires_grad
+        or torch.autograd.forward_ad.unpack_dual(value).tangent is not None
+    ):
+        raise ValueError(_NO_AD)
+    if not static and value.dtype != torch.float64:
+        raise ValueError(_FP64)
 
 
 @lru_cache(maxsize=64)
@@ -46,6 +61,8 @@ def _path_grid(points, device, dtype):
 
 
 def _launch(spec, mode, seed, *saved):
+    if spec.auto and mode != 4:
+        raise ValueError(_NO_AD)
     with torch.cuda.device(seed.device):
         seed = seed.detach().contiguous().reshape(-1, seed.shape[-1])
         b = len(seed)
@@ -56,18 +73,18 @@ def _launch(spec, mode, seed, *saved):
         y = empty(spec.p if mode == 2 else spec.y, seed.dtype)
         scratch = empty(14 * spec.n + 2 * spec.p)
         code = empty(1, torch.int32)
-        if mode:
+        if mode in (1, 2):
             args = [seed, *saved, y, code, empty(1), scratch]
         else:
             grid, fixed = _layout(spec, seed.device)
             _retain(grid, fixed)
             state = empty(spec.p + 7 * spec.n + 1)
-            diag = empty(16)
+            diag = empty(spec.diagnostics_width)
             args = [seed, grid, fixed, y, state, code, diag, scratch]
         _native.jerk_cuda_launch(
             (mode, b, spec.n), spec.settings, seed.dtype == torch.float32, args
         )
-        if mode:
+        if mode in (1, 2):
             if torch.cuda.is_current_stream_capturing():
                 return torch.where(code == 0, y, torch.nan)
             if code.any().item():
@@ -77,6 +94,8 @@ def _launch(spec, mode, seed, *saved):
 
 
 def _product(ctx, seed, mode):
+    if ctx.spec.auto:
+        raise ValueError(_NO_AD)
     if (torch.is_grad_enabled() and mode == 2) or (mode == 1 and seed.requires_grad):
         raise NotImplementedError("jerk supports first-order differentiation only")
     if ctx.spec.backend == "cuda":
@@ -104,7 +123,7 @@ class _Solve(torch.autograd.Function):
     @staticmethod
     def forward(params, spec):
         if params.is_cuda:
-            return _launch(spec, 0, params)
+            return _launch(spec, spec.mode, params)
         batch = _CPU(spec, params.detach().double().numpy())
         y = torch.from_numpy(batch.y).to(params.dtype)
         state = torch.empty(0, device="cpu")
@@ -141,6 +160,8 @@ class _Solve(torch.autograd.Function):
 
     @staticmethod
     def vmap(info, dims, params, spec):
+        if spec.auto:
+            guard(params)
         p = params.movedim(dims[0], 0)
         values = _Solve.apply(p.reshape(-1, spec.p), spec)
         return tuple(
@@ -150,6 +171,9 @@ class _Solve(torch.autograd.Function):
 
 
 def apply(spec, params):
+    spec._guard_auto_options()
+    if spec.auto:
+        guard(params)
     if params.device.type != spec.backend or params.dtype not in (
         torch.float32,
         torch.float64,
@@ -157,19 +181,27 @@ def apply(spec, params):
         raise ValueError("expected matching device and float32 or float64")
     shape = params.shape[:-1]
     y, _, status, diag = _Solve.apply(params.reshape(-1, spec.p), spec)
-    return y.reshape(*shape, spec.y), status.reshape(shape), diag.reshape(*shape, 16)
+    return (
+        y.reshape(*shape, spec.y),
+        status.reshape(shape),
+        diag.reshape(*shape, spec.diagnostics_width),
+    )
 
 
 class Products:
     def __init__(self, spec, params):
         self.spec = spec
-        self.params = torch.tensor(params, device=spec.backend, requires_grad=True)
+        self.params = torch.tensor(
+            params, device=spec.backend, requires_grad=not spec.auto
+        )
         self.values, status, diag = apply(spec, self.params)
         self.y, self.status, self.diag = (
             a.detach().cpu().numpy() for a in (self.values, status, diag)
         )
 
     def product(self, mode, seed):
+        if self.spec.auto:
+            raise ValueError(_NO_AD)
         w = torch.as_tensor(seed, device=self.params.device)
         if mode == "vjp":
             out = torch.autograd.grad(self.values, self.params, w, retain_graph=True)[0]
