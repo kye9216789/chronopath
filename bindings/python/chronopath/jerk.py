@@ -1,3 +1,5 @@
+from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import NamedTuple
@@ -878,6 +880,12 @@ def retime_jerk(
             path.axis or not 2 <= len(path.c) <= 4
         ):
             raise ValueError("expected polynomial through degree three")
+        constraint = JerkConstraint(
+            *_continuous_value((constraint.v_lim, constraint.a_lim, constraint.j_lim))
+        )
+        boundary = _continuous_value(boundary)
+        gridpoints = _continuous_value(gridpoints)
+        fraction = _continuous_value(fraction)
         tensor = _continuous_tensor(
             path,
             constraint,
@@ -988,10 +996,37 @@ class ContinuousTensorResult(NamedTuple):
         return self.status == 0
 
 
+def _continuous_value(value):
+    if _framework(value) or isinstance(value, Real):
+        return value
+    if not isinstance(value, np.ndarray):
+        if isinstance(value, (str, bytes, bytearray)) or hasattr(
+            value, "__cuda_array_interface__"
+        ):
+            raise ValueError("model D requires CPU numeric inputs")
+        try:
+            view = memoryview(value)
+        except TypeError:
+            if isinstance(value, (Sequence, deque)):
+                return tuple(_continuous_value(item) for item in value)
+            if str(getattr(value, "device", "cpu")) != "cpu" or not (
+                hasattr(value, "__array__") or hasattr(value, "__array_interface__")
+            ):
+                raise ValueError("model D requires CPU numeric inputs")
+            value = np.asarray(value)
+        else:
+            if view.format.lstrip("@=<>!") in ("e", "f"):
+                raise ValueError("model D requires float64")
+            value = np.asarray(view)
+    if value.dtype == object:
+        if not value.ndim:
+            return _continuous_value(value.item())
+        return tuple(_continuous_value(item) for item in value)
+    return value
+
+
 def _continuous_leaves(value):
-    if isinstance(value, np.ndarray) and value.dtype == object:
-        value = value.flat
-    if isinstance(value, (list, tuple, np.flatiter)):
+    if isinstance(value, tuple):
         for item in value:
             yield from _continuous_leaves(item)
     else:
@@ -1083,9 +1118,9 @@ def _continuous_tensor(path, constraint, grid, boundary, stops, mu, fraction, ba
         knots = fixed_breaks(xp.asarray(knots))
 
     def array(a):
+        if isinstance(a, tuple) and a:
+            return xp.stack([array(item) for item in a])
         if torch:
-            if isinstance(a, (list, tuple)):
-                return xp.stack([array(item) for item in a])
             return xp.as_tensor(a, dtype=xp.float64, device="cpu")
         return xp.asarray(a, dtype=xp.float64)
 

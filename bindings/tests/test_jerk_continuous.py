@@ -1,3 +1,6 @@
+from array import array
+from collections import UserList, deque
+from collections.abc import Sequence
 from importlib.util import find_spec
 
 import numpy as np
@@ -269,9 +272,72 @@ if find_spec("jax"):
             assert_allclose(pull[0], expected_products()[1], atol=1e-9)
 
 
+class Vector(Sequence):
+    def __init__(self, values):
+        self.values = values
+
+    def __len__(self):
+        return len(self.values)
+
+    def __getitem__(self, index):
+        return self.values[index]
+
+
+def object_vector(values):
+    result = np.empty(len(values), dtype=object)
+    for i, value in enumerate(values):
+        result[i] = value
+    return result
+
+
+CONTAINERS = (UserList, deque, Vector, object_vector)
+
+
+def check_rejected_limit(limit):
+    from chronopath import _native
+
+    before = _native.jerk_counts()
+    with pytest.raises(ValueError, match="model D"):
+        run(limits=jerk.JerkConstraint(2.0, 3.0, limit))
+    assert _native.jerk_counts() == before
+
+
+def test_array_protocols():
+    class Array:
+        def __array__(self, dtype=None, copy=None):
+            return np.array([19.0], dtype=np.float32)
+
+    class Interface:
+        data = np.array([19.0], dtype=np.float32)
+        __array_interface__ = data.__array_interface__
+
+    class DeviceArray:
+        device = "cuda"
+
+        def __array__(self, dtype=None, copy=None):
+            pytest.fail("unexpected host conversion")
+
+    for value in (Array(), Interface(), DeviceArray()):
+        check_rejected_limit(value)
+
+
+def test_buffers():
+    for dtype in (np.float16, np.float32):
+        check_rejected_limit(memoryview(np.array([19], dtype=dtype)))
+    check_rejected_limit(array("f", [19]))
+    check_rejected_limit(object())
+    for limit in (array("d", [19]), memoryview(np.array([19.0]))):
+        assert (
+            run(limits=jerk.JerkConstraint(2.0, 3.0, limit)).duration
+            == run(limits=jerk.JerkConstraint(2.0, 3.0, [19.0])).duration
+        )
+
+
 def check_rejected_inputs(make):
     from chronopath import _native
 
+    for container in CONTAINERS:
+        check_rejected_limit(container([make(19.0)]))
     for options in (
         dict(fraction=make(0.37)),
         dict(limits=jerk.JerkConstraint([make(2.0)], 3.0, 20.0)),
@@ -296,9 +362,28 @@ def test_numpy_inputs(dtype):
 
 if find_spec("torch"):
 
+    def test_torch_container_grad():
+        import torch
+
+        path = PiecewisePolynomial(
+            torch.tensor([0.0, 1.0], dtype=torch.float64),
+            torch.tensor([[1.0], [0.0]], dtype=torch.float64, requires_grad=True),
+        )
+        x = torch.tensor(19.0, dtype=torch.float64, requires_grad=True)
+
+        def grad(container):
+            limits = jerk.JerkConstraint(2.0, 3.0, container([x]))
+            return torch.autograd.grad(run(path, limits).duration, x)[0].item()
+
+        expected = grad(list)
+        assert_allclose(expected, -0.007937350841, rtol=1e-9)
+        for container in CONTAINERS:
+            assert grad(container) == expected
+
     def test_torch_inputs():
         import torch
 
+        check_rejected_inputs(lambda x: torch.tensor(x, dtype=torch.float16))
         check_rejected_inputs(lambda x: torch.tensor(x, dtype=torch.float32))
         if torch.cuda.is_available():
             check_rejected_inputs(
@@ -331,6 +416,18 @@ if find_spec("torch"):
 
     @pytest.mark.parametrize("model", ["A", "B", "C->B", "D"])
     def test_torch_dual_reverse(model):
+        from chronopath import _native
+        import torch
+
+        check_dual_reverse(model, "cpu")
+        if (
+            model != "D"
+            and hasattr(_native, "jerk_cuda_launch")
+            and torch.cuda.is_available()
+        ):
+            check_dual_reverse(model, "cuda")
+
+    def check_dual_reverse(model, device):
         import torch
         from torch.autograd import forward_ad as ad
 
@@ -346,27 +443,37 @@ if find_spec("torch"):
                     z.new_zeros(26),
                 )
             )
-            return jerk.solve(jerk.Spec(GRID, 1, model=model), p).duration
+            spec = jerk.Spec(GRID, 1, model=model, backend=device)
+            return jerk.solve(spec, p).duration
 
-        x = torch.tensor(20.0, dtype=torch.float64, requires_grad=True)
+        x = torch.tensor(20.0, dtype=torch.float64, device=device, requires_grad=True)
         one = torch.ones_like(x)
         with ad.dual_level():
             z = ad.make_dual(x, one)
             y = duration(z)
             push = ad.unpack_dual(y).tangent
-            for loss in (y, z * y):
+            for loss in (y, z * y, y * (z**2).sum()):
                 with pytest.raises(NotImplementedError, match="first-order"):
                     torch.autograd.grad(loss, z, retain_graph=True)
             with pytest.raises(NotImplementedError, match="first-order"):
                 torch.autograd.grad(duration(x), x, grad_outputs=ad.make_dual(one, one))
         h = 1e-4
         fd = (duration(x + h) - duration(x - h)).detach() / (2 * h)
+        reverse = torch.autograd.grad(y, x, retain_graph=True)[0]
+        with ad.dual_level():
+            assert ad.unpack_dual(y).tangent is None
+            with pytest.raises(NotImplementedError, match="first-order"):
+                torch.autograd.grad(
+                    y, x, grad_outputs=ad.make_dual(one, one), retain_graph=True
+                )
+            reentered = torch.autograd.grad(y, x)[0]
         for actual in (
             push.detach(),
-            torch.autograd.grad(y, x)[0],
+            reverse,
+            reentered,
             torch.autograd.grad(duration(x), x)[0],
         ):
-            assert_allclose(actual, fd, rtol=2e-5, atol=2e-7)
+            torch.testing.assert_close(actual, fd, rtol=2e-5, atol=2e-7)
 
     def test_torch_curve_dual_reverse():
         import torch
@@ -382,11 +489,25 @@ if find_spec("torch"):
 
 if find_spec("jax"):
 
+    def test_jax_container_grad():
+        import jax
+
+        def duration(x, container):
+            return run(limits=jerk.JerkConstraint(2.0, 3.0, container([x]))).duration
+
+        with jax.enable_x64(), jax.default_device(jax.devices("cpu")[0]):
+            grad = jax.grad(duration)
+            expected = grad(19.0, list)
+            assert_allclose(expected, -0.007937350841, rtol=1e-9)
+            for container in CONTAINERS:
+                assert grad(19.0, container) == expected
+
     def test_jax_inputs():
         import jax
         import jax.numpy as jnp
 
         with jax.enable_x64(), jax.default_device(jax.devices("cpu")[0]):
+            check_rejected_inputs(lambda x: jnp.asarray(x, jnp.float16))
             check_rejected_inputs(lambda x: jnp.asarray(x, jnp.float32))
             with pytest.raises(ValueError, match="model D requires fixed fraction"):
                 jax.grad(lambda x: run(fraction=x).duration)(0.37)

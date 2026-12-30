@@ -97,12 +97,13 @@ def _product(ctx, seed, mode):
     if ctx.spec.auto:
         raise ValueError(_NO_AD)
     ad = torch.autograd.forward_ad
+    probe = getattr(ctx, "dual_probe", None)
     if (
         mode == 2
         and (
             torch.is_grad_enabled()
             or ad.unpack_dual(seed).tangent is not None
-            or (getattr(ctx, "has_dual", False) and ad._current_level >= 0)
+            or (probe is not None and ad.unpack_dual(probe).tangent is not None)
         )
         or (mode == 1 and seed.requires_grad and ctx.spec.model != "D")
     ):
@@ -161,7 +162,8 @@ class _Solve(torch.autograd.Function):
 
     @staticmethod
     def jvp(ctx, v, unused):
-        ctx.has_dual = True
+        zero = torch.zeros((), dtype=torch.float64, device="cpu")
+        ctx.dual_probe = torch.autograd.forward_ad.make_dual(zero, zero)
         primal = ctx.saved_tensors[0]
         result = _product(ctx, v, 1)
         if torch.is_grad_enabled() and (primal.requires_grad or v.requires_grad):
