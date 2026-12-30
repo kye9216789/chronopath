@@ -472,6 +472,9 @@ fn continuous(f: &FramePrefix, attr: &[f64]) -> Result<Ptr, String> {
             }
             let v = f.slice(unsafe { (a[0] as *const f64).add(i * seed) }, seed)?;
             let out = if mode == 1. {
+                if v[p - k..].iter().any(|&x| x != 0.) {
+                    return Err("continuous breaks are not differentiable".into());
+                }
                 lane.jvp(&v[..p - k])
             } else {
                 lane.vjp(v)

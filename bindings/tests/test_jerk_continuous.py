@@ -267,3 +267,185 @@ if find_spec("jax"):
             pull = back(jnp.array([1.0, jnp.nan]))[0]
             assert y[0] > 0 and y[1] == 0 and jnp.all(pull[1] == 0)
             assert_allclose(pull[0], expected_products()[1], atol=1e-9)
+
+
+def check_rejected_inputs(make):
+    from chronopath import _native
+
+    for options in (
+        dict(fraction=make(0.37)),
+        dict(limits=jerk.JerkConstraint([make(2.0)], 3.0, 20.0)),
+        dict(limits=jerk.JerkConstraint(2.0, (make(3.0),), 20.0)),
+        dict(limits=jerk.JerkConstraint(2.0, 3.0, [make(20.0)])),
+        dict(boundary=(make(0.0), 0, 0, 0)),
+    ):
+        before = _native.jerk_counts()
+        with pytest.raises(ValueError, match="model D"):
+            run(**options)
+        assert _native.jerk_counts() == before
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_numpy_inputs(dtype):
+    check_rejected_inputs(dtype)
+    check_rejected_inputs(lambda x: np.asarray(x, dtype=dtype))
+    check_rejected_inputs(lambda x: np.asarray(dtype(x), dtype=object))
+    with pytest.raises(ValueError, match="model D"):
+        retime_jerk(LINE, LIMITS, gridpoints=GRID.astype(dtype), model="D")
+
+
+if find_spec("torch"):
+
+    def test_torch_inputs():
+        import torch
+
+        check_rejected_inputs(lambda x: torch.tensor(x, dtype=torch.float32))
+        if torch.cuda.is_available():
+            check_rejected_inputs(
+                lambda x: torch.tensor(x, device="cuda", dtype=torch.float64)
+            )
+        if torch.backends.mps.is_available():
+            check_rejected_inputs(
+                lambda x: torch.tensor(x, device="mps", dtype=torch.float32)
+            )
+        with pytest.raises(ValueError, match="model D requires fixed fraction"):
+            run(fraction=torch.tensor(0.37, dtype=torch.float64, requires_grad=True))
+        with pytest.raises(ValueError, match="model D requires fixed gridpoints"):
+            retime_jerk(
+                LINE,
+                LIMITS,
+                gridpoints=torch.tensor(GRID, requires_grad=True),
+                model="D",
+            )
+        with pytest.raises(ValueError, match="model D requires fixed knots"):
+            run(curve(torch.tensor(CONTROLS), torch.tensor(KNOTS, requires_grad=True)))
+        with pytest.raises(ValueError, match="model D requires fixed weights"):
+            run(
+                DynamicNurbsPath(
+                    torch.tensor(KNOTS),
+                    3,
+                    torch.tensor(CONTROLS),
+                    torch.ones(4, dtype=torch.float64, requires_grad=True),
+                )
+            )
+
+    @pytest.mark.parametrize("model", ["A", "B", "C->B", "D"])
+    def test_torch_dual_reverse(model):
+        import torch
+        from torch.autograd import forward_ad as ad
+
+        def duration(z):
+            if model == "D":
+                return run(limits=jerk.JerkConstraint(2.0, 3.0, [z])).duration
+            p = torch.cat(
+                (
+                    z.new_tensor([2.0, 3.0]),
+                    z[None],
+                    z.new_tensor([0.1, 0.1]),
+                    z.new_ones(13),
+                    z.new_zeros(26),
+                )
+            )
+            return jerk.solve(jerk.Spec(GRID, 1, model=model), p).duration
+
+        x = torch.tensor(20.0, dtype=torch.float64, requires_grad=True)
+        one = torch.ones_like(x)
+        with ad.dual_level():
+            z = ad.make_dual(x, one)
+            y = duration(z)
+            push = ad.unpack_dual(y).tangent
+            for loss in (y, z * y):
+                with pytest.raises(NotImplementedError, match="first-order"):
+                    torch.autograd.grad(loss, z, retain_graph=True)
+            with pytest.raises(NotImplementedError, match="first-order"):
+                torch.autograd.grad(duration(x), x, grad_outputs=ad.make_dual(one, one))
+        h = 1e-4
+        fd = (duration(x + h) - duration(x - h)).detach() / (2 * h)
+        for actual in (
+            push.detach(),
+            torch.autograd.grad(y, x)[0],
+            torch.autograd.grad(duration(x), x)[0],
+        ):
+            assert_allclose(actual, fd, rtol=2e-5, atol=2e-7)
+
+    def test_torch_curve_dual_reverse():
+        import torch
+        from torch.autograd import forward_ad as ad
+
+        t = torch.tensor(CONTROLS, requires_grad=True)
+        with ad.dual_level():
+            d1 = ad.make_dual(t, torch.ones_like(t))
+            r = run(curve(d1, torch.tensor(KNOTS)))
+            with pytest.raises(NotImplementedError, match="first-order"):
+                torch.autograd.grad(r.duration * (d1**2).sum(), d1)
+
+
+if find_spec("jax"):
+
+    def test_jax_inputs():
+        import jax
+        import jax.numpy as jnp
+
+        with jax.enable_x64(), jax.default_device(jax.devices("cpu")[0]):
+            check_rejected_inputs(lambda x: jnp.asarray(x, jnp.float32))
+            with pytest.raises(ValueError, match="model D requires fixed fraction"):
+                jax.grad(lambda x: run(fraction=x).duration)(0.37)
+            with pytest.raises(ValueError, match="model D requires fixed gridpoints"):
+                jax.grad(
+                    lambda x: retime_jerk(
+                        LINE, LIMITS, gridpoints=x, model="D"
+                    ).duration
+                )(jnp.asarray(GRID))
+        if jax.devices()[0].platform == "gpu":
+            with jax.enable_x64(), jax.default_device(jax.devices()[0]):
+                check_rejected_inputs(jnp.asarray)
+
+    @pytest.mark.parametrize("spline", [False, True])
+    def test_jax_fixed_breaks(spline):
+        import jax
+        import jax.numpy as jnp
+
+        def duration(b, limit):
+            if spline:
+                k = jnp.concatenate((jnp.zeros(4), b[None], jnp.ones(4)))
+                path = curve(jnp.linspace(0.0, 1.0, 5)[:, None], k)
+            else:
+                path = PiecewisePolynomial(
+                    jnp.array([0.0, b, 1.0]), jnp.array([[1.0, 1.0], [0.0, b]])
+                )
+            return run(path, jerk.JerkConstraint(2.0, 3.0, limit)).duration
+
+        with jax.enable_x64(), jax.default_device(jax.devices("cpu")[0]):
+            b = jnp.asarray(0.4)
+            with pytest.raises(ValueError, match="model D requires fixed knots/breaks"):
+                jax.grad(duration)(b, 20.0)
+            for tangent in (1.0, jnp.nan):
+                with pytest.raises(
+                    ValueError, match="model D requires fixed knots/breaks"
+                ):
+                    jax.jvp(lambda x: duration(x, 20.0), (b,), (jnp.asarray(tangent),))
+            grad = jax.jit(jax.grad(duration, argnums=1))(b, 20.0)
+            h = 1e-4
+            fd = (duration(b, 20.0 + h) - duration(b, 20.0 - h)) / (2 * h)
+            assert abs(fd) > 1e-6
+            assert_allclose(grad, fd, rtol=2e-5, atol=2e-7)
+
+    def test_jax_ffi_break_tangent():
+        import jax
+        import jax.numpy as jnp
+        from chronopath._jerk_jax import _call
+
+        with jax.enable_x64(), jax.default_device(jax.devices("cpu")[0]):
+            spec = jerk.Spec(GRID, 1, model="D", degree=1, dynamic_breaks=2)
+            p = jnp.array(
+                [2.0, 3.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            )
+            _, state, status, _ = _call(p, spec=spec, mode=0)
+            assert status == 0
+            for value in (1.0, jnp.nan, jnp.inf):
+                seed = jnp.zeros_like(p).at[-1].set(value)
+                with pytest.raises(
+                    (RuntimeError, ValueError),
+                    match="continuous breaks are not differentiable",
+                ):
+                    _call(seed, state, status, spec=spec, mode=1).block_until_ready()

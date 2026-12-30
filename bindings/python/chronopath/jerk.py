@@ -874,9 +874,9 @@ def retime_jerk(
             raise ValueError(
                 "model D requires CPU, fixed positive mu, polynomial geometry and joint limits"
             )
-        if isinstance(path, DynamicNurbsPath):
-            _check_spline(path)
-        elif path.axis or not 2 <= len(path.c) <= 4:
+        if isinstance(path, PiecewisePolynomial) and (
+            path.axis or not 2 <= len(path.c) <= 4
+        ):
             raise ValueError("expected polynomial through degree three")
         tensor = _continuous_tensor(
             path,
@@ -988,6 +988,60 @@ class ContinuousTensorResult(NamedTuple):
         return self.status == 0
 
 
+def _continuous_leaves(value):
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        value = value.flat
+    if isinstance(value, (list, tuple, np.flatiter)):
+        for item in value:
+            yield from _continuous_leaves(item)
+    else:
+        yield value
+
+
+def _continuous_inputs(dynamic, knots, weights, grid, fraction):
+    frameworks = set()
+    for name, group in (
+        (None, dynamic),
+        ("knots/breaks", knots),
+        ("weights", weights),
+        ("gridpoints", grid),
+        ("fraction", fraction),
+    ):
+        for a in _continuous_leaves(group):
+            framework = _framework(a)
+            if framework == "torch":
+                import torch
+
+                if a.device.type != "cpu" or a.dtype != torch.float64:
+                    raise ValueError("model D requires CPU float64")
+            elif framework == "jax":
+                import jax
+
+                if a.dtype != np.float64 or (
+                    not isinstance(a, jax.core.Tracer)
+                    and any(d.platform != "cpu" for d in a.devices())
+                ):
+                    raise ValueError("model D requires CPU float64")
+                if name == "knots/breaks":
+                    continue
+            else:
+                if (
+                    isinstance(a, (np.ndarray, np.floating))
+                    and a.dtype.kind == "f"
+                    and a.dtype.itemsize != 8
+                ):
+                    raise ValueError("model D requires float64")
+                continue
+            if name:
+                try:
+                    _guard(a, static=True)
+                except ValueError:
+                    raise ValueError(f"model D requires fixed {name}") from None
+            if name is None or name == "gridpoints":
+                frameworks.add(framework)
+    return frameworks
+
+
 def _continuous_tensor(path, constraint, grid, boundary, stops, mu, fraction, backward):
     from .clock import _stop_gradient
 
@@ -997,10 +1051,11 @@ def _continuous_tensor(path, constraint, grid, boundary, stops, mu, fraction, ba
     limits = (constraint.v_lim, constraint.a_lim, constraint.j_lim)
     if len(boundary) != 4:
         raise ValueError("expected four boundary entries")
-    inputs = (ref, knots, *limits, *boundary, grid)
-    frameworks = {_framework(a) for a in inputs if _framework(a)}
-    if any(isinstance(a, np.ndarray) and a.dtype == np.float32 for a in inputs):
-        raise ValueError("model D requires float64")
+    frameworks = _continuous_inputs(
+        (ref, limits, boundary), knots, path.weights if spline else None, grid, fraction
+    )
+    if spline:
+        _check_spline(path)
     if not frameworks:
         return None
     if len(frameworks) != 1:
@@ -1016,22 +1071,21 @@ def _continuous_tensor(path, constraint, grid, boundary, stops, mu, fraction, ba
 
         if not jax.config.x64_enabled:
             raise ValueError("model D requires JAX_ENABLE_X64=1")
-    for a in inputs:
-        if not _framework(a):
-            continue
-        if (
-            a.dtype != xp.float64
-            or (torch and a.device.type != "cpu")
-            or (
-                not torch
-                and not isinstance(a, jax.core.Tracer)
-                and any(d.platform != "cpu" for d in a.devices())
-            )
-        ):
-            raise ValueError("model D requires CPU float64")
+
+        @jax.custom_jvp
+        def fixed_breaks(x):
+            return x
+
+        @fixed_breaks.defjvp
+        def reject_break_ad(primals, tangents):
+            raise ValueError("model D requires fixed knots/breaks")
+
+        knots = fixed_breaks(xp.asarray(knots))
 
     def array(a):
         if torch:
+            if isinstance(a, (list, tuple)):
+                return xp.stack([array(item) for item in a])
             return xp.as_tensor(a, dtype=xp.float64, device="cpu")
         return xp.asarray(a, dtype=xp.float64)
 
@@ -1051,7 +1105,9 @@ def _continuous_tensor(path, constraint, grid, boundary, stops, mu, fraction, ba
         coeff = xp.stack(rows + [xp.zeros_like(rows[0])] * (4 - len(rows)), -2)
     batch = coeff.shape[:-3]
     d = coeff.shape[-1]
-    spec = Spec(grid, d, stops, "D", mu, fraction, degree=degree, backward=backward)
+    spec = Spec(
+        grid, d, stops, "D", mu, float(fraction), degree=degree, backward=backward
+    )
     vectors = [array(a) for a in limits]
     if any(a.shape not in ((), (d,), batch + (d,)) for a in vectors):
         raise ValueError("expected scalar or per-axis limits")
@@ -1059,7 +1115,6 @@ def _continuous_tensor(path, constraint, grid, boundary, stops, mu, fraction, ba
     pieces.append(xp.stack([xp.broadcast_to(array(a), batch) for a in boundary], -1))
     pieces.append(coeff.reshape(batch + (-1,)))
     if torch:
-        _guard(breaks, static=True)
         spec = replace(spec, breaks=tuple(np.asarray(breaks, float)))
     else:
         spec = replace(spec, dynamic_breaks=len(breaks))
