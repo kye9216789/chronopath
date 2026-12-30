@@ -1,3 +1,4 @@
+from collections import namedtuple
 from dataclasses import replace
 from importlib.util import find_spec
 import os
@@ -320,6 +321,8 @@ def leaf_cases(array):
         packed=array(row),
     )
 
+    Boundary = namedtuple("Boundary", "speed accel final_speed final_accel")
+
     def run(name, value):
         args = {**leaves, name: value}
         if name == "packed":
@@ -337,7 +340,7 @@ def leaf_cases(array):
             gridpoints=spec.gridpoints,
             mu="auto",
             backend=DEVICE,
-            boundary=(args["speed"], args["end_accel"], 0.0, 0.0),
+            boundary=Boundary(args["speed"], args["end_accel"], 0.0, 0.0),
             backward=False,
         )
         return result.sample.sum()
@@ -345,7 +348,74 @@ def leaf_cases(array):
     return leaves, run
 
 
+@pytest.mark.parametrize("api", ["spec", "host"])
+@pytest.mark.parametrize("option", ["fraction", "gridpoints"])
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_static_guards(api, option, framework):
+    grid = line().s
+    value = 0.37 if option == "fraction" else grid
+
+    def run(x):
+        kwargs = dict(gridpoints=grid, mu="auto", backend=DEVICE)
+        kwargs[option] = x
+        if api == "spec":
+            return jerk.Spec(d=1, **kwargs).fraction
+        return jerk.retime_jerk(
+            PolynomialPath([0.0, 1.0]), jerk.JerkConstraint(2.0, 3.0, 20.0), **kwargs
+        ).duration
+
+    if framework == "torch":
+        import torch
+        from torch.autograd import forward_ad
+
+        x = torch.tensor(value, device=DEVICE, dtype=torch.float64)
+        with pytest.raises(ValueError, match="positive fixed"):
+            run(x.clone().requires_grad_())
+        with forward_ad.dual_level(), pytest.raises(ValueError, match="positive fixed"):
+            run(forward_ad.make_dual(x, torch.ones_like(x)))
+        with pytest.raises(ValueError, match="positive fixed"):
+            torch.func.grad(run)(x)
+    else:
+        import jax
+
+        with jax.enable_x64():
+            x = jax.numpy.asarray(value)
+            with pytest.raises(ValueError, match="positive fixed"):
+                jax.jit(run)(x)
+            with pytest.raises(ValueError, match="positive fixed"):
+                jax.jvp(run, (x,), (jax.numpy.ones_like(x),))
+
+
 if "torch" in FRAMEWORKS:
+
+    def test_torch_vmap_guards():
+        import torch
+        from torch.autograd import forward_ad
+
+        leaves, run = leaf_cases(
+            lambda v: torch.tensor(v, device=DEVICE, dtype=torch.float64)
+        )
+        spec = jerk.Spec(line().s, 1, mu="auto", backend=DEVICE)
+        for key, x in leaves.items():
+            if key == "breaks" and DEVICE == "cpu":
+                continue
+
+            def loss(a):
+                if key == "packed":
+                    return a[0] + jerk.solve(spec, a).diagnostics[16]
+                return run(key, a)
+
+            batch = torch.stack((x, x))
+            mapped = torch.vmap(loss)
+            torch.testing.assert_close(mapped(batch), loss(x).expand(2))
+            with pytest.raises(ValueError, match="positive fixed"):
+                mapped(batch.clone().requires_grad_()).sum()
+            with forward_ad.dual_level(), pytest.raises(
+                ValueError, match="positive fixed"
+            ):
+                mapped(forward_ad.make_dual(batch, torch.ones_like(batch)))
+            with pytest.raises(ValueError, match="positive fixed"):
+                torch.func.grad(lambda a: mapped(a).sum())(batch)
 
     def test_torch_guards():
         import torch

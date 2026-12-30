@@ -4,13 +4,18 @@ from . import _native
 from .jerk import _CPU, _FP64, _NO_AD
 
 
-def guard(value):
+def guard(value, *, static=False):
+    ft = torch._C._functorch
+    while ft.is_functorch_wrapped_tensor(value):
+        if value.requires_grad or ft.is_gradtrackingtensor(value):
+            raise ValueError(_NO_AD)
+        value = ft.get_unwrapped(value)
     if (
         value.requires_grad
         or torch.autograd.forward_ad.unpack_dual(value).tangent is not None
     ):
         raise ValueError(_NO_AD)
-    if value.dtype != torch.float64:
+    if not static and value.dtype != torch.float64:
         raise ValueError(_FP64)
 
 
@@ -155,6 +160,8 @@ class _Solve(torch.autograd.Function):
 
     @staticmethod
     def vmap(info, dims, params, spec):
+        if spec.auto:
+            guard(params)
         p = params.movedim(dims[0], 0)
         values = _Solve.apply(p.reshape(-1, spec.p), spec)
         return tuple(

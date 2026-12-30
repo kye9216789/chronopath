@@ -24,15 +24,24 @@ def _backward(mu, backward):
     return True if backward is None else backward
 
 
-def _guard(value):
+def _guard(value, *, static=False):
     if isinstance(value, (tuple, list)):
-        return type(value)(_guard(a) for a in value)
+        items = (_guard(a, static=static) for a in value)
+        if isinstance(value, tuple) and hasattr(value, "_fields"):
+            return type(value)(*items)
+        return type(value)(items)
     module = type(value).__module__.split(".")[0]
     if module == "torch":
         from ._jerk_torch import guard
 
-        guard(value)
+        guard(value, static=static)
     elif module in ("jax", "jaxlib"):
+        if static:
+            from jax.core import Tracer
+
+            if isinstance(value, Tracer):
+                raise ValueError(_NO_AD)
+            return value
         from ._jerk_jax import guard
 
         return guard(value)
@@ -76,6 +85,8 @@ class Spec:
 
     def __post_init__(self):
         _backward(self.mu, None)
+        if self.auto:
+            _guard((self.fraction, self.gridpoints), static=True)
         grid = np.asarray(self.gridpoints, float)
         if grid.ndim != 1:
             raise ValueError("expected strictly increasing grid from 0 to 1")
@@ -645,6 +656,7 @@ def retime_jerk(
     if not isinstance(path, (PiecewisePolynomial, DynamicNurbsPath)):
         raise TypeError("expected PiecewisePolynomial or DynamicNurbsPath")
     if mu == "auto":
+        _guard((fraction, gridpoints), static=True)
         if isinstance(path, PiecewisePolynomial):
             path = PiecewisePolynomial(_guard(path.x), _guard(path.c), axis=path.axis)
         else:
