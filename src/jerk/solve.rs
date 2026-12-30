@@ -7,11 +7,16 @@ const STALLED: Failure = (Status::Unresolved, "line search or iteration limit");
 
 struct Solver<'a> {
     s: &'a Spec,
+    auto: bool,
     p: &'a [f64],
     diag: Diagnostics,
     scratch: &'a mut Bands,
 }
 impl Spec {
+    pub fn solve_auto(&self, input: Inputs) -> Result<AutoSolution, JerkError> {
+        input.validate(self)?;
+        Ok(run_auto(self, input, &mut Bands::default()))
+    }
     pub fn solve(&self, input: Inputs) -> Result<Prepared, JerkError> {
         input.validate(self)?;
         Ok(run(Arc::new(self.clone()), input, &mut Bands::default()))
@@ -20,6 +25,7 @@ impl Spec {
 pub(super) fn run(spec: Arc<Spec>, input: Inputs, scratch: &mut Bands) -> Prepared {
     let mut solver = Solver {
         s: &spec,
+        auto: false,
         p: input.params,
         diag: Diagnostics::default(),
         scratch,
@@ -182,7 +188,13 @@ impl<'a> Solver<'a> {
                 if let Some((step, res)) = f.solve(&rhs, |v, y| pt.apply(None, shift, v, y)) {
                     self.diag.linear_residual = res;
                     *self.scratch = f.into_bands();
-                    if stationary && shift == 0. && pt.small_step(&step) {
+                    if shift == 0.
+                        && if self.auto && !matches!(pt.stage, Stage::Frozen(_)) {
+                            pt.centered(&sys.g, &step)
+                        } else {
+                            stationary && pt.small_step(&step)
+                        }
+                    {
                         return Ok(None);
                     }
                     let slope = sys.g.iter().zip(&step).map(|(a, b)| a * b).sum::<f64>();
@@ -274,6 +286,11 @@ impl<'a> Solver<'a> {
     fn solve(&mut self, out: &mut [f64]) -> Result<Option<Factor>, Failure> {
         let options = self.s.options;
         let stage = Stage::target(options.model);
+        let x = self.initialize(stage)?;
+        Ok(self.target(x, stage, out)?.0)
+    }
+    fn initialize(&mut self, stage: Stage) -> Result<Vec<f64>, Failure> {
+        let options = self.s.options;
         let mut x = self.seed(stage)?;
         if options.model == Model::CThenB {
             for _ in 0..40 {
@@ -297,6 +314,15 @@ impl<'a> Solver<'a> {
                 }
             }
         }
+        Ok(x)
+    }
+    fn target(
+        &mut self,
+        mut x: Vec<f64>,
+        stage: Stage,
+        out: &mut [f64],
+    ) -> Result<(Option<Factor>, f64, f64), Failure> {
+        let options = self.s.options;
         let tol = options
             .tolerance
             .unwrap_or(if self.s.count > 15 { 1e-10 } else { 2e-12 });
@@ -306,7 +332,7 @@ impl<'a> Solver<'a> {
             .system(None, std::mem::take(self.scratch))
             .ok_or(ACCURACY)?;
         self.diag.residual = sys.residual();
-        if sys.residual() > tol {
+        if !self.auto && sys.residual() > tol {
             return Err(ACCURACY);
         }
         self.diag.objective = sys.value;
@@ -317,14 +343,51 @@ impl<'a> Solver<'a> {
             .solve(&rhs, |v, y| pt.apply(None, 0., v, y))
             .ok_or(ACCURACY)?;
         self.diag.linear_residual = res;
-        if !pt.small_step(&step) {
+        let centered = if self.auto {
+            pt.centered(&sys.g, &step)
+        } else {
+            pt.small_step(&step)
+        };
+        if !centered {
             return Err(ACCURACY);
         }
         self.diag.min_pivot = f.pivot;
         self.diag.condition = f.condition(false);
         self.diag.scaled_condition = f.condition(true);
-        if !pt.replay(out) {
-            return Err((Status::InsufficientAccuracy, "physical replay"));
+        if self.auto && !self.diag.scaled_residual.is_finite() {
+            return Err(ACCURACY);
+        }
+        if self.auto
+            && [self.diag.condition, self.diag.scaled_condition]
+                .iter()
+                .any(|&k| !k.is_finite() || k > 1e11)
+        {
+            return Err(CONDITION);
+        }
+        let mut margin = 1.;
+        if !pt.replay(out, &mut margin, self.auto) {
+            return Err(REPLAY);
+        }
+        if self.auto {
+            *self.scratch = f.into_bands();
+            let mut gap = self.s.terms() * options.mu;
+            if matches!(stage, Stage::Cap) {
+                for (i, k) in self.s.free.iter().enumerate() {
+                    if let Some(k) = k {
+                        let g = sys.g[*k];
+                        let upper = pt.cap(i).0.recip().powi(2);
+                        if !upper.is_finite() {
+                            return Err(ACCURACY);
+                        }
+                        gap += (g * x[i]).max(g * (x[i] - upper));
+                    }
+                }
+            }
+            let ratio = gap / out[0];
+            if !ratio.is_finite() || ratio < 0. || margin <= 0. {
+                return Err(REPLAY);
+            }
+            return Ok((None, ratio, margin));
         }
         self.diag.sensitivity_error = if [self.diag.condition, self.diag.scaled_condition]
             .iter()
@@ -338,7 +401,7 @@ impl<'a> Solver<'a> {
         } else {
             None
         };
-        Ok(self.diag.sensitivity_error.is_none().then_some(f))
+        Ok((self.diag.sensitivity_error.is_none().then_some(f), 0., 0.))
     }
 }
 impl Diagnostics {
@@ -353,6 +416,22 @@ impl Diagnostics {
     }
 }
 impl Point<'_> {
+    fn centered(self, g: &[f64], step: &[f64]) -> bool {
+        if !self
+            .x
+            .iter()
+            .zip(&self.s.free)
+            .all(|(&x, k)| k.is_none_or(|i| step[i].abs() / x <= 1e-9))
+        {
+            return false;
+        }
+        let mut time = Sum::default();
+        for i in 0..self.s.n() - 1 {
+            time.add(self.s.span(i) / (self.speed(i) + self.speed(i + 1)))
+        }
+        let decrement = -g.iter().zip(step).map(|(a, b)| a * b).sum::<f64>() / time.value;
+        time.value.is_finite() && time.value > 0. && (0. ..=1e-16).contains(&decrement)
+    }
     fn small_step(self, step: &[f64]) -> bool {
         self.x
             .iter()
@@ -371,15 +450,26 @@ impl Point<'_> {
         }
         unreachable!()
     }
-    fn replay(self, out: &mut [f64]) -> bool {
+    fn replay(self, out: &mut [f64], margin: &mut f64, auto: bool) -> bool {
         let Self { s, p, x, .. } = self;
         let n = s.n();
         out[1..=n].copy_from_slice(x);
         let mut time = Sum::default();
         for i in 0..n {
             let v = self.speed(i);
+            if auto && v > 0. && x[i] == 0. {
+                return false;
+            }
             for j in 0..s.d {
-                if (p[s.jet(i, j)[0]] * v).abs() >= p[j] {
+                let speed = (p[s.jet(i, j)[0]] * v).abs();
+                if auto {
+                    *margin = margin.min(1. - speed / p[j]);
+                    let slack = p[j] * p[j] - p[s.jet(i, j)[0]].powi(2) * x[i];
+                    if !slack.is_finite() || slack <= 0. {
+                        return false;
+                    }
+                }
+                if speed >= p[j] {
                     return false;
                 }
             }
@@ -390,7 +480,11 @@ impl Point<'_> {
                 for k in [i, i + 1] {
                     for j in 0..s.d {
                         let [q, r, _] = s.jet(k, j).map(|idx| p[idx]);
-                        if (q * u + r * x[k]).abs() >= p[s.d + j] {
+                        let acc = (q * u + r * x[k]).abs();
+                        if auto {
+                            *margin = margin.min(1. - acc / p[s.d + j]);
+                        }
+                        if acc >= p[s.d + j] || (auto && !acc.is_finite()) {
                             return false;
                         }
                     }
@@ -407,7 +501,11 @@ impl Point<'_> {
                 let a = q * b + 3. * r * m + k * x[i];
                 let jerk = self.speed(i) * a;
                 let limit = p[2 * s.d + j];
-                if jerk.abs() >= limit || limit * limit - x[i] * a * a <= 0. {
+                let slack = limit * limit - x[i] * a * a;
+                if auto {
+                    *margin = margin.min(1. - jerk.abs() / limit);
+                }
+                if jerk.abs() >= limit || slack <= 0. || (auto && !slack.is_finite()) {
                     return false;
                 }
                 out[2 * n + (i - 1) * s.d + j] = jerk;
@@ -417,5 +515,301 @@ impl Point<'_> {
         let (i, tau) = self.sample(out[0]);
         out[out.len() - 1] = s.s[i] + self.speed(i) * tau + 0.5 * out[n + 1 + i] * tau * tau;
         out.iter().all(|v| v.is_finite())
+    }
+}
+
+const CONDITION: Failure = (Status::InsufficientAccuracy, "ill-conditioned Hessian");
+const REPLAY: Failure = (Status::InsufficientAccuracy, "physical replay");
+
+impl Spec {
+    fn terms(&self) -> f64 {
+        let c = if self.options.model == Model::A { 2 } else { 1 };
+        (self.count + self.d * (self.n() + 4 * (self.n() - 1) + c * self.count)) as f64
+    }
+    fn scales(&self, p: &[f64]) -> Result<(f64, f64), Failure> {
+        let mut w = vec![0.; self.n()];
+        let mut left = 0;
+        for right in 1..self.n() {
+            if self.free[right].is_some() {
+                continue;
+            }
+            for (i, v) in w.iter_mut().enumerate().take(right).skip(left + 1) {
+                *v = 4. * (self.s[i] - self.s[left]) * (self.s[right] - self.s[i]);
+            }
+            left = right;
+        }
+        let stage = Stage::target(self.options.model);
+        let pt = Point {
+            s: self,
+            p,
+            x: &w,
+            stage,
+        };
+        let mut tau = 0_f64;
+        let mut include = |v: f64| {
+            tau = if v.is_finite() {
+                tau.max(v)
+            } else {
+                f64::INFINITY
+            }
+        };
+        let mut time = Sum::default();
+        for i in 0..self.n() {
+            if i + 1 < self.n() {
+                time.add(self.span(i) / (w[i].sqrt() + w[i + 1].sqrt()));
+                let u = (w[i + 1] - w[i]) / self.span(i);
+                for k in [i, i + 1] {
+                    for j in 0..self.d {
+                        let [q, r, _] = self.jet(k, j).map(|a| p[a]);
+                        include(((q * u + r * w[k]).abs() / p[self.d + j]).sqrt());
+                    }
+                }
+            }
+            if self.free[i].is_none() {
+                continue;
+            }
+            let alpha = pt.cap(i).0;
+            if matches!(stage, Stage::Cap) && alpha == 0. {
+                return Err((Status::InsufficientAccuracy, "missing finite cap"));
+            }
+            include(alpha * w[i].sqrt());
+            let basis = Stencil::new(self, i).basis([w[i - 1], w[i], w[i + 1]]);
+            for j in 0..self.d {
+                let l = dot(basis, self.jet(i, j).map(|a| p[a])).abs();
+                let limit = p[2 * self.d + j];
+                include(if matches!(stage, Stage::Cap) {
+                    (l / (limit * alpha)).sqrt()
+                } else {
+                    (w[i].sqrt() * l / limit).cbrt()
+                });
+            }
+        }
+        let mu = tau * time.value / (8. * self.terms());
+        let beta = 2. / tau / tau;
+        if [mu, beta].iter().all(|a| a.is_finite() && *a > 0.) {
+            Ok((mu, beta))
+        } else {
+            Err(ACCURACY)
+        }
+    }
+}
+
+pub(super) fn run_auto(s: &Spec, input: Inputs, scratch: &mut Bands) -> AutoSolution {
+    let mut result = AutoSolution::empty(s);
+    let scales = input
+        .validate(s)
+        .map_err(|_| (Status::InvalidInput, "invalid parameters"))
+        .and_then(|_| s.check(input))
+        .and_then(|_| s.scales(input.params));
+    let (mu, beta) = match scales {
+        Ok(scales) => scales,
+        Err((status, reason)) => {
+            result.status = status;
+            result.reason = reason;
+            return result;
+        }
+    };
+    let mut local = s.clone();
+    local.options.beta = beta;
+    let stage = Stage::target(local.options.model);
+    let mut diag = Diagnostics::default();
+    result.continue_with(
+        mu,
+        |mu, previous, out| {
+            local.options.mu = mu;
+            let mut solver = Solver {
+                s: &local,
+                p: input.params,
+                diag: std::mem::take(&mut diag),
+                scratch,
+                auto: true,
+            };
+            let seed = match previous {
+                Some(x) => Ok(x.to_vec()),
+                None => solver.initialize(stage),
+            };
+            let attempt = seed.and_then(|x| solver.target(x, stage, out));
+            diag = solver.diag;
+            attempt.map(|(_, gap, margin)| {
+                [
+                    diag.residual,
+                    diag.scaled_residual,
+                    diag.linear_residual,
+                    diag.min_slack,
+                    diag.min_pivot,
+                    diag.condition,
+                    diag.scaled_condition,
+                    diag.objective,
+                    gap,
+                    margin,
+                ]
+            })
+        },
+        s.n(),
+    );
+    result.diagnostics[..7].copy_from_slice(
+        &[
+            diag.iterations,
+            diag.warm_iterations,
+            diag.anchors,
+            diag.inexact_anchors,
+            diag.restoration_iterations,
+            diag.shifts,
+            diag.backtracks,
+        ]
+        .map(|v| v as f64),
+    );
+    result
+}
+
+impl AutoSolution {
+    fn empty(s: &Spec) -> Self {
+        let mut result = Self {
+            status: Status::InsufficientAccuracy,
+            reason: "no checkpoint",
+            model: s.options.model,
+            output: vec![0.; s.output_len()],
+            diagnostics: [0.; AUTO_DIAGNOSTICS],
+        };
+        result.diagnostics[15] = 1.;
+        result.diagnostics[23] = 7.;
+        result
+    }
+    fn continue_with(
+        &mut self,
+        initial: f64,
+        mut attempt: impl FnMut(f64, Option<&[f64]>, &mut [f64]) -> Result<[f64; 10], Failure>,
+        n: usize,
+    ) {
+        let mut trial = vec![0.; self.output.len()];
+        let mut mu = initial;
+        let mut retry = false;
+        let mut stable = false;
+        let d = &mut self.diagnostics;
+        for _ in 0..12 {
+            if mu < initial / 65536. || mu == 0. {
+                d[23] = 5.;
+                return;
+            }
+            d[18] += 1.;
+            let previous = (d[17] > 0.).then_some(&self.output[1..=n]);
+            let candidate = attempt(mu, previous, &mut trial);
+            let failure = match candidate {
+                Err((status, reason)) if previous.is_none() => {
+                    self.status = status;
+                    self.reason = reason;
+                    return;
+                }
+                Err(CONDITION) => 1.,
+                Err(REPLAY) => 3.,
+                Err(_) => 2.,
+                Ok(_) if previous.is_some() && trial[0] > self.output[0] * (1. + 1e-9) => 4.,
+                Ok(values) => {
+                    let change = if previous.is_some() {
+                        (trial[0] - self.output[0]).abs() / trial[0]
+                    } else {
+                        0.
+                    };
+                    let small = previous.is_some() && change <= 0.0025;
+                    std::mem::swap(&mut self.output, &mut trial);
+                    self.status = Status::Ok;
+                    self.reason = "strict sampled solution";
+                    d[7..15].copy_from_slice(&values[..8]);
+                    d[16] = mu;
+                    d[17] += 1.;
+                    d[19] = values[8];
+                    d[20] = change;
+                    d[21] = values[9];
+                    if stable && small && d[19] <= 0.0025 {
+                        d[22] = 1.;
+                        d[23] = 0.;
+                        return;
+                    }
+                    stable = small;
+                    retry = false;
+                    mu *= 0.25;
+                    continue;
+                }
+            };
+            if retry {
+                d[23] = failure;
+                return;
+            }
+            retry = true;
+            mu = d[16] * 0.5;
+        }
+        d[23] = 6.;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn atomic_auto_retries() {
+        let s = Spec::new(&[0., 0.5, 1.], 1, &[], Options::default()).unwrap();
+        for (code, error) in [
+            (1, Some(CONDITION)),
+            (2, Some(STALLED)),
+            (3, Some(REPLAY)),
+            (4, None),
+        ] {
+            let mut record = AutoSolution::empty(&s);
+            let mut schedule = vec![];
+            record.continue_with(
+                1.,
+                |mu, x, out| {
+                    schedule.push(mu);
+                    if let Some(x) = x {
+                        assert_eq!(x, [0., 0.5, 0.]);
+                        out.fill(2.);
+                        if let Some(failure) = error {
+                            return Err(failure);
+                        }
+                        return Ok([99.; 10]);
+                    }
+                    out[..4].copy_from_slice(&[1., 0., 0.5, 0.]);
+                    Ok([0.25; 10])
+                },
+                3,
+            );
+            assert_eq!(schedule, [1., 0.25, 0.5]);
+            assert!(record.feasible() && !record.converged());
+            assert_eq!(record.output, [1., 0., 0.5, 0., 0., 0., 0., 0.]);
+            assert_eq!(record.diagnostics[7..15], [0.25; 8]);
+            assert_eq!(
+                record.diagnostics[16..],
+                [1., 1., 3., 0.25, 0., 0.25, 0., code as f64]
+            );
+        }
+        let mut record = AutoSolution::empty(&s);
+        record.continue_with(
+            1.,
+            |_, _, out| {
+                out.fill(f64::NAN);
+                Err(STALLED)
+            },
+            3,
+        );
+        assert_eq!(record.status, Status::Unresolved);
+        assert_eq!(record.diagnostics[23], 7.);
+        assert_eq!(record.output, [0.; 8]);
+        let mut record = AutoSolution::empty(&s);
+        let mut schedule = vec![];
+        record.continue_with(
+            1.,
+            |mu, _, out| {
+                schedule.push(mu);
+                if mu == 0.25 {
+                    return Err(REPLAY);
+                }
+                out[0] = 1.;
+                Ok([0.001; 10])
+            },
+            3,
+        );
+        assert_eq!(schedule, [1., 0.25, 0.5, 0.125]);
+        assert!(record.converged());
+        assert_eq!(record.diagnostics[17..19], [3., 4.]);
     }
 }

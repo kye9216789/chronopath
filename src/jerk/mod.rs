@@ -84,3 +84,28 @@ impl Prepared {
             .then(|| &self.result.output[1..=self.spec.n()])
     }
 }
+
+pub const AUTO_DIAGNOSTICS: usize = 24;
+
+#[derive(Debug)]
+pub struct AutoSolution {
+    pub status: Status,
+    pub reason: &'static str,
+    pub model: Model,
+    pub output: Vec<f64>,
+    pub diagnostics: [f64; AUTO_DIAGNOSTICS],
+}
+impl AutoSolution {
+    pub fn feasible(&self) -> bool {
+        self.status == Status::Ok
+    }
+    pub fn duration(&self) -> f64 {
+        self.output[0]
+    }
+    pub fn mu_final(&self) -> f64 {
+        self.diagnostics[16]
+    }
+    pub fn converged(&self) -> bool {
+        self.diagnostics[22] == 1.
+    }
+}

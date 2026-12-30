@@ -68,6 +68,7 @@ impl JerkLayout {
     pub fn scratch_len(self) -> usize {
         14 * self.n as usize + 2 * self.param_len()
     }
+    pub const AUTO_DIAGNOSTICS: usize = crate::jerk::AUTO_DIAGNOSTICS;
     pub const DIAGNOSTICS: usize = 16;
 }
 
@@ -102,6 +103,7 @@ pub enum JerkMode {
     BatchReduce = 3,
 }
 pub struct JerkCuda {
+    fp32: bool,
     ctx: Context,
     stream: *mut c_void,
 }
@@ -117,6 +119,7 @@ impl JerkCuda {
             NonNull::new(unsafe { cpc_open_jerk(src.as_ptr().cast(), fp32 as _, stream, ordinal) })
                 .ok_or(Error::Unavailable)?;
         Ok(Self {
+            fp32,
             ctx: Context { device },
             stream,
         })
@@ -156,6 +159,16 @@ impl JerkCuda {
     }
     pub unsafe fn forward(&self, layout: JerkLayout, buffers: JerkForward) -> Result<(), Error> {
         unsafe { self.launch(0, layout, buffers, 0) }
+    }
+    pub unsafe fn forward_auto(
+        &self,
+        layout: JerkLayout,
+        buffers: JerkForward,
+    ) -> Result<(), Error> {
+        if self.fp32 {
+            return Err(Error::Shape);
+        }
+        unsafe { self.launch(0, layout, buffers, 4) }
     }
     pub unsafe fn products(
         &self,

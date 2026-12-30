@@ -840,3 +840,243 @@ fn quantized_differences() {
         }
     }
 }
+
+impl Run<f64> {
+    fn auto(&mut self) {
+        self.f.diagnostics = self.dev.alloc(self.b * JerkLayout::AUTO_DIAGNOSTICS);
+        unsafe { self.dev.gpu.forward_auto(self.c, self.f).unwrap() }
+        self.dev.sync();
+    }
+}
+
+#[test]
+fn auto_parity() {
+    for model in [Model::A, Model::B, Model::CThenB] {
+        let o = Options {
+            model,
+            ..Options::default()
+        };
+        for (n, d, b) in [
+            (3, 1, 256),
+            (13, 2, 32),
+            (49, 2, 1),
+            (193, 7, 1),
+            (256, 1, 1),
+            (257, 1, 1),
+            (1024, 1, 1),
+        ] {
+            let s = grid(n, if n == 13 { 1.2 } else { 1. });
+            let stops: &[usize] = if n == 49 { &[24] } else { &[] };
+            let p = data(&s, d, if n == 13 { [0.1, 0.2] } else { [0.; 2] });
+            let spec = Spec::new(&s, d, stops, o).unwrap();
+            let cpu = spec.solve_auto(Inputs::new(&p, true)).unwrap();
+            assert!(cpu.converged());
+            let mut r = Run::new(&s, d, stops, o, &p.repeat(b));
+            r.auto();
+            let diag = r.dev.get(r.f.diagnostics, b * AUTO_DIAGNOSTICS);
+            let output = r.out();
+            assert_eq!(r.status(), vec![0; b], "{model:?} {n} {:?}", &diag[..24]);
+            let mut error = 0_f64;
+            for (a, y) in diag
+                .chunks_exact(24)
+                .zip(output.chunks_exact(r.c.output_len()))
+            {
+                assert_eq!(a[23], cpu.diagnostics[23], "{model:?} {n} {a:?}");
+                assert_eq!(a[15], 1.);
+                assert!(a[21] > 0. && a[22] == 1. && a.iter().all(|v| v.is_finite()));
+                error = error.max(gap(y, &cpu.output));
+            }
+            eprintln!("{model:?} n={n} d={d} b={b} error={error:e}");
+            assert!(error <= 1e-8);
+            r.product(JerkMode::Jvp, &vec![1.; p.len() * b]);
+            assert_eq!(r.errors(), vec![1; b]);
+        }
+    }
+}
+#[test]
+fn auto_scaled_dense_parity() {
+    let s = grid(1024, 1.);
+    for model in MODELS {
+        let o = Options {
+            model,
+            ..Options::default()
+        };
+        let spec = Spec::new(&s, 1, &[], o).unwrap();
+        for (scale, h) in [(100., 1_f64), (1., 0.01)] {
+            let mut p = data(&s, 1, [0.; 2]);
+            for v in &mut p {
+                *v *= scale;
+            }
+            for (i, limit) in p[..3].iter_mut().enumerate() {
+                *limit /= h.powi(i as i32 + 1);
+            }
+            let cpu = spec.solve_auto(Inputs::new(&p, true)).unwrap();
+            assert!(cpu.converged());
+            let mut r = Run::new(&s, 1, &[], o, &p);
+            r.auto();
+            assert_eq!(r.status(), vec![0]);
+            let diag = r.dev.get(r.f.diagnostics, AUTO_DIAGNOSTICS);
+            assert_eq!(diag[22], 1.);
+            let error = gap(&r.out(), &cpu.output);
+            eprintln!("{model:?} scale={scale} h={h} error={error:e}");
+            assert!(error <= 1e-8);
+        }
+    }
+}
+#[test]
+fn auto_precision_and_lanes() {
+    let s = grid(13, 1.);
+    let p = data(&s, 1, [0.; 2]);
+    let o = Options::default();
+    let single = Run::new(
+        &s,
+        1,
+        &[],
+        o,
+        &p.iter().map(|v| *v as f32).collect::<Vec<_>>(),
+    );
+    assert!(unsafe { single.dev.gpu.forward_auto(single.c, single.f) }.is_err());
+    let mut inputs = p.repeat(3);
+    inputs[p.len() + 5..p.len() + 18].fill(0.);
+    inputs[2 * p.len()] = 0.5;
+    let mut r = Run::new(&s, 1, &[], o, &inputs);
+    r.auto();
+    assert_eq!(r.status(), [0, 4, 0]);
+    let diag = r.dev.get(r.f.diagnostics, 72);
+    assert_eq!(diag[47], 7.);
+    assert!(diag.iter().all(|x| x.is_finite()));
+    let out = r.out();
+    let y = r.c.output_len();
+    assert_eq!(out[y..2 * y], vec![0.; y]);
+    assert!(out[2 * y] > out[0]);
+    let state = r.dev.get(r.f.state, r.c.state_len() * 3);
+    assert!(
+        state[r.c.state_len()..2 * r.c.state_len()]
+            .iter()
+            .all(|x| *x == 0.)
+    );
+}
+#[test]
+fn auto_timings() {
+    let s = grid(49, 1.);
+    for jerk in [4., 32.] {
+        let mut p = data(&s, 1, [0.; 2]);
+        p[2] = jerk;
+        let mut r = Run::new(&s, 1, &[], Options::default(), &p.repeat(32));
+        r.auto();
+        eprintln!("attributes {:?}", r.dev.gpu.attributes(0).unwrap());
+        for automatic in [false, true] {
+            let mut times = Vec::new();
+            for i in 0..23 {
+                let start = Instant::now();
+                if automatic {
+                    unsafe { r.dev.gpu.forward_auto(r.c, r.f).unwrap() }
+                } else {
+                    r.launch()
+                }
+                r.dev.sync();
+                if i >= 3 {
+                    times.push(start.elapsed().as_secs_f64() * 1e3)
+                }
+            }
+            assert_eq!(r.status(), vec![0; 32]);
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "J={jerk} auto={automatic} median={} p95={} ms",
+                times[9], times[18]
+            );
+        }
+    }
+}
+
+#[test]
+fn auto_graph_and_streams() {
+    let s = grid(49, 1.);
+    let mut p = data(&s, 1, [0.; 2]);
+    let mut paths = Vec::new();
+    for limits in [[3., 5., 4.], [2., 1., 4.], [0.5, 1., 4.], [0.25, 3., 4.]] {
+        p[..3].copy_from_slice(&limits);
+        for h in [0.01_f64, 1., 100.] {
+            let mut lane = p.clone();
+            for (i, v) in lane[..3].iter_mut().enumerate() {
+                *v /= h.powi(i as i32 + 1)
+            }
+            paths.extend(lane);
+        }
+    }
+    let mut runs = Vec::new();
+    for model in MODELS {
+        let o = Options {
+            model,
+            ..Options::default()
+        };
+        let mut r = Run::new(&s, 1, &[], o, &paths);
+        r.auto();
+        let spec = Spec::new(&s, 1, &[], o).unwrap();
+        let inputs = paths
+            .chunks_exact(p.len())
+            .map(|x| Inputs::new(x, true))
+            .collect::<Vec<_>>();
+        let cpu = spec.prepare_auto_batch(&inputs).unwrap();
+        let diag = r.dev.get(r.f.diagnostics, r.b * AUTO_DIAGNOSTICS);
+        let output = r.out();
+        assert_eq!(r.status(), vec![0; r.b]);
+        for (i, a) in cpu.iter().enumerate() {
+            assert!(a.converged());
+            assert_eq!(diag[i * 24 + 23], a.diagnostics[23]);
+            let y = r.c.output_len();
+            let error = gap(&output[i * y..(i + 1) * y], &a.output);
+            eprintln!("{model:?} lane={i} error={error:e}");
+            assert!(error <= 1e-8);
+        }
+        runs.push((r, output));
+    }
+    for (r, _) in &runs {
+        unsafe { r.dev.gpu.forward_auto(r.c, r.f).unwrap() }
+    }
+    for (r, output) in &runs {
+        assert_eq!(r.out(), *output)
+    }
+    let (r, output) = &runs[0];
+    let mut graph = null_mut();
+    let mut executable = null_mut();
+    let mut nodes = 0;
+    driver!(
+        "cuStreamBeginCapture_v2",
+        extern "C" fn(Ptr, i32) -> i32,
+        r.dev.stream,
+        1
+    );
+    unsafe { r.dev.gpu.forward_auto(r.c, r.f).unwrap() }
+    driver!(
+        "cuStreamEndCapture",
+        extern "C" fn(Ptr, &mut Ptr) -> i32,
+        r.dev.stream,
+        &mut graph
+    );
+    driver!(
+        "cuGraphGetNodes",
+        extern "C" fn(Ptr, Ptr, &mut usize) -> i32,
+        graph,
+        null_mut(),
+        &mut nodes
+    );
+    assert_eq!(nodes, 1);
+    driver!(
+        "cuGraphInstantiateWithFlags",
+        extern "C" fn(&mut Ptr, Ptr, u64) -> i32,
+        &mut executable,
+        graph,
+        0
+    );
+    r.launch();
+    driver!(
+        "cuGraphLaunch",
+        extern "C" fn(Ptr, Ptr) -> i32,
+        executable,
+        r.dev.stream
+    );
+    assert_eq!(r.out(), *output);
+    driver!("cuGraphExecDestroy", extern "C" fn(Ptr) -> i32, executable);
+    driver!("cuGraphDestroy", extern "C" fn(Ptr) -> i32, graph);
+}

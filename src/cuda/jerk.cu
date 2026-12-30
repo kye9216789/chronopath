@@ -583,8 +583,63 @@ struct Work : Path {
         changed = any(changed);
         return changed && !any(bad);
     }
-    D __noinline__ int seed(double *z, Stage target) {
-        double bump = beta;
+    D double terms() const {
+        return count + d * (n + 4 * (n - 1) + (model ? 1 : 2) * count);
+    }
+    D __noinline__ bool reference() {
+        EACH(i, n) trial[i] = fixed[i] ? 0 : 4 * (s[i] - s[(int)temp[i]]) * (s[(int)scale[i]] - s[i]);
+        __syncwarp();
+        double tau = 0;
+        bool bad = false;
+        EACH(i, n) {
+            double w = trial[i];
+            if (i + 1 < n) {
+                double a = (trial[i + 1] - w) / h(i);
+                for (int k = i; k <= i + 1; k++)
+                    for (int j = 0; j < d; j++) {
+                        Vec q = jet(k, j);
+                        double t = sqrt(fabs(q.a * a + q.b * trial[k]) / p[d + j]);
+                        bad |= !isfinite(t);
+                        tau = fmax(tau, t);
+                    }
+            }
+            if (!fixed[i]) {
+                double alpha = cap(i).alpha;
+                tau = fmax(tau, alpha * sqrt(w));
+                Vec basis = stencil(i).basis(trial + i);
+                for (int j = 0; j < d; j++) {
+                    double l = fabs(basis.dot(jet(i, j))), limit = p[2 * d + j];
+                    double t = model ? cbrt(sqrt(w) * l / limit) : sqrt(l / (limit * alpha));
+                    bad |= !isfinite(t);
+                    tau = fmax(tau, t);
+                }
+            }
+        }
+        tau = peak(tau);
+        Sum time;
+        if (!threadIdx.x) {
+            for (int i = 0; i + 1 < n; i++)
+                time.add(h(i) / (sqrt(trial[i]) + sqrt(trial[i + 1])));
+        }
+        mu = tau * root(time.v) / (8 * terms());
+        beta = 2 / tau / tau;
+        __syncwarp();
+        return !any(bad) && mu > 0 && isfinite(mu) && beta > 0 && isfinite(beta);
+    }
+    D __noinline__ bool centered(double slope) {
+        double correction = 0, time = 0;
+        EACH(i, n) {
+            if (!fixed[i])
+                correction = fmax(correction, fabs(step[i]) / x[i]);
+            if (i + 1 < n)
+                time += dt(i);
+        }
+        time = sum(time);
+        double decrement = -slope / time;
+        return peak(correction) <= 1e-9 && time > 0 && isfinite(time) &&
+               decrement >= 0 && decrement <= 1e-16;
+    }
+    D __noinline__ int seed(double *z, Stage target, bool automatic) {
         if (!threadIdx.x) {
             int left = 0;
             for (int right = 1; right < n; right++)
@@ -597,6 +652,11 @@ struct Work : Path {
                 }
         }
         __syncwarp();
+        if (automatic && !reference())
+            return Accuracy;
+        if (automatic && !threadIdx.x)
+            diag[18] = 1;
+        double bump = beta;
         for (int attempt = 0; attempt <= 64; attempt++) {
             EACH(i, n) if (!fixed[i]) {
                 int l = (int)temp[i], r = (int)scale[i];
@@ -642,7 +702,7 @@ struct Work : Path {
         }
         return Unresolved;
     }
-    D __noinline__ int newton(double *z, Stage stage, double tol) {
+    D __noinline__ int newton(double *z, Stage stage, double tol, bool automatic = false) {
         bool warm = stage == Frozen;
         for (int iter = 0; iter < 100; iter++) {
             System sys = assemble(z, stage);
@@ -667,10 +727,13 @@ struct Work : Path {
                             correction = fmax(correction, fabs(step[i]) / fmax(1., fabs(x[i])));
                         }
                         slope = sum(local);
-                        if (!shift && sys.residual <= tol && peak(correction) <= 1e-10) {
+                        if (!shift && (automatic ? centered(slope)
+                                                : sys.residual <= tol && peak(correction) <= 1e-10)) {
                             double scaled = 0;
                             EACH(i, n) scaled = fmax(scaled, fabs(rhs[i]) / sqrt(H[i]));
                             scaled = peak(scaled);
+                            if (automatic && !isfinite(scaled))
+                                return Accuracy;
                             if (!threadIdx.x) {
                                 diag[8] = scaled;
                                 diag[9] = rel;
@@ -730,12 +793,12 @@ struct Work : Path {
         }
         return Unresolved;
     }
-    D __noinline__ int run(double *z) {
+    D __noinline__ int initialize(double *z, bool automatic) {
         int status = check(z);
         if (status)
             return status;
         Stage target = model ? Exact : Cap;
-        status = seed(z, target);
+        status = seed(z, target, automatic);
         if (status)
             return status;
         if (model == 2)
@@ -756,6 +819,13 @@ struct Work : Path {
                 if (!any(changed))
                     break;
             }
+        return Ok;
+    }
+    D __noinline__ int run(double *z) {
+        int status = initialize(z, false);
+        if (status)
+            return status;
+        Stage target = model ? Exact : Cap;
         status = newton(z, target, tolerance ? tolerance : count > 15 ? 1e-10 : 2e-12);
         if (status)
             return status;
@@ -770,7 +840,8 @@ struct Work : Path {
         return Ok;
     }
 
-    D __noinline__ bool replay(Real *out) {
+    D __noinline__ bool replay(Real *out, double *physical = nullptr) {
+        double margin = 1;
         double time = 0, tau = 0;
         int k = segment(time, tau);
         if (!threadIdx.x) {
@@ -802,8 +873,12 @@ struct Work : Path {
                 }
                 for (int j = 0; j < d; j++) {
                     Vec z = jet(i, j);
+                    if (physical)
+                        margin = fmin(margin, 1 - fabs(z.a * v(i)) / p[j]);
                     bad |= !(fabs(z.a * v(i)) < p[j] && sq(p[j]) - sq(z.a) * x[i] > 0);
                     for (int a = max(0, i - 1); a <= min(i, n - 2); a++) {
+                        if (physical)
+                            margin = fmin(margin, 1 - fabs(z.a * u(a) + z.b * x[i]) / p[d + j]);
                         bad |= !(fabs(z.a * u(a) + z.b * x[i]) < p[d + j] &&
                                  fabs(z.a * out[n + 1 + a] + z.b * x[i]) < p[d + j]);
                     }
@@ -824,6 +899,10 @@ struct Work : Path {
                                      fabs(v(i) * b - out[idx]) <=
                                          8 * 0x1p-23 * v(i) * magnitude + 0x1p-149);
                         }
+                        if (physical) {
+                            margin = fmin(margin, 1 - fabs(v(i) * b) / limit);
+                            bad |= !isfinite(sq(limit) - x[i] * b * b);
+                        }
                         bad |= !(fabs(v(i) * b) < limit && sq(limit) - x[i] * b * b > 0 &&
                                  fabs((double)out[idx]) < limit);
                     }
@@ -837,29 +916,141 @@ struct Work : Path {
                        fabs(sample - out[Y() - 1]) > 16 * 0x1p-23;
             }
         }
+        if (physical)
+            *physical = low(margin);
         return !any(bad);
     }
+    D __noinline__ int candidate(double *z, double previous, int &status) {
+        status = newton(z, model ? Exact : Cap, 0, true);
+        if (status)
+            return 2;
+        status = Accuracy;
+        double slope = 0, extra = 0;
+        EACH(i, n) if (!fixed[i]) {
+            slope -= rhs[i] * step[i];
+            if (!model) {
+                double upper = sq(1 / cap(i).alpha);
+                extra += isfinite(upper) ? fmax(-rhs[i] * x[i], -rhs[i] * (x[i] - upper)) : INF;
+            }
+        }
+        if (!centered(sum(slope)))
+            return 2;
+        double gap = mu * terms() + sum(extra);
+        __syncwarp();
+        double raw = condition(false), scaled = condition(true);
+        if (!isfinite(raw) || !isfinite(scaled) || raw > 1e11 || scaled > 1e11)
+            return 1;
+        double physical = 1;
+        if (!replay((Real *)aux, &physical))
+            return 3;
+        double time = aux[0], ratio = gap / time;
+        if (!(physical > 0 && ratio >= 0 && isfinite(ratio)))
+            return 3;
+        if (previous && time > previous * (1 + 1e-9))
+            return 4;
+        if (!threadIdx.x) {
+            diag[12] = raw;
+            diag[13] = scaled;
+            diag[19] = ratio;
+            diag[21] = physical;
+        }
+        __syncwarp();
+        return 0;
+    }
+    D __noinline__ int run_auto(double *z, Real *out) {
+        int status = initialize(z, true);
+        if (status)
+            return status;
+        double floor_mu = mu / 65536, previous = 0, accepted_mu = 0;
+        bool retry = false, stable = false;
+        int stop = 6, accepted = 0;
+        for (int attempt = 1; attempt <= 12; attempt++) {
+            if (mu < floor_mu || !mu) {
+                stop = 5;
+                break;
+            }
+            if (!threadIdx.x)
+                diag[18] = attempt;
+            int failure = candidate(z, previous, status);
+            __syncwarp();
+            if (failure) {
+                if (!accepted)
+                    return status;
+                EACH(i, n) z[i] = out[1 + i];
+                EACH(i, 9) diag[7 + i] = reduced[i];
+                __syncwarp();
+                if (retry) {
+                    stop = failure;
+                    break;
+                }
+                retry = true;
+                mu = accepted_mu * .5;
+                continue;
+            }
+            double time = aux[0], change = previous ? fabs(previous - time) / time : 0;
+            bool small = previous && change <= .0025;
+            bool target = small && stable && diag[19] <= .0025;
+            previous = time;
+            accepted_mu = mu;
+            accepted++;
+            EACH(i, Y()) out[i] = aux[i];
+            EACH(i, 9) reduced[i] = diag[7 + i];
+            if (!threadIdx.x) {
+                diag[16] = mu;
+                diag[17] = accepted;
+                diag[20] = change;
+            }
+            __syncwarp();
+            if (target) {
+                stop = 0;
+                break;
+            }
+            stable = small;
+            retry = false;
+            mu *= .25;
+        }
+        if (!threadIdx.x) {
+            diag[15] = 1;
+            diag[22] = !stop;
+            diag[23] = stop;
+        }
+        return Ok;
+    }
 };
-extern "C" __global__ void jerk_forward(Layout c, Forward f, int) {
+extern "C" __global__ void jerk_forward(Layout c, Forward f, int mode) {
+    bool automatic = mode == 4;
+    int width = automatic ? 24 : 16;
     extern __shared__ double shared[];
     int b = blockIdx.x, n = c.n;
-    double *state = f.state + b * c.state(), *diag = f.diag + 16 * b, *z = state + c.P() + 2 * n;
+    double *state = f.state + b * c.state(), *diag = f.diag + width * b, *z = state + c.P() + 2 * n;
     Real *out = f.output + b * c.Y();
     EACH(i, c.P()) state[i] = f.params[b * c.P() + i];
     EACH(i, n) {
         state[c.P() + i] = f.grid[i];
         state[c.P() + n + i] = f.fixed[i];
     }
-    EACH(i, 16) diag[i] = 0;
+    EACH(i, width) diag[i] = 0;
     __syncwarp();
     Work w(c, state, f.scratch + b * c.scratch(), shared, diag);
-    int status = w.run(z);
-    if (!status && !w.replay(out))
+    int status = automatic ? w.run_auto(z, out) : w.run(z);
+    if (!automatic && !status && !w.replay(out))
         status = Accuracy;
     __syncwarp();
     if (status) {
         EACH(i, c.Y()) out[i] = 0;
         EACH(i, c.state()) state[i] = 0;
+        if (automatic) {
+            EACH(i, 9) diag[7 + i] = 0;
+            __syncwarp();
+            if (!threadIdx.x) {
+                diag[15] = 1;
+                diag[23] = 7;
+            }
+        }
+    } else if (automatic) {
+        EACH(i, 4 * n) z[n + i] = 0;
+        if (!threadIdx.x)
+            z[5 * n] = 1;
     } else {
         EACH(i, 3 * n) z[n + i] = w.bands[i];
         EACH(i, n) z[4 * n + i] = w.scale[i];
