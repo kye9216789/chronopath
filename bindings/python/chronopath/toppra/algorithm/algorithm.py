@@ -369,21 +369,30 @@ class TOPPRAsd(ReachabilityAlgorithm):
             return None
         data.controllable_status = raw["status"]
         data.controllable_unresolved_predicates = raw["unresolved_predicates"]
-        data.K = self._duration_bounds(raw, result.x, fixed)
-        if data.K is None:
+        bounds = self._duration_bounds(raw, result.x, fixed)
+        if bounds is None:
             data.return_code = (
                 code.FailUncontrollable
                 if raw["status"] == "Infeasible"
                 else code.ErrForwardPassFail
             )
             return None
-        data.return_code = code.Ok
-        data.sd_vec = np.sqrt(result.x)
+        speeds = np.sqrt(result.x)
+        packed = np.r_[result.x, result.u, result.seconds]
+        try:
+            curve = self.parametrizer(self.path, self.gridpoints, speeds, packed=packed)
+        except ValueError as exc:
+            from ... import clock
+
+            if exc.args != ("invalid time profile",) or clock._valid_profiles(
+                np, self.gridpoints, packed
+            ):
+                raise
+            data.return_code = code.ErrForwardPassFail
+            return None
+        data.K = bounds
+        data.sd_vec = speeds
         data.sdd_vec = result.u
         data.v_vec = np.empty((self.N, 0))
-        return self.parametrizer(
-            self.path,
-            self.gridpoints,
-            data.sd_vec,
-            packed=np.r_[result.x, result.u, result.seconds],
-        )
+        data.return_code = code.Ok
+        return curve

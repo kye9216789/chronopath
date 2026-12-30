@@ -284,6 +284,45 @@ def test_fixed_bracket(backend):
     assert result.d_alpha_dt is None
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("mode", ["spline", "const_accel"])
+@pytest.mark.parametrize("return_data", [None, False, True])
+def test_collapsed_clock_prefix(backend, mode, return_data):
+    timed = solver(backend, grid=[0, np.nextafter(1.0, 0.0), 1], mode=mode)
+    timed.set_desired_duration(0.1)
+    assert timed.compute_trajectory(1, 1) is not None
+    data = timed.problem_data
+    previous = data.diagnostics
+    assert data.return_code == CODE.Ok
+    assert all(v is not None for v in (data.K, data.sd_vec, data.sdd_vec, data.v_vec))
+    if return_data is None:
+        assert timed.compute_trajectory(0, "free") is None
+    else:
+        result = timed.compute_parameterization(0, "free", return_data)
+        assert result == (None,) * (4 if return_data else 3)
+    assert data.return_code == CODE.ErrForwardPassFail
+    assert data.K is data.sd_vec is data.sdd_vec is data.v_vec is None
+    assert data.diagnostics is not previous
+    assert data.diagnostics.status == "Ok"
+    assert data.diagnostics.x[0] == 0
+
+
+@pytest.mark.parametrize("message", ["callback failed", "invalid time profile"])
+def test_parametrizer_error_propagates(message):
+    timed = solver()
+    timed.set_desired_duration(1)
+    data = timed.problem_data
+
+    def fail(*args, **kwargs):
+        assert data.return_code == CODE.ErrUnknown
+        assert data.K is data.sd_vec is data.sdd_vec is data.v_vec is None
+        raise ValueError(message)
+
+    timed.parametrizer = fail
+    with pytest.raises(ValueError, match=message):
+        timed.compute_trajectory(1, 1)
+
+
 def test_exact_linear_only():
     timed = solver()
     timed.set_desired_duration(1)
