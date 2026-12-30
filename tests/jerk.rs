@@ -572,3 +572,69 @@ fn full_two_span_and_moving_cap() {
     let frozen = other[0] * velocity_only / (0.04 / (4. - t).powi(2));
     assert!((y[0] - frozen).abs() > 1e-5);
 }
+
+const LIMITS: [[f64; 3]; 4] = [[3., 5., 4.], [2., 1., 4.], [0.5, 1., 4.], [0.25, 3., 4.]];
+
+#[test]
+fn auto_profiles() {
+    for model in MODELS {
+        for (n, d, power, ends, stops) in [
+            (3, 1, 1., [0.; 2], vec![]),
+            (13, 2, 1.2, [0.1, 0.2], vec![]),
+            (49, 2, 1., [0.; 2], vec![24]),
+            (49, 2, 1., [0.; 2], vec![]),
+            (193, 7, 1., [0.; 2], vec![]),
+            (256, 1, 1., [0.; 2], vec![]),
+            (257, 1, 1., [0.; 2], vec![]),
+            (1024, 1, 1., [0.; 2], vec![]),
+        ] {
+            let g = grid(n, power);
+            let p = data(&g, d, ends);
+            let a = spec(&g, d, &stops, model, 1.)
+                .solve_auto(Inputs::new(&p, true))
+                .unwrap();
+            eprintln!("{model:?} n={n} d={d} {:?}", a.diagnostics);
+            assert!(a.feasible() && a.diagnostics[21] > 0.);
+            assert!(a.output.iter().chain(&a.diagnostics).all(|x| x.is_finite()));
+            assert!(a.converged());
+            for i in stops {
+                assert_eq!(a.output[1 + i], 0.);
+            }
+        }
+    }
+}
+#[test]
+fn auto_line_scaling() {
+    let g = grid(49, 1.);
+    for model in MODELS {
+        let s = spec(&g, 1, &[], model, 1.);
+        for limits in LIMITS {
+            let mut p = data(&g, 1, [0.; 2]);
+            p[..3].copy_from_slice(&limits);
+            let base = s.solve_auto(Inputs::new(&p, true)).unwrap();
+            eprintln!(
+                "{model:?} {limits:?} {} {:?}",
+                base.duration(),
+                base.diagnostics
+            );
+            assert!(base.converged());
+            for (unit, h) in [(0.01, 1.), (100., 1.), (1., 0.01), (1., 100.)] {
+                let mut q = p.clone();
+                for (i, v) in q[..3].iter_mut().enumerate() {
+                    *v *= unit / f64::powi(h, i as i32 + 1)
+                }
+                for v in &mut q[5..] {
+                    *v *= unit
+                }
+                let b = s.solve_auto(Inputs::new(&q, true)).unwrap();
+                assert!(
+                    b.converged(),
+                    "{model:?} {limits:?} {unit} {h} {:?}",
+                    b.diagnostics
+                );
+                close(base.duration(), b.duration() / h, 1e-8);
+                close(base.mu_final(), b.mu_final() / h, 1e-15);
+            }
+        }
+    }
+}

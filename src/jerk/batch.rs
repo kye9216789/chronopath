@@ -36,6 +36,20 @@ fn parallel<T: Send>(count: usize, n: usize, op: impl Fn(usize, &mut Bands) -> T
 }
 impl Spec {
     pub fn prepare_batch(&self, inputs: &[Inputs]) -> Result<Batch, JerkError> {
+        self.validate_batch(inputs)?;
+        let spec = Arc::new(self.clone());
+        let lanes = parallel(inputs.len(), self.n(), |i, scratch| {
+            solve::run(spec.clone(), inputs[i], scratch)
+        });
+        Ok(Batch { spec, lanes })
+    }
+    pub fn prepare_auto_batch(&self, inputs: &[Inputs]) -> Result<Vec<AutoSolution>, JerkError> {
+        self.validate_batch(inputs)?;
+        Ok(parallel(inputs.len(), self.n(), |i, scratch| {
+            solve::run_auto(self, inputs[i], scratch)
+        }))
+    }
+    fn validate_batch(&self, inputs: &[Inputs]) -> Result<(), JerkError> {
         if inputs
             .iter()
             .any(|input| input.params.len() != self.param_len())
@@ -50,11 +64,7 @@ impl Spec {
         {
             return Err(JerkError::InvalidInput("batch shape"));
         }
-        let spec = Arc::new(self.clone());
-        let lanes = parallel(inputs.len(), self.n(), |i, scratch| {
-            solve::run(spec.clone(), inputs[i], scratch)
-        });
-        Ok(Batch { spec, lanes })
+        Ok(())
     }
 }
 impl Batch {
