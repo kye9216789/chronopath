@@ -58,7 +58,7 @@ static const char *names[] = {"forward", "products", "pack_and_phase_one", "pack
                               "pack_jvp", "unpack_jvp"};
 enum { KERNELS = sizeof(names) / sizeof(*names) };
 
-enum Program { FP32, FP64, REACH32, REACH64, DURATION32, DURATION64, CONE_REACH32, CONE_REACH64, CONE_BARRIER32, CONE_BARRIER64, JERK32, JERK64 };
+enum Program { FP32, FP64, REACH32, REACH64, DURATION32, DURATION64, CONE_REACH32, CONE_REACH64, CONE_BARRIER32, CONE_BARRIER64, JERK32, JERK64, SMOOTH64 };
 
 typedef struct Engine {
     enum Program program;
@@ -163,6 +163,9 @@ int cpc_available(const char *wheel) {
     return ok;
 }
 
+static const char *smooth_names[] = {"smooth_prepare", "smooth_phase", "smooth_newton",
+                                     "smooth_pack", "smooth_product"};
+
 static int compile(Engine *e, const char *src, int cc, int binary) {
     if (binary && (!nvrtcGetCUBINSize || !nvrtcGetCUBIN)) return 0;
     char arch[64];
@@ -170,7 +173,7 @@ static int compile(Engine *e, const char *src, int cc, int binary) {
     const char *opts[] = {arch, "--std=c++17", "--fmad=false", "--ftz=false",
                           "--prec-div=true", "--prec-sqrt=true"};
     Handle program;
-    const char *file = e->program >= JERK32 ? "jerk.cu" : e->program >= CONE_REACH32 ? "cone.cu" : e->program >= DURATION32 ? "duration.cu" : e->program >= REACH32 ? "reachability.cu" : e->program == FP64 ? "solver_f64.cu" : "solver.cu";
+    const char *file = e->program == SMOOTH64 ? "smooth_v2.cu" : e->program >= JERK32 ? "jerk.cu" : e->program >= CONE_REACH32 ? "cone.cu" : e->program >= DURATION32 ? "duration.cu" : e->program >= REACH32 ? "reachability.cu" : e->program == FP64 ? "solver_f64.cu" : "solver.cu";
     if (nvrtcCreateProgram(&program, src, file, 0, NULL, NULL)) return 0;
     int ok = 0;
     size_t n;
@@ -183,7 +186,7 @@ static int compile(Engine *e, const char *src, int cc, int binary) {
                && !cuModuleLoadData(&e->module, data)) {
         ok = 1;
         for (int i = 0; i < e->kernel_count; i++) {
-            const char *symbol = e->program >= JERK32 ? (i == 0 ? "jerk_forward" : i == 1 ? "jerk_products" : "batch_reduce") :
+            const char *symbol = e->program == SMOOTH64 ? smooth_names[i] : e->program >= JERK32 ? (i == 0 ? "jerk_forward" : i == 1 ? "jerk_products" : "batch_reduce") :
                                  e->program >= CONE_BARRIER32 ? (i ? "cone_products" : "cone_barrier") : e->program >= CONE_REACH32 ? "cone_reach" : e->program >= DURATION32 ? "duration" : e->program >= REACH32 ? "reachability" : e->program == FP64 && i == 8 ? "phase_one_f64" : names[i];
             if (cuModuleGetFunction(&e->functions[i], e->module, symbol)) {
                 cuModuleUnload(e->module);
@@ -398,6 +401,53 @@ int cpc_jerk_attributes(Engine *e, int kernel, int *out) {
     Handle f = e->functions[kernel];
     int rc = cuFuncGetAttribute(out, 4, f) || cuFuncGetAttribute(out+1, 1, f)
              || cuFuncGetAttribute(out+2, 3, f);
+    cuCtxPopCurrent_v2(&popped);
+    return rc;
+}
+
+Engine *cpc_open_smooth(const char *src, Handle stream, int ordinal) {
+    char name[256];
+    uint64_t limit;
+    int created;
+    return open_program(SMOOTH64, src, name, sizeof name, &limit, &created, stream, ordinal,
+                        sizeof smooth_names / sizeof *smooth_names);
+}
+
+int cpc_smooth_launch(Engine *e, Handle stream, unsigned batch, int products, void *args) {
+    Handle ctx, popped;
+    if (!stream || cuStreamGetCtx(stream, &ctx) || ctx != e->ctx || !enter(e)) return -1;
+    int rc = 0;
+    for (int i = 0; i < e->kernel_count && !rc; i++) {
+        if (i && (i == 4) != products) continue;
+        rc = cuLaunchKernel(e->functions[i], (batch + 63) / 64, 1, 1, 64, 1, 1, 0, stream, &args, NULL);
+    }
+    cuCtxPopCurrent_v2(&popped);
+    return rc;
+}
+
+int cpc_smooth_owned(Engine *e, void *args, unsigned batch, int products, Address *slots,
+                     const void **inputs, void **outputs, const size_t *bytes) {
+    Handle stream = NULL, popped;
+    int (*create)(Handle *, unsigned) = dlsym(driver, "cuStreamCreate");
+    int (*destroy)(Handle) = dlsym(driver, "cuStreamDestroy_v2");
+    int (*sync)(Handle) = dlsym(driver, "cuStreamSynchronize");
+    int (*upload)(Address, const void *, size_t, Handle) = dlsym(driver, "cuMemcpyHtoDAsync_v2");
+    int (*download)(void *, Address, size_t, Handle) = dlsym(driver, "cuMemcpyDtoHAsync_v2");
+    if (!create || !destroy || !sync || !upload || !download || !enter(e)) return -1;
+    int rc = create(&stream, 1);
+    for (unsigned i = 0; !rc && i < 9; i++) {
+        if (!bytes[i]) continue;
+        rc = cuMemAlloc_v2(&slots[i], bytes[i]);
+        if (!rc && inputs[i])
+            rc = upload(slots[i], inputs[i], bytes[i], stream);
+    }
+    if (!rc) rc = cpc_smooth_launch(e, stream, batch, products, args);
+    for (unsigned i = 0; !rc && i < 9; i++)
+        if (outputs[i]) rc = download(outputs[i], slots[i], bytes[i], stream);
+    if (stream && sync(stream)) rc = -1;
+    for (unsigned i = 0; i < 9; i++)
+        if (slots[i] && cuMemFree_v2(slots[i])) rc = -1;
+    if (stream && destroy(stream)) rc = -1;
     cuCtxPopCurrent_v2(&popped);
     return rc;
 }

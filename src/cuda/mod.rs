@@ -71,3 +71,6 @@ impl ParamsF64 {
         [self.batch, self.nodes, self.stride, self.width]
     }
 }
+
+#[cfg(target_os = "linux")]
+pub mod smooth_v2;
