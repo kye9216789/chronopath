@@ -862,32 +862,38 @@ def _sample(path, poly, s, x, u, limits, samples):
             raise ValueError("nonfinite physical sample or joint limits")
         with np.errstate(over="ignore"):
             gaps = np.minimum(y - b[..., 0], b[..., 1] - y)
-        if velocity or (acceleration and poly is not None):
+        if velocity or (acceleration and (enclosed or poly is not None)):
             bounds = np.broadcast_to(b, y.shape + (2,))
             candidates = gaps < 0
-            if poly is None:
+            if poly is None and not enclosed:
                 candidates &= -gaps <= 4 * np.abs(np.spacing(y))
             for i, j in zip(*np.nonzero(candidates)):
                 lo, hi = (Fraction(v) if np.isfinite(v) else v for v in bounds[i, j])
                 stage = i // z.shape[1]
-                left, right = map(Fraction, s[stage : stage + 2])
-                start, end = map(Fraction, x[stage : stage + 2])
-                ratio = (Fraction(grid[i]) - left) / (right - left)
-                ratio = min(max(ratio, Fraction(0)), Fraction(1))
-                squared_speed = start + ratio * (end - start)
+                if enclosed:
+                    rate, squared_speed = _exact_state(s, x, u, stage, grid[i])
+                else:
+                    left, right = map(Fraction, s[stage : stage + 2])
+                    start, end = map(Fraction, x[stage : stage + 2])
+                    ratio = (Fraction(grid[i]) - left) / (right - left)
+                    ratio = min(max(ratio, Fraction(0)), Fraction(1))
+                    squared_speed = start + ratio * (end - start)
+                    if acceleration:
+                        rate = (
+                            Fraction(float(u[stage]))
+                            if u is not None
+                            else (end - start) / Fraction(2 * (s[stage + 1] - s[stage]))
+                        )
                 if poly is not None:
                     slope, bend = _exact_jets(poly, grid[i], j)
                 else:
                     slope = Fraction(float(tangent[i, j]))
+                    if acceleration:
+                        bend = Fraction(float(curvature[i, j]))
                 if velocity:
                     value = slope * abs(slope) * squared_speed
                     lo, hi = lo * abs(lo), hi * abs(hi)
                 else:
-                    rate = (
-                        Fraction(float(u[stage]))
-                        if u is not None
-                        else (end - start) / Fraction(2 * (s[stage + 1] - s[stage]))
-                    )
                     value = slope * rate + bend * squared_speed
                 if lo <= value <= hi:
                     gaps[i, j] = 0

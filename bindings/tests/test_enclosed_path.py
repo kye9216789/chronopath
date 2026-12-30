@@ -417,6 +417,60 @@ def test_immutable_taylor_domain_and_order():
     np.testing.assert_array_equal(bounds(0.0, 1.0)[0], np.ones((1, 2)))
 
 
+@pytest.mark.parametrize("h", [1.0, 2.0**-50])
+@pytest.mark.parametrize("bound", [8.5, 9.5, 11.0])
+def test_acceleration_cancellation_witness(h, bound):
+    x = np.array([2.0**54 - 100, 2.0**54 - 94])
+    d = h * (x[0] / 3)
+
+    class Quadratic(Line):
+        path_interval = (0.0, h)
+
+        def __call__(self, s, order):
+            return (s * (d - 0.5 * s), d - s, -np.ones_like(s))[order][..., None]
+
+    def bounds(a, b):
+        return np.array([[d - h, d]]), np.array([[-1.0, -1.0]])
+
+    grid = np.array(Quadratic.path_interval)
+    path = view(bounds, breaks=grid, path=Quadratic())
+    rate = (Fraction(x[1]) - Fraction(x[0])) / (2 * Fraction(h))
+    assert Fraction(d - h) * rate - Fraction(x[1]) == -9
+    direct = c.JointAccelerationConstraint([bound])
+    robust = c.RobustLinearConstraint(direct, np.zeros(3))
+    for rows in ((direct,), (robust,), (direct, robust)):
+        stage = verify(*rows, path=path, profile=(grid, x), samples=1).stages[0]
+        assert stage.verdict == ("violated" if bound < 9 else "sampled")
+        assert stage.witness == (h if bound < 9 else None)
+        if bound == 9.5:
+            assert stage.sampled_margin == 0.0
+
+
+def test_velocity_witness_near_stop():
+    class Cubic(Line):
+        path_interval = (0.0, 67.0)
+
+        def __call__(self, s, order):
+            t = np.maximum(s - 62, 0.0)
+            return (t**3 / 3, t**2, 2 * t)[order][..., None]
+
+    def bounds(a, b):
+        return np.array([[0.0, 25.0]]), np.array([[0.0, 10.0]])
+
+    grid = np.array(Cubic.path_interval)
+    path = view(bounds, breaks=grid, path=Cubic())
+    bound = np.nextafter(16 / np.sqrt(67), np.inf)
+    assert Fraction(16**2, 67) < Fraction(bound) ** 2
+    stage = verify(
+        c.JointVelocityConstraint([bound]),
+        path=path,
+        profile=(grid, np.array([1.0, 0.0])),
+        samples=66,
+    ).stages[0]
+    assert stage.verdict == "sampled"
+    assert stage.witness is None and stage.sampled_margin == 0.0
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_cancellation_witness(wrapped):
     bias = np.array([2.0**54, -1.0, -(2.0**54)])
