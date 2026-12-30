@@ -149,11 +149,6 @@ impl<'a> Problem<'a> {
         for i in 0..last {
             k[i + 1] = Stage::new(&self.stages[i], true, margin).project(k[i + 1], k[i])?;
         }
-        let mut x = vec![middle(k[0])];
-        for (i, stage) in stages.iter().enumerate() {
-            let r = checked(stage.slice(x[i], k[i + 1])?).map_err(|_| Unresolved)?;
-            x.push(middle(r));
-        }
         if k.iter()
             .zip(&self.windows)
             .any(|(r, w)| pinned(*r) && !pinned(*w))
@@ -164,6 +159,11 @@ impl<'a> Problem<'a> {
             || stages.iter().any(|stage| stage.opposing)
         {
             return Err(BoundaryOnly);
+        }
+        let mut x = vec![middle(k[0])];
+        for (i, stage) in stages.iter().enumerate() {
+            let r = checked(stage.slice(x[i], k[i + 1])?).map_err(|_| Unresolved)?;
+            x.push(middle(r));
         }
         self.verify(&x)?;
         if k.iter().any(|v| v.hi == INF) {

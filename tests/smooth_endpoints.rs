@@ -835,26 +835,24 @@ fn tilted_terminal_ellipses() {
 #[test]
 fn tilted_terminal_parabolas() {
     let l = layout(&[1.], 0, &[[1, 3, 0, 2]]);
-    for i in 1..=100 {
-        solve(
-            &l,
-            &[
-                0.5,
-                0.5,
-                0.,
-                1.,
-                -1.,
-                0.,
-                1.,
-                1.,
-                0.,
-                -1.,
-                i as f64 / 1000.,
-                2.,
-                0.,
-            ],
-        );
+    let status = |eps, b, cap| {
+        let p = [0.5, 0.5, 0., cap, -1., 0., 1., 1., 0., -1., eps, b, 0.];
+        solve_batch(&l, &p).unwrap().status[0]
+    };
+    let mut grid = [0; 8];
+    for b in [0.3, 0.7, 1.5, 2., 2.3, 3., 5.] {
+        for i in 1..=100 {
+            grid[status(i as f64 / 1000., b, 1.) as usize] += 1;
+        }
     }
+    let mut rand = random_stream();
+    let mut sample = [0; 8];
+    for _ in 0..3000 {
+        sample[status(0.001 + 0.099 * rand(), 0.1 + rand(), 1.) as usize] += 1;
+    }
+    assert_eq!((grid[0], sample[0]), (700, 3000), "{grid:?} {sample:?}");
+    assert_eq!(status(-0.01, 1.5, INF), 4);
+    assert_eq!(status(0.01, 1.5, INF), 0);
 }
 
 #[test]
@@ -865,7 +863,70 @@ fn capped_terminal_parabola() {
             0.5, 0.5, 0., INF, 1., -2., -INF, 3., -1., 0., 1., 1., 0., -1., eps, 2., 0.,
         ];
         terminal_column(&l, &p, 14);
+        let mut q = p;
+        q[15] += 1e-6;
+        let plus = solve(&l, &q)[1];
+        q[15] = p[15] - 1e-6;
+        let minus = solve(&l, &q)[1];
+        let dx = terminal_column(&l, &p, 15);
+        let err = ((plus - minus) / 2e-6 - dx).abs();
+        println!("eps={eps} error={err}");
+        assert!(err < 2e-9);
     }
+}
+
+#[test]
+fn projected_position_equalities() {
+    let l = layout(&[1.], 1, &[[0, 0, 0, 0]]);
+    for (b, c, expected) in [(3., 1., 3), (7., 2., 3), (10., 3., 3), (3., 4., 2)] {
+        let p = [0., 1., 0., 1., 0., b, c, c];
+        assert_eq!(solve_batch(&l, &p).unwrap().status, [expected], "{p:?}");
+    }
+    let l = layout(&[1.; 2], 1, &[[1, 0, 0, 0]]);
+    assert_eq!(
+        solve_batch(&l, &[0., 1., 0., 1., 0., 3., 1., 1.])
+            .unwrap()
+            .status,
+        [3]
+    );
+    for h in [0.3, 1., 3.] {
+        let l = layout(&[h], 2, &[[0, 0, 0, 0]; 2]);
+        for k in [1., 3., 5., 7.] {
+            let p = [0., 1., 0., 1., 0., 3., 1., INF, 0., 3. * k, -INF, k];
+            assert_eq!(solve_batch(&l, &p).unwrap().status, [3], "{h} {k}");
+        }
+    }
+}
+
+#[test]
+fn shifted_rank_one_cones() {
+    let status = |h, a: f64, t, z, shift: f64| {
+        let l = layout(&[h], 0, &[[0, 0, 0, 2]]);
+        let p = [0., 1., 0., 1., a, 0., t, -a, 0., z, 1., 0., -shift];
+        solve_batch(&l, &p).unwrap().status[0]
+    };
+    let mut counts = [0; 8];
+    for i in 0..3000 {
+        let h = 0.1 + 3.9 * i as f64 / 2999.;
+        counts[status(h, 0., 2., 2., -0.1) as usize] += 1;
+    }
+    assert_eq!(counts[3], 3000, "{counts:?}");
+    for i in 1..=20 {
+        assert_eq!(status(1., 0., 2., 2., 0.04 * i as f64), 3);
+    }
+    assert_eq!(status(1., 0., 2., 2., 0.25), 3);
+    assert_eq!(status(1., 1., 1., 1., 0.3), 3);
+    assert_eq!(status(1., 0., 2., 2., 10.), 2);
+    assert_eq!(status(1., 0., 2.0001, 2., -0.1), 0);
+    let l = layout(&[0.3], 0, &[[0, 0, 0, 3]]);
+    let r = 2f64.sqrt();
+    let p = [
+        0., 1., 0., 1., 0., 0., 2., 0., 0., r, 0., 0., r, 1., 0., 0.1,
+    ];
+    assert_eq!(solve_batch(&l, &p).unwrap().status, [3]);
+    let l = layout(&[1.], 0, &[[0, 0, 0, 2]]);
+    let p = [0., 1., 0., 1., 0., 0., 5., 4., 0., 2., -3., 0., 4.75];
+    assert_eq!(solve_batch(&l, &p).unwrap().status, [3]);
 }
 
 #[test]
@@ -880,11 +941,7 @@ fn rank_one_boundary() {
 #[test]
 fn feasible_terminal_sample() {
     let l = layout(&[1.], 1, &[[1, 3, 0, 0], [1, 3, 0, 2]]);
-    let mut state = 112_u64;
-    let mut rand = || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-        (state >> 11) as f64 / (1u64 << 53) as f64
-    };
+    let mut rand = random_stream();
     let mut counts = [0; 8];
     for _ in 0..1000 {
         let r = 0.1 + rand();
@@ -915,4 +972,12 @@ fn feasible_terminal_sample() {
         counts[b.status[0] as usize] += 1;
     }
     assert_eq!(counts[0], 1000, "{counts:?}");
+}
+
+fn random_stream() -> impl FnMut() -> f64 {
+    let mut state = 112_u64;
+    move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    }
 }

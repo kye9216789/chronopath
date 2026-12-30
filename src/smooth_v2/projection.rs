@@ -39,7 +39,7 @@ fn quadratic(r: &mut Interval, [a, b, c]: Affine, h: f64, t: f64) -> Result<()> 
     if a == 0. {
         return linear(r, 2. * b, c);
     }
-    let d = (-a).mul_add(c, b * b) + b.mul_add(b, -(b * b));
+    let d = determinant(b, b, a, c);
     if !d.is_finite() {
         return Err(Unresolved);
     }
@@ -78,23 +78,86 @@ struct Plane {
     original: Option<(usize, Affine)>,
 }
 
+fn physical_pair(
+    (i, mut a): (usize, Affine),
+    (j, mut b): (usize, Affine),
+) -> Option<(Affine, Affine)> {
+    if i != j || (a[1] == 0.) != (b[1] == 0.) {
+        return None;
+    }
+    if a[1] == 0. {
+        a.swap(0, 1);
+        b.swap(0, 1);
+    }
+    Some((a, b))
+}
+
 impl Plane {
     fn cut(self, other: Self) -> Result<Affine> {
-        if let (Some((i, a)), Some((j, b))) = (self.original, other.original) {
-            if i == j && a[1] != 0. && b[1] != 0. {
-                let [s, _, c] = eliminate(a, b);
-                if s == 0. {
-                    let gap = c * a[1].signum() * self.t[1].signum();
-                    let scale = (a[1] * b[2]).abs().max((b[1] * a[2]).abs());
-                    if gap > 0. && gap <= f64::EPSILON * scale {
-                        return Err(Unresolved);
-                    }
-                    return Ok([0., 0., gap]);
+        if let Some((a, b)) = self
+            .original
+            .zip(other.original)
+            .and_then(|(a, b)| physical_pair(a, b))
+        {
+            let [s, _, c] = eliminate(a, b);
+            if s == 0. {
+                let gap = c * a[1].signum() * self.t[1].signum();
+                let scale = (a[1] * b[2]).abs().max((b[1] * a[2]).abs());
+                if gap > 0. && gap <= f64::EPSILON * scale {
+                    return Err(Unresolved);
                 }
+                return Ok([0., 0., gap]);
             }
         }
         Ok(eliminate(self.t, other.t))
     }
+}
+
+#[derive(Clone)]
+struct Cone {
+    t: Affine,
+    g: [[f64; 3]; 3],
+    leading: f64,
+}
+
+fn rank_one_nsd(g: &[[f64; 3]; 3]) -> Option<Affine> {
+    let i = (0..3).min_by(|&i, &j| g[i][i].total_cmp(&g[j][j]))?;
+    (g[i][i] < 0.
+        && (0..3).all(|j| (0..3).all(|k| determinant(g[i][i], g[j][k], g[i][j], g[i][k]) == 0.)))
+    .then_some(g[i])
+}
+
+fn parabolic_slopes(f: &Face) -> bool {
+    let Some(k) =
+        f.z.iter()
+            .position(|v| v[..2] == f.t[..2] || v[..2] == [-f.t[0], -f.t[1]])
+    else {
+        return false;
+    };
+    let mut rest =
+        f.z.iter()
+            .enumerate()
+            .filter(|(i, v)| *i != k && (v[0] != 0. || v[1] != 0.))
+            .map(|(_, v)| v);
+    rest.next()
+        .is_some_and(|v| rest.all(|w| determinant(v[0], w[1], v[1], w[0]) == 0.))
+}
+
+fn saturated_rows(f: &Face) -> Option<Vec<usize>> {
+    let (t, z) = f.physical.as_ref().map_or((f.t, &f.z), |p| (p.t, &p.z));
+    if let Some(k) = z.iter().position(|&v| v == t || v == t.map(|x| -x)) {
+        return Some((0..z.len()).filter(|&i| i != k).collect());
+    }
+    let k = (0..3).max_by(|&i, &j| t[i].abs().total_cmp(&t[j].abs()))?;
+    if t[k] == 0. {
+        return Some((0..z.len()).collect());
+    }
+    let parallel = |v: &Affine| (0..3).all(|i| determinant(t[k], v[i], t[i], v[k]) == 0.);
+    let norm = z
+        .iter()
+        .filter(|v| parallel(v))
+        .fold(0f64, |n, v| n.hypot(v[k]));
+    (norm == t[k].abs()).then(|| (0..z.len()).filter(|&i| !parallel(&z[i])).collect())
 }
 
 #[derive(Clone)]
@@ -103,7 +166,7 @@ pub(super) struct Stage<'a> {
     reversed: bool,
     pub(super) opposing: bool,
     planes: Vec<Plane>,
-    cones: Vec<(Affine, [[f64; 3]; 3])>,
+    cones: Vec<Cone>,
 }
 
 impl<'a> Stage<'a> {
@@ -122,7 +185,20 @@ impl<'a> Stage<'a> {
                 }
                 v
             };
-            let mut t = map(f.projection_plane());
+            if margin == 0. && f.soc {
+                if let Some(rows) = saturated_rows(f) {
+                    stage.opposing = true;
+                    stage.planes.push(Plane {
+                        t: map(f.projection_plane(None)),
+                        original: None,
+                    });
+                    for i in rows {
+                        stage.add_equality(map(f.projection_plane(Some(i))));
+                    }
+                    continue;
+                }
+            }
+            let mut t = map(if f.soc { f.t } else { f.projection_plane(None) });
             if margin > 0. {
                 let peak = t
                     .iter()
@@ -137,11 +213,11 @@ impl<'a> Stage<'a> {
                     .as_ref()
                     .filter(|_| margin == 0. && !f.soc)
                     .map(|p| (p.side, [p.t[1], p.t[0], p.t[2]]));
-                if let Some((side, a)) = original {
+                if let Some(row) = original {
                     if let Some(plane) = stage.planes.iter().find(|p| {
-                        p.original.is_some_and(|(s, b)| {
-                            side == s && a[1] * b[1] < 0. && eliminate(a, b) == [0.; 3]
-                        })
+                        p.original
+                            .and_then(|other| physical_pair(row, other))
+                            .is_some_and(|(a, b)| a[1] * b[1] < 0. && eliminate(a, b) == [0.; 3])
                     }) {
                         t = plane.t.map(|v| -v);
                         stage.opposing = true;
@@ -150,7 +226,7 @@ impl<'a> Stage<'a> {
                 stage.planes.push(Plane { t, original });
                 continue;
             }
-            let g = std::array::from_fn(|i| {
+            let g: [[f64; 3]; 3] = std::array::from_fn(|i| {
                 std::array::from_fn(|j| {
                     let mut sum = t[i] * t[j];
                     let mut error = t[i].mul_add(t[j], -sum);
@@ -165,12 +241,32 @@ impl<'a> Stage<'a> {
                     sum + error
                 })
             });
-            stage.cones.push((t, g))
+            if margin == 0. {
+                if let Some(row) = rank_one_nsd(&g) {
+                    stage.planes.push(Plane { t, original: None });
+                    stage.add_equality(row);
+                    continue;
+                }
+            }
+            let leading = if parabolic_slopes(f) {
+                0.
+            } else {
+                determinant(g[1][0], g[1][0], g[1][1], g[0][0])
+            };
+            stage.cones.push(Cone { t, g, leading })
         }
         stage
     }
+    fn add_equality(&mut self, t: Affine) {
+        self.opposing = true;
+        self.planes.push(Plane { t, original: None });
+        self.planes.push(Plane {
+            t: t.map(|v| -v),
+            original: None,
+        });
+    }
     fn tangent_ray(&self, x: f64, dy: Interval) -> bool {
-        self.cones.iter().any(|(_, g)| {
+        self.cones.iter().any(|Cone { g, .. }| {
             let a = g[1][1];
             if a >= 0. {
                 return false;
@@ -193,15 +289,8 @@ impl<'a> Stage<'a> {
             self.planes[..i]
                 .iter()
                 .any(|b| a.t[1] * b.t[1] < 0. && a.cut(*b) == Ok([0.; 3]))
-        }) || self.cones.iter().any(|(t, g)| {
-            *t == [0.; 3]
-                || *g == [[0.; 3]; 3]
-                || (0..3).any(|i| {
-                    g[i][i] < 0.
-                        && (0..3).all(|j| {
-                            (0..3).all(|k| determinant(g[i][i], g[j][k], g[i][j], g[i][k]) == 0.)
-                        })
-                })
+        }) || self.cones.iter().any(|Cone { t, g, .. }| {
+            *t == [0.; 3] || *g == [[0.; 3]; 3] || rank_one_nsd(g).is_some()
         })
     }
     pub(super) fn extremal_slice(&self, x: f64) -> Result<Interval> {
@@ -216,7 +305,7 @@ impl<'a> Stage<'a> {
                 linear(&mut r, b, a.mul_add(x, c))?
             }
         }
-        for &(t, g) in &self.cones {
+        for &Cone { t, g, .. } in &self.cones {
             if projected && t[1] == 0. && g[1][1] == 0. {
                 continue;
             }
@@ -240,13 +329,20 @@ impl<'a> Stage<'a> {
                 original: None,
             })
         }
-        for &plane in &planes {
+        let projected =
+            |[a, b, c]: Affine| other.lo == other.hi && a == 0. && b != 0. && -c / b == other.lo;
+        for (i, &plane) in planes.iter().enumerate() {
             let [a, b, c] = plane.t;
             if b == 0. {
                 linear(&mut r, a, c)?
             }
             if b > 0. {
-                for &other in &planes {
+                for (j, &other) in planes.iter().enumerate() {
+                    if i >= self.planes.len() && projected(other.t)
+                        || j >= self.planes.len() && projected(plane.t)
+                    {
+                        continue;
+                    }
                     if other.t[1] < 0. {
                         let [u, _, w] = plane.cut(other)?;
                         linear(&mut r, u, w)?
@@ -254,7 +350,7 @@ impl<'a> Stage<'a> {
                 }
             }
         }
-        for &(t, g) in &self.cones {
+        for &Cone { t, g, leading } in &self.cones {
             let a = g[1][1];
             if a > 0. {
                 continue;
@@ -270,8 +366,8 @@ impl<'a> Stage<'a> {
                     linear(&mut r, h, k)?
                 }
             } else {
-                let p = |i: usize, j: usize| g[1][i] * g[1][j] - a * g[i][j];
-                quadratic(&mut r, [p(0, 0), p(0, 2), p(2, 2)], h, k)?
+                let p = |i: usize, j: usize| determinant(g[1][i], g[1][j], a, g[i][j]);
+                quadratic(&mut r, [leading, p(0, 2), p(2, 2)], h, k)?
             }
         }
         checked(r)
@@ -283,7 +379,7 @@ impl<'a> Stage<'a> {
                 && self
                     .cones
                     .iter()
-                    .all(|(t, g)| sign * t[1] >= 0. && g[1][1] >= 0.)
+                    .all(|Cone { t, g, .. }| sign * t[1] >= 0. && g[1][1] >= 0.)
         };
         if self.cones.is_empty()
             || other.hi == INF && vertical(1.)
@@ -392,7 +488,7 @@ impl<'a> Stage<'a> {
             for t in &mut ray.planes {
                 t.t[2] = 0.
             }
-            for (t, g) in &mut ray.cones {
+            for Cone { t, g, .. } in &mut ray.cones {
                 t[2] = 0.;
                 g[2] = [0.; 3];
                 for a in g {
