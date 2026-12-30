@@ -91,6 +91,86 @@ python -m pip install ./compat
 python -c "import toppra; assert toppra.__chronopath_compat__"
 ```
 
+## Switch in 5 Minutes
+
+Each example runs independently with the core wheel. Joint angles are in
+radians, velocity in rad/s, acceleration in rad/s² and time in seconds.
+These examples use sampled constraints. Check between nodes before execution.
+
+### From `toppra`
+
+Install SciPy for spline interpolation. The namespaced import works alongside
+upstream `toppra`. The optional drop-in wheel is only needed to keep
+`import toppra`. To keep the algorithm interface too, see the
+[`TOPPRA.compute_trajectory` example](#retime-a-two-joint-spline).
+
+```python
+import chronopath.toppra as ta
+import chronopath as cp
+
+path = ta.SplineInterpolator([0., 1.], [[0.], [1.]])
+limits = [ta.constraint.JointVelocityConstraint([2.]),
+          ta.constraint.JointAccelerationConstraint([3.])]
+result = cp.retime(path, limits, gridpoints=[i / 32 for i in range(33)])
+if result.status != cp.RetimeStatus.Ok:
+    raise RuntimeError(result.diagnostics)
+print(result.profile.T)
+```
+
+### From MoveIt 2 / ROS 2
+
+Two waypoints need neither ROS nor SciPy. The final sample lands at the
+end of the move even when the duration is not a multiple of `dt`.
+
+```python
+from chronopath.ros2 import retime_waypoints
+
+samples = retime_waypoints([[0.], [1.]], joint_names=["j1"],
+                           velocity_limits=[2.], acceleration_limits=[3.], dt=0.1)
+print(samples.duration, (samples.sec[-1], samples.nanosec[-1]))
+```
+
+For a MoveIt plan, call `chronopath.ros2.retime_joint_trajectory(plan.joint_trajectory,
+velocity_limits=v, acceleration_limits=a, dt=0.1)` with effective limits in
+message joint order. Install SciPy for three or more distinct waypoints.
+The returned copy preserves the header. Set the intended start stamp and
+recheck collisions along the interpolated motion before sending it.
+
+### To 1,024-Env GPU Batched Policy Training
+
+Install PyTorch and a CUDA-enabled ChronoPath wheel for GPU execution.
+This gradient check also runs on CPU. Each lane has seven joints and
+17 grid nodes. The [training script](examples/batched_policy.py) learns
+interior control offsets with fixed endpoints, reuses one problem and
+freezes updates if any lane fails.
+
+```python
+import torch
+import chronopath as cp
+from chronopath.kinematics import joint_parameters, rest_to_rest
+from chronopath.nurbs import DynamicNurbsPath
+
+device = "cuda" if torch.cuda.is_available() and cp.has_cuda() else "cpu"
+nodes = tuple(i / 16 for i in range(17))
+spec = rest_to_rest(nodes, 7, backend=device, mu=.004)
+grid = torch.tensor(nodes, dtype=torch.float64, device=device)
+scale = torch.linspace(.9, 1.1, 1024, dtype=grid.dtype, device=device)
+ctrl = (scale[:, None, None] * grid.new_tensor([0., .17, .43, .6])[None, :, None]).repeat(1, 1, 7)
+path = DynamicNurbsPath(grid.new_tensor([0.] * 4 + [1.] * 4), 3, ctrl.requires_grad_())
+_, qs, qss = path.jets(grid, 2)
+p = joint_parameters(qs, qss, grid.new_full((7,), 2.), grid.new_full((7,), 3.), xp=torch)
+result = cp.resident.solve(spec, p)
+assert result.feasible.all()
+result.duration.mean().backward()
+assert ctrl.grad.isfinite().all() and ctrl.grad.abs().max() > 0
+```
+
+For Isaac Lab or a vision-language-action policy, replace the synthetic
+observations with resident features. On CUDA, call `obs.copy_(features)`
+before replay on the same stream, waiting for the producer stream first.
+Clone any outputs you need to keep before the next replay. Check `healthy`
+after the loop, outside graph capture.
+
 ## Quickstart
 
 Use `chronopath.__version__` to record the installed release.
@@ -129,6 +209,14 @@ Torch or JAX derivatives and check `result.diagnostics.converged` per lane.
 `TOPPRAsd` accepts the same speed bounds for exact linear problems.
 
 ```python
+import numpy as np
+import chronopath as cp
+import chronopath.toppra as ta
+
+grid = np.linspace(0, 1, 33)
+path = ta.SplineInterpolator([0, .5, 1], [[0, 0], [.5, .2], [1, .6]])
+limits = [ta.constraint.JointVelocityConstraint([1., 1.2]),
+          ta.constraint.JointAccelerationConstraint([2., 2.4])]
 smooth = cp.retime(path, limits, gridpoints=grid, mu=0.01,
                    v_start=(0.1, 0.4), v_end="free", safety_margin=0.05)
 print(smooth.diagnostics.converged, smooth.profile.T)
@@ -248,24 +336,27 @@ solver enforces the resulting cones on the discretized path.
 ### Optimize a cubic NURBS on CUDA
 
 `joint_parameters` packs first and second path derivatives into fixed-grid
-constraints. The last output is physical time. Both examples update only interior controls.
+constraints. The last output is physical time. Both examples update only interior controls
+and fall back to CPU when CUDA is unavailable.
 
 **PyTorch** uses the current CUDA stream. Choose `torch.float32` or `torch.float64`.
 
 ```python
+import chronopath as cp
 import torch
 from rtgeomdl.torch import NurbsCurveLayer
 from chronopath.torch import solve
 import numpy as np
 from chronopath.kinematics import joint_parameters, rest_to_rest
 
-spec = rest_to_rest(np.linspace(0, 1, 16), 2, backend="cuda", mu=.004)
+device = "cuda" if torch.cuda.is_available() and cp.has_cuda() else "cpu"
+spec = rest_to_rest(np.linspace(0, 1, 16), 2, backend=device, mu=.004)
 knots = (0.,) * 4 + (1.,) * 4
 points = [[[0., 0.], [.15, 1.1], [.8, -.6], [1., .4]]]
 
 dtype = torch.float64
-layer = NurbsCurveLayer(knots, 3, spec.nodes, deriv_order=2, dtype=dtype, device="cuda")
-p = torch.tensor(points, device="cuda", dtype=dtype, requires_grad=True)
+layer = NurbsCurveLayer(knots, 3, spec.nodes, deriv_order=2, dtype=dtype, device=device)
+p = torch.tensor(points, device=device, dtype=dtype, requires_grad=True)
 w = p.new_ones((1, 4), requires_grad=True)
 jet = layer(p, w)
 rows = joint_parameters(jet[..., 1, :], jet[..., 2, :],
@@ -280,6 +371,7 @@ with torch.no_grad():
 **JAX** uses XLA FFI. Choose `jnp.float32` or enable x64 before creating FP64 inputs.
 
 ```python
+import chronopath as cp
 import jax
 import jax.numpy as jnp
 from rtgeomdl.jax import make_curve_eval_fn
@@ -287,12 +379,13 @@ from chronopath.jax import solve
 import numpy as np
 from chronopath.kinematics import joint_parameters, rest_to_rest
 
-spec = rest_to_rest(np.linspace(0, 1, 16), 2, backend="cuda", mu=.004)
+device = "cuda" if jax.default_backend() == "gpu" and cp.has_cuda() else "cpu"
+spec = rest_to_rest(np.linspace(0, 1, 16), 2, backend=device, mu=.004)
 knots = (0.,) * 4 + (1.,) * 4
 points = [[[0., 0.], [.15, 1.1], [.8, -.6], [1., .4]]]
 
 jax.config.update("jax_enable_x64", True)
-p = jax.device_put(jnp.asarray(points, dtype=jnp.float64), jax.devices("gpu")[0])
+p = jax.device_put(jnp.asarray(points, dtype=jnp.float64), jax.devices("gpu" if device == "cuda" else "cpu")[0])
 w = jnp.ones((1, 4), dtype=p.dtype)
 layer = make_curve_eval_fn(knots, 3, spec.nodes, deriv_order=2)
 
@@ -357,20 +450,23 @@ x64 and close over `spec` inside a `jax.jit` function.
 
 ### Differentiate a moving sample time
 
-Use PyTorch on CUDA or Metal, or JAX in a separate environment (CUDA or CPU).
+Use PyTorch on CPU, CUDA or Metal, or JAX in a separate environment (CUDA or CPU).
 For the path `q(s) = s`, the second lane requires positive acceleration throughout
 a rest-to-rest move. It fails, so its raw profile contains NaNs. Use `duration`
 (zero on failure) to form query times and check both masks before reducing.
 
 ```python
 from importlib.util import find_spec
-from chronopath import resident
+from chronopath import has_cuda, has_metal, resident
 
 nodes = tuple(i / 8 for i in range(9))
 if find_spec("torch"):
     import torch as xp
-    backend = "cuda" if xp.cuda.is_available() else "metal"
-    grid = xp.tensor(nodes, device="cuda" if backend == "cuda" else "mps")
+    device = "cuda" if xp.cuda.is_available() and has_cuda() else (
+        "mps" if xp.backends.mps.is_available() and has_metal() else "cpu"
+    )
+    backend = "metal" if device == "mps" else device
+    grid = xp.tensor(nodes, device=device, dtype=xp.float64 if device == "cpu" else xp.float32)
     fraction = grid.new_tensor([0.317, 0.317], requires_grad=True)
 else:
     import jax
@@ -533,14 +629,16 @@ output is the scalar path coordinate `sigma`. Evaluate the path there or
 pass a tensor-backed path to `retime_jerk` for automatic sample gradients.
 
 ```python
+import chronopath as cp
 import numpy as np
 import torch
 from chronopath import jerk
 
 grid = np.linspace(0, 1, 13)
-spec = jerk.Spec(grid, 1, backend="cuda")
+device = "cuda" if torch.cuda.is_available() and cp.has_cuda() else "cpu"
+spec = jerk.Spec(grid, 1, backend=device)
 row = np.r_[2., 3., 20., .1, .1, np.ones(13), np.zeros(26)]
-p = torch.tensor(row, device="cuda", requires_grad=True)
+p = torch.tensor(row, device=device, requires_grad=True)
 r = jerk.solve(spec, p)
 assert r.feasible.item()
 print(torch.autograd.grad(r.duration, p)[0][:3])
@@ -549,13 +647,15 @@ print(torch.autograd.grad(r.duration, p)[0][:3])
 With JAX, put `spec` in the closure of the compiled function.
 
 ```python
+import chronopath as cp
 import numpy as np
 import jax
 import jax.numpy as jnp
 from chronopath import jerk
 
 jax.config.update("jax_enable_x64", True)
-spec = jerk.Spec(np.linspace(0, 1, 13), 1, backend="cuda")
+device = "cuda" if jax.default_backend() == "gpu" and cp.has_cuda() else "cpu"
+spec = jerk.Spec(np.linspace(0, 1, 13), 1, backend=device)
 p = jnp.asarray(np.r_[2., 3., 20., .1, .1, np.ones(13), np.zeros(26)])
 duration = jax.jit(lambda row: jerk.solve(spec, row).duration)
 print(jax.grad(duration)(p)[:3])
