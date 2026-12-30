@@ -47,12 +47,12 @@ jobs:
           python-version: '3.12'
       - run: |
           python -m pip install uv==0.13.10
-          uv build --wheel compat --out-dir compat-dist
-          python -I "$VERIFY" --check-compat compat-dist/*
+          uv build --wheel compat --out-dir "$RUNNER_TEMP/compat-dist"
+          python -I "$VERIFY" --check-compat "$RUNNER_TEMP/compat-dist"/*
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: input-compat
-          path: compat-dist
+          path: ${{ runner.temp }}/compat-dist
           if-no-files-found: error
 
   sdist:
@@ -68,12 +68,16 @@ jobs:
       - run: |
           rustup toolchain install 1.90.0 --profile minimal
           python -m pip install maturin==1.17.0
-          maturin sdist -m bindings/Cargo.toml -o source
-          python -I "$VERIFY" --sdist source/*
+          maturin sdist -m bindings/Cargo.toml -o "$RUNNER_TEMP/source"
+          python -I "$VERIFY" --sdist "$RUNNER_TEMP/source"/*
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP/source"/*.tar.gz -C "$RUNNER_TEMP/unpacked" --strip-components=1
+          cd "$RUNNER_TEMP/unpacked"
+          cargo check --locked --manifest-path bindings/Cargo.toml --features cuda
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: input-sdist
-          path: source
+          path: ${{ runner.temp }}/source
           if-no-files-found: error
 
   wheels:
@@ -104,11 +108,11 @@ jobs:
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
           name: input-compat
-          path: compat-dist
+          path: ${{ runner.temp }}/compat-dist
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
           name: input-sdist
-          path: source
+          path: ${{ runner.temp }}/source
       - name: Prepare native tools
         run: |
           test "$(uname -m)" = "$ARCH"
@@ -126,7 +130,8 @@ jobs:
       - name: Build manylinux without a toolkit
         if: runner.os == 'Linux'
         run: |
-          docker run --rm -i -v "$PWD:/work" -w /work -e ARCH -e VERIFY "$IMAGE" bash -euo pipefail 2>&1 <<'BUILD' | tee native.log
+          mkdir "$RUNNER_TEMP/wheels"
+          docker run --rm -i -v "$PWD:/work" -v "$RUNNER_TEMP/wheels:/out" -w /work -e ARCH -e VERIFY "$IMAGE" bash -euo pipefail 2>&1 <<'BUILD' | tee native.log
           test "$(uname -m)" = "$ARCH"
           unset CUDA_HOME CUDA_PATH
           if command -v nvcc || ldconfig -p | grep -E 'lib(cuda|cudart|nvrtc)'; then exit 1; fi
@@ -142,23 +147,24 @@ jobs:
           "$PY" -m pip freeze
           flags=(--compatibility linux)
           if [[ $ARCH == x86_64 ]]; then flags+=(--features cuda); fi
-          maturin build --release --locked -m bindings/Cargo.toml -i "$PY" -o raw "${flags[@]}"
-          "$PY" -I "$VERIFY" --links raw/*.whl
-          auditwheel repair --only-plat --plat "manylinux_2_28_$ARCH" -w dist raw/*.whl
-          "$PY" -I "$VERIFY" --links dist/*.whl
+          maturin build --release --locked -m bindings/Cargo.toml -i "$PY" -o /out/raw "${flags[@]}"
+          "$PY" -I "$VERIFY" --links /out/raw/*.whl
+          auditwheel repair --only-plat --plat "manylinux_2_28_$ARCH" -w /out/dist /out/raw/*.whl
+          "$PY" -I "$VERIFY" --links /out/dist/*.whl
           BUILD
       - name: Build Metal
         if: runner.os == 'macOS'
         run: |
           PY=$(command -v python)
-          maturin build --release --locked -m bindings/Cargo.toml -i "$PY" -o raw --features metal 2>&1 | tee native.log
-          mv raw dist
+          maturin build --release --locked -m bindings/Cargo.toml -i "$PY" -o "$RUNNER_TEMP/wheels/dist" --features metal 2>&1 | tee native.log
       - name: Qualify final wheels and rebuild source outside checkout
         run: |
           PY=$(command -v python)
-          validation/check_wheels.sh --qualify "$PY" dist compat-dist --with-regressions 2>&1 | tee qualification.log
-          "$PY" -I "$VERIFY" --core dist/*.whl --compat compat-dist/*.whl --profile cpu 2>&1 | tee smoke.log
-          SDIST="$PWD/source/chronopath-0.2.0.tar.gz"
+          DIST="$RUNNER_TEMP/wheels/dist"
+          COMPAT="$RUNNER_TEMP/compat-dist"
+          validation/check_wheels.sh --qualify "$PY" "$DIST" "$COMPAT" --with-regressions 2>&1 | tee qualification.log
+          "$PY" -I "$VERIFY" --core "$DIST"/*.whl --compat "$COMPAT"/*.whl --profile cpu 2>&1 | tee smoke.log
+          SDIST="$RUNNER_TEMP/source/chronopath-0.2.0.tar.gz"
           VERIFY="$PWD/$VERIFY"
           LOG="$PWD/rebuild.log"
           cd "$(mktemp -d)"
@@ -173,7 +179,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: input-${{ matrix.arch }}
-          path: dist
+          path: ${{ runner.temp }}/wheels/dist
           if-no-files-found: error
 
   archive:

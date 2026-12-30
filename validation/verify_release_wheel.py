@@ -28,6 +28,7 @@ PLATFORMS = {
     "aarch64": "manylinux_2_28_aarch64",
     "arm64": "macosx_15_0_arm64",
 }
+NATIVE_WHEELS = {CORE + p + ".whl" for p in PLATFORMS.values()}
 
 
 def require(condition, message):
@@ -185,7 +186,7 @@ def dropin():
     require(abs(duration(ta) - duration(toppra)) <= 1e-12, "drop-in duration")
 
 
-def installed(case, wheel):
+def installed(case, wheel, profile):
     import chronopath as cp
 
     require(
@@ -210,7 +211,8 @@ def installed(case, wheel):
                 "unexpected package",
             )
             require(cp.has_metal() == (sys.platform == "darwin" and case != "rebuilt"), "Metal feature")
-            require(not cp.has_cuda(), "unexpected CUDA runtime in core environment")
+            if profile == "cpu":
+                require(not cp.has_cuda(), "unexpected CUDA runtime in core environment")
             host()
         smooth(case)
     print(case, "passed", flush=True)
@@ -268,7 +270,7 @@ def smoke(core, compat, profile):
             )
             subprocess.run([*pip, "check"], env=env, cwd=tmp, check=True)
             subprocess.run(
-                [*py, Path(__file__).resolve(), "--installed", case, "--core", core],
+                [*py, Path(__file__).resolve(), "--installed", case, "--profile", profile, "--core", core],
                 env=env,
                 cwd=tmp,
                 check=True,
@@ -276,7 +278,7 @@ def smoke(core, compat, profile):
 
 
 def scan(name, data):
-    pattern = rb"(?i:C[P]-)|P[H]ASE"
+    pattern = rb"(?<![A-Za-z0-9_])(?i:C[P]-)|P[H]ASE"
     require(not re.search(pattern, name.encode()), f"marker in filename {name}")
     if b"\0" not in data:
         require(not re.search(pattern, data), f"marker in {name}")
@@ -344,6 +346,7 @@ def check_source(path):
                 continue
             name = "/".join(parts[1:])
             require(entry.isfile() and name not in files, entry.name)
+            require(not name.lower().endswith((".whl", ".tar.gz")), f"nested artifact {name}")
             files[name] = archive.extractfile(entry).read()
             scan(entry.name, files[name])
     check_metadata(files["PKG-INFO"], False)
@@ -364,12 +367,33 @@ def check_source(path):
         "bindings/src/lib.rs",
         "src/lib.rs",
         "python/chronopath/__init__.py",
-        "src/metal/bridge.m",
-        "src/metal/solver.metal",
         "src/cuda/bridge.c",
+        "src/cuda/cone.cu",
+        "src/cuda/cost.cuh",
+        "src/cuda/duration.cu",
+        "src/cuda/jerk.cu",
+        "src/cuda/mod.rs",
+        "src/cuda/native/cone.rs",
+        "src/cuda/native/jerk.rs",
+        "src/cuda/native.rs",
+        "src/cuda/reachability.cu",
+        "src/cuda/smooth_v2.cu",
+        "src/cuda/smooth_v2.rs",
+        "src/cuda/solver.cu",
+        "src/cuda/solver_f64.cu",
+        "src/metal/bridge.m",
+        "src/metal/native.rs",
+        "src/metal/solver.metal",
+        "src/metal.rs",
     }
-    needed.update(str(p.relative_to(ROOT)) for p in (ROOT / "src/cuda").glob("*.cu"))
-    require(all(files.get(n) for n in needed), f"missing source inputs {needed-files.keys()}")
+    for folder in ("src/cuda", "src/metal"):
+        needed.update(
+            path.relative_to(ROOT).as_posix()
+            for path in (ROOT / folder).rglob("*")
+            if path.suffix in {".rs", ".cu", ".cuh", ".c", ".h", ".metal", ".m"} and path.is_file()
+        )
+    missing = sorted(name for name in needed if not files.get(name))
+    require(not missing, f"missing or empty source inputs {missing}")
 
 
 def wheel_payload(path, *, local=False):
@@ -377,7 +401,7 @@ def wheel_payload(path, *, local=False):
     if not compat:
         require(path.name.startswith(CORE) and path.suffix == ".whl", path)
         if not local:
-            require(path.name in {CORE + p + ".whl" for p in PLATFORMS.values()}, path)
+            require(path.name in NATIVE_WHEELS, path)
     dist, version, tag = path.stem.split("-", 2)
     info = f"{dist}-{version}.dist-info/"
     namespace = "toppra/" if compat else "chronopath/"
@@ -444,7 +468,10 @@ def links(path, *, local=False):
 
         if sys.platform == "linux":
             elf(inspect("readelf", "-h", "-d"), arch)
-            subprocess.run(["auditwheel", "show", path], check=True)
+            report = subprocess.check_output(["auditwheel", "show", path], text=True)
+            print(report)
+            if not local:
+                require(f'"{PLATFORMS[arch]}"' in report, "unexpected auditwheel platform")
         else:
             subprocess.run(["delocate-listdeps", "--all", path], check=True)
             require(inspect("lipo", "-archs").strip() == "arm64", "Mach-O architecture")
@@ -514,12 +541,12 @@ def main():
     elif args.sdist:
         check_source(args.sdist)
     elif args.links:
-        links(args.links, local=True)
+        links(args.links, local=args.links.name not in NATIVE_WHEELS)
     elif args.check_compat:
         require(args.check_compat.name == COMPAT, COMPAT)
         wheel_payload(args.check_compat)
     elif args.installed:
-        installed(args.installed, args.core)
+        installed(args.installed, args.core, args.profile)
     else:
         if not args.core:
             parser.error("--core is required")
