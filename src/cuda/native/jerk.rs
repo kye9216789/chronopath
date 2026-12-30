@@ -1,5 +1,5 @@
 use super::{Context, Error, NonNull, c_char, c_void, cpc_launch};
-use crate::jerk::{Model, Options};
+use crate::jerk::{Layout, Model, Options};
 
 unsafe extern "C" {
     fn cpc_open_jerk(
@@ -22,9 +22,20 @@ pub struct JerkLayout {
     beta: f64,
     fraction: f64,
     tolerance: f64,
+    flags: u32,
+    padding: u32,
 }
 impl JerkLayout {
     pub fn new(batch: usize, n: usize, d: usize, o: Options) -> Result<Self, Error> {
+        Self::with_layout(batch, n, d, o, Layout::default())
+    }
+    pub fn with_layout(
+        batch: usize,
+        n: usize,
+        d: usize,
+        o: Options,
+        packing: Layout,
+    ) -> Result<Self, Error> {
         if !(1..=65536).contains(&batch)
             || !(3..=1024).contains(&n)
             || !(1..=1 << 25).contains(&d)
@@ -37,7 +48,13 @@ impl JerkLayout {
         {
             return Err(Error::Shape);
         }
+        let width = packing.packing(n, d).map_err(|_| Error::Shape)?.param_len();
+        if width > ((1 << 25) / batch).saturating_sub(14 * n) / 2 {
+            return Err(Error::Allocation);
+        }
         let layout = Self {
+            flags: packing.flags(),
+            padding: 0,
             batch: batch as _,
             n: n as _,
             d: d as _,
@@ -51,13 +68,14 @@ impl JerkLayout {
             fraction: o.fraction,
             tolerance: o.tolerance.unwrap_or(0.),
         };
-        if layout.scratch_len() > (1 << 25) / batch {
-            return Err(Error::Allocation);
-        }
         Ok(layout)
     }
     pub fn param_len(self) -> usize {
-        3 * self.d as usize * (self.n as usize + 1) + 2
+        Layout::from_flags(self.flags)
+            .unwrap()
+            .packing(self.n as usize, self.d as usize)
+            .unwrap()
+            .param_len()
     }
     pub fn output_len(self) -> usize {
         2 * self.n as usize + 1 + (self.n as usize - 2) * self.d as usize
@@ -131,6 +149,50 @@ impl JerkCuda {
         }
         Ok(a)
     }
+    fn validate(
+        &self,
+        layout: JerkLayout,
+        spans: &[(usize, usize, usize)],
+        inputs: usize,
+    ) -> Result<(), Error> {
+        if layout.flags & !31 != 0 || (self.fp32 && layout.flags != 0) {
+            return Err(Error::Shape);
+        }
+        for (i, &(start, len, width)) in spans.iter().enumerate() {
+            if start == 0 || start % width != 0 {
+                return Err(Error::Shape);
+            }
+            let end = start
+                .checked_add(len.checked_mul(width).ok_or(Error::Shape)?)
+                .ok_or(Error::Shape)?;
+            if i >= inputs
+                && spans[..i]
+                    .iter()
+                    .any(|&(p, n, w)| start < p + n * w && p < end)
+            {
+                return Err(Error::Shape);
+            }
+        }
+        Ok(())
+    }
+    fn validate_forward(&self, l: JerkLayout, f: JerkForward, diag: usize) -> Result<(), Error> {
+        let b = l.batch as usize;
+        let w = if self.fp32 { 4 } else { 8 };
+        self.validate(
+            l,
+            &[
+                (f.grid as usize, l.n as usize, 8),
+                (f.fixed as usize, l.n as usize, 4),
+                (f.params as usize, b * l.param_len(), w),
+                (f.output as usize, b * l.output_len(), w),
+                (f.state as usize, b * l.state_len(), 8),
+                (f.status as usize, b, 4),
+                (f.diagnostics as usize, b * diag, 8),
+                (f.scratch as usize, b * l.scratch_len(), 8),
+            ],
+            3,
+        )
+    }
     unsafe fn launch<T>(
         &self,
         k: u32,
@@ -158,6 +220,7 @@ impl JerkCuda {
         Ok(())
     }
     pub unsafe fn forward(&self, layout: JerkLayout, buffers: JerkForward) -> Result<(), Error> {
+        self.validate_forward(layout, buffers, JerkLayout::DIAGNOSTICS)?;
         unsafe { self.launch(0, layout, buffers, 0) }
     }
     pub unsafe fn forward_auto(
@@ -168,6 +231,7 @@ impl JerkCuda {
         if self.fp32 {
             return Err(Error::Shape);
         }
+        self.validate_forward(layout, buffers, JerkLayout::AUTO_DIAGNOSTICS)?;
         unsafe { self.launch(0, layout, buffers, 4) }
     }
     pub unsafe fn products(
@@ -176,6 +240,28 @@ impl JerkCuda {
         buffers: JerkProduct,
         mode: JerkMode,
     ) -> Result<(), Error> {
+        let b = layout.batch as usize;
+        let w = if self.fp32 { 4 } else { 8 };
+        let p = layout.param_len();
+        let y = layout.output_len();
+        let (seed, out) = match mode {
+            JerkMode::Jvp => (b * p, b * y),
+            JerkMode::Vjp => (b * y, b * p),
+            JerkMode::BatchReduce => (b * y, p),
+        };
+        self.validate(
+            layout,
+            &[
+                (buffers.state as usize, b * layout.state_len(), 8),
+                (buffers.status as usize, b, 4),
+                (buffers.seed as usize, seed, w),
+                (buffers.output as usize, out, w),
+                (buffers.errors as usize, b, 4),
+                (buffers.residual as usize, b, 8),
+                (buffers.scratch as usize, b * layout.scratch_len(), 8),
+            ],
+            3,
+        )?;
         unsafe {
             self.launch(1, layout, buffers, mode as _)?;
         }

@@ -126,9 +126,19 @@ struct Run<T> {
 }
 impl<T: Copy + Default> Run<T> {
     fn new(s: &[f64], d: usize, stops: &[usize], o: Options, p: &[T]) -> Self {
+        Self::with_layout(s, d, stops, o, p, Layout::default())
+    }
+    fn with_layout(
+        s: &[f64],
+        d: usize,
+        stops: &[usize],
+        o: Options,
+        p: &[T],
+        layout: Layout,
+    ) -> Self {
         let n = s.len();
-        let b = p.len() / (3 * d * (n + 1) + 2);
-        let c = JerkLayout::new(b, n, d, o).unwrap();
+        let b = p.len() / layout.packing(n, d).unwrap().param_len();
+        let c = JerkLayout::with_layout(b, n, d, o, layout).unwrap();
         assert_eq!(b * c.param_len(), p.len());
         let mut dev = Device::new(size_of::<T>() == 4);
         let mut fixed = vec![0; n];
@@ -284,9 +294,29 @@ fn case(n: usize, d: usize, power: f64, moving: bool) -> (Vec<f64>, Vec<f64>) {
     (s, p)
 }
 fn compare(s: &[f64], d: usize, stops: &[usize], o: Options, p: &[f64]) -> Run<f64> {
-    let spec = Spec::new(s, d, stops, o).unwrap();
+    compare_layout(s, d, stops, o, p, Layout::default())
+}
+fn compare_layout(
+    s: &[f64],
+    d: usize,
+    stops: &[usize],
+    o: Options,
+    p: &[f64],
+    layout: Layout,
+) -> Run<f64> {
+    let spec = Spec::with_layout(s, d, stops, o, layout).unwrap();
     let cpu = spec.solve(Inputs::new(p, true)).unwrap();
-    let r = Run::new(s, d, stops, o, p);
+    let r = Run::with_layout(s, d, stops, o, p, layout);
+    let state = r.dev.get(r.f.state, r.c.state_len());
+    let n = s.len();
+    assert_eq!(&state[..p.len()], p);
+    let saved = &state[p.len()..];
+    assert_eq!(&saved[..n], s);
+    for (i, idx) in cpu.resolved_indices().iter().enumerate() {
+        assert_eq!(saved[n + i], f64::from(idx.is_none()));
+    }
+    assert_eq!(&saved[2 * n..3 * n], &r.out()[1..=n]);
+    assert_eq!(saved[7 * n], r.diag()[15]);
     let diag = r.diag();
     assert_eq!(
         r.status(),
@@ -325,6 +355,7 @@ fn compare(s: &[f64], d: usize, stops: &[usize], o: Options, p: &[f64]) -> Run<f
         diag[5]
     );
     assert!(forward < 1e-10 && j < 1e-10 && v < 1e-10);
+    assert_eq!(state, r.dev.get(r.f.state, r.c.state_len()));
     r
 }
 #[test]
@@ -1038,6 +1069,17 @@ fn auto_graph_and_streams() {
         assert_eq!(r.out(), *output)
     }
     let (r, output) = &runs[0];
+    with_graph(
+        r,
+        || unsafe { r.dev.gpu.forward_auto(r.c, r.f).unwrap() },
+        |launch| {
+            r.launch();
+            launch();
+            assert_eq!(r.out(), *output);
+        },
+    );
+}
+fn with_graph(r: &Run<f64>, capture: impl FnOnce(), check: impl FnOnce(&dyn Fn())) {
     let mut graph = null_mut();
     let mut executable = null_mut();
     let mut nodes = 0;
@@ -1047,7 +1089,7 @@ fn auto_graph_and_streams() {
         r.dev.stream,
         1
     );
-    unsafe { r.dev.gpu.forward_auto(r.c, r.f).unwrap() }
+    capture();
     driver!(
         "cuStreamEndCapture",
         extern "C" fn(Ptr, &mut Ptr) -> i32,
@@ -1069,14 +1111,369 @@ fn auto_graph_and_streams() {
         graph,
         0
     );
-    r.launch();
-    driver!(
-        "cuGraphLaunch",
-        extern "C" fn(Ptr, Ptr) -> i32,
-        executable,
-        r.dev.stream
-    );
-    assert_eq!(r.out(), *output);
+    check(&|| {
+        driver!(
+            "cuGraphLaunch",
+            extern "C" fn(Ptr, Ptr) -> i32,
+            executable,
+            r.dev.stream
+        )
+    });
     driver!("cuGraphExecDestroy", extern "C" fn(Ptr) -> i32, executable);
     driver!("cuGraphDestroy", extern "C" fn(Ptr) -> i32, graph);
+}
+
+fn six_axis(grid: &[f64], payload: &[f64], dip: f64) -> Vec<f64> {
+    let mut p = vec![];
+    for &t in grid {
+        p.push(1.48 - dip * (-((t - 0.5) / 0.112).powi(2)).exp());
+        p.extend([1.6; 5]);
+    }
+    for base in [4., 40.] {
+        p.extend((0..6).map(|j| base + j as f64))
+    }
+    p.extend(payload);
+    for k in 0..3 {
+        for &t in grid {
+            for [a, b, c] in [
+                [0.86, 0.19, -0.27],
+                [0.22, -0.74, 1.13],
+                [-0.12, 0.14, 0.36],
+                [0.24, -0.27, 0.18],
+                [-0.16, 0.25, -0.22],
+                [0.11, 0.13, -0.38],
+            ] {
+                p.push([a + b * t + c * t * t / 2., b + c * t, c][k]);
+            }
+        }
+    }
+    p
+}
+fn check_auto(r: &mut Run<f64>, spec: &Spec, p: &[f64]) {
+    let cpu = spec.solve_auto(Inputs::new(p, true)).unwrap();
+    r.auto();
+    let diag = r.dev.get(r.f.diagnostics, AUTO_DIAGNOSTICS);
+    assert_eq!(r.status(), [cpu.status as i32], "{diag:?} {cpu:?}");
+    let error = gap(&r.out(), &cpu.output);
+    let checkpoint = gap(&diag[15..], &cpu.diagnostics[15..]);
+    println!(
+        "bounds auto n={} {:?} error={error:e} checkpoint={checkpoint:e}",
+        spec.n(),
+        cpu.model
+    );
+    assert!(
+        error < 1e-8 && checkpoint < 1e-8,
+        "{diag:?} {:?}",
+        cpu.diagnostics
+    );
+    assert_eq!(&diag[22..], &cpu.diagnostics[22..]);
+    assert_eq!(diag[16], cpu.mu_final());
+}
+#[test]
+fn bounds_six_axis() {
+    use EndpointKind::*;
+    let s = grid(25, 1.);
+    let cases: &[([EndpointKind; 2], &[f64])] = &[
+        ([Fixed, Free], &[0.6]),
+        ([Fixed, Box], &[0.6, 0.28, 1.18]),
+        ([Box, Box], &[0., 1.3, 0.27, 1.17]),
+        ([Free, Free], &[]),
+        ([Box, Fixed], &[0.12, 1.2, 0.6]),
+        ([Box, Free], &[0.25, 1.24]),
+        ([Fixed, Free], &[0.]),
+        ([Box, Fixed], &[0.12, 1.2, 0.]),
+        ([Lower, Box], &[0.1, 0.55, 0.55]),
+        ([Box, Lower], &[0., 0., 0.2]),
+    ];
+    for model in MODELS {
+        let o = Options {
+            model,
+            mu: 0.002,
+            beta: 0.04,
+            tolerance: Some(2e-13),
+            ..Default::default()
+        };
+        for &(endpoints, payload) in cases {
+            let layout = Layout {
+                endpoints,
+                velocity: VelocityLayout::Node,
+            };
+            let p = six_axis(&s, payload, 0.78);
+            let mut r = compare_layout(&s, 6, &[], o, &p, layout);
+            let spec = Spec::with_layout(&s, 6, &[], o, layout).unwrap();
+            check_auto(&mut r, &spec, &p);
+        }
+    }
+}
+fn line(n: usize, layout: Layout, payload: &[f64]) -> Vec<f64> {
+    let mut p = vec![
+        2.;
+        if layout.velocity == VelocityLayout::Node {
+            n
+        } else {
+            1
+        }
+    ];
+    p.extend([3., 20.]);
+    p.extend(payload);
+    p.extend(vec![1.; n]);
+    p.extend(vec![0.; 2 * n]);
+    p
+}
+#[test]
+fn bounds_storage() {
+    use EndpointKind::*;
+    for model in MODELS {
+        let o = Options {
+            model,
+            ..Default::default()
+        };
+        for n in [3, 31, 32, 33, 255, 256, 257, 1024] {
+            let s = grid(n, if n == 3 { 1.3 } else { 1. });
+            let layout = Layout {
+                endpoints: [Box, Lower],
+                velocity: if n % 2 == 0 || n == 3 {
+                    VelocityLayout::Node
+                } else {
+                    VelocityLayout::Constant
+                },
+            };
+            let mut p = line(n, layout, &[0.1, 1.35, 0.2]);
+            let pack = layout.packing(n, 1).unwrap();
+            if n >= 193 {
+                p[pack.acceleration(0)] *= n as f64;
+                p[pack.jerk(0)] *= (n as f64).powi(2);
+            }
+            let mut r = compare_layout(&s, 1, &[], o, &p, layout);
+            let spec = Spec::with_layout(&s, 1, &[], o, layout).unwrap();
+            if n == 1024 {
+                for v in &mut p[..pack.endpoints()[0]] {
+                    *v *= 100.;
+                }
+                for v in &mut p[pack.jet(0, 0)[0]..] {
+                    *v *= 100.;
+                }
+                r.dev.upload(r.input, &p);
+            }
+            check_auto(&mut r, &spec, &p);
+        }
+    }
+}
+#[test]
+fn bounds_auto_screens() {
+    use EndpointKind::*;
+    let s = [0., 0.5, 1.];
+    let o = Options {
+        mu: 0.002,
+        beta: 0.04,
+        tolerance: Some(2e-13),
+        ..Default::default()
+    };
+    let layout = Layout {
+        endpoints: [Free, Lower],
+        velocity: VelocityLayout::Constant,
+    };
+    let mut p = line(3, layout, &[0.3]);
+    let mut r = compare_layout(&s, 1, &[1], o, &p, layout);
+    let spec = Spec::with_layout(&s, 1, &[1], o, layout).unwrap();
+    check_auto(&mut r, &spec, &p);
+    p[4..6].fill(0.);
+    r.dev.upload(r.input, &p);
+    check_auto(&mut r, &spec, &p);
+    assert_eq!(r.status(), [Status::InsufficientAccuracy as i32]);
+    let layout = Layout {
+        endpoints: [Box, Free],
+        ..layout
+    };
+    let p = line(3, layout, &[0., 1. / 64.]);
+    let mut r = Run::with_layout(&s, 1, &[1], o, &p, layout);
+    let spec = Spec::with_layout(&s, 1, &[1], o, layout).unwrap();
+    check_auto(&mut r, &spec, &p);
+    let diag = r.dev.get(r.f.diagnostics, AUTO_DIAGNOSTICS);
+    assert_eq!(diag[17..19], [2., 4.]);
+    assert_eq!(diag[23], 1.);
+}
+
+#[test]
+fn bounds_status_priority() {
+    use EndpointKind::*;
+    use Status::{Infeasible, InsufficientAccuracy, Unresolved};
+    let s = [0., 0.5, 1.];
+    let o = Options::default();
+    let thin = f64::from_bits(1f64.to_bits() + 1);
+    for (d, velocity) in [(1, VelocityLayout::Constant), (2, VelocityLayout::Node)] {
+        let check = |endpoints, cases: &[(&[f64], Status)]| {
+            let layout = Layout {
+                endpoints,
+                velocity,
+            };
+            let spec = Spec::with_layout(&s, d, &[], o, layout).unwrap();
+            let pack = layout.packing(s.len(), d).unwrap();
+            let mut batch = Vec::new();
+            let mut expected = Vec::new();
+            for &(ends, status) in cases {
+                let mut p = vec![1.6; pack.acceleration(0)];
+                p.extend(vec![5.; d]);
+                p.extend(vec![40.; d]);
+                p.extend(ends);
+                p.extend(vec![1.; s.len() * d]);
+                p.extend(vec![0.; 2 * s.len() * d]);
+                let input = Inputs::new(&p, true);
+                assert_eq!(
+                    spec.solve(input).unwrap().result().status,
+                    status,
+                    "{ends:?}"
+                );
+                assert_eq!(spec.solve_auto(input).unwrap().status, status, "{ends:?}");
+                batch.extend(p);
+                expected.push(status as i32);
+            }
+            let mut run = Run::with_layout(&s, d, &[], o, &batch, layout);
+            assert_eq!(run.status(), expected, "fixed {layout:?}");
+            run.auto();
+            assert_eq!(run.status(), expected, "auto {layout:?}");
+        };
+        check(
+            [Fixed, Free],
+            &[
+                (&[-1e-200], Infeasible),
+                (&[0.4], Status::Ok),
+                (&[-1e200], Infeasible),
+                (&[-0.01], Infeasible),
+                (&[1e200], InsufficientAccuracy),
+            ],
+        );
+        check(
+            [Box, Box],
+            &[
+                (&[1.9, 2., 1., thin], Infeasible),
+                (&[1.9, 2., 1., 1.1], Infeasible),
+                (&[1., thin, 1.9, 2.], InsufficientAccuracy),
+                (&[1.6, 1.6, 2., 2.], Infeasible),
+                (&[1.6, 1.6, 1., thin], Unresolved),
+                (&[2., 2., 1e200, 1e200], Infeasible),
+                (&[1e200, 1e200, 2., 2.], InsufficientAccuracy),
+            ],
+        );
+    }
+}
+
+#[test]
+fn bounds_graph_and_batch() {
+    use EndpointKind::*;
+    let layout = Layout {
+        endpoints: [Box, Box],
+        velocity: VelocityLayout::Node,
+    };
+    let s = grid(3, 1.);
+    let o = Options::default();
+    let spec = Spec::with_layout(&s, 1, &[], o, layout).unwrap();
+    let tied = line(3, layout, &[0., 0., 0.4, 0.4]);
+    let open = line(3, layout, &[0.1, 1.2, 0.2, 1.1]);
+    let mut lanes = [
+        tied,
+        open,
+        line(3, layout, &[1., 0., 0., 1.]),
+        line(3, layout, &[0., 1., 2.1, 2.2]),
+        line(3, layout, &[1., f64::from_bits(1f64.to_bits() + 1), 0., 1.]),
+    ];
+    let r = Run::with_layout(&s, 1, &[], o, &lanes.concat(), layout);
+    let w = draw(spec.output_len(), 137);
+    let seed = w.repeat(r.b);
+    with_graph(
+        &r,
+        || r.launch(),
+        |launch| {
+            for _ in 0..2 {
+                lanes.swap(0, 1);
+                r.dev.upload(r.input, &lanes.concat());
+                launch();
+                assert_eq!(r.status(), [0, 0, 1, 2, 4]);
+                let state = r.dev.get(r.f.state, r.b * r.c.state_len());
+                let out = r.out();
+                r.dev
+                    .upload(r.input, &vec![f64::NAN; r.b * r.c.param_len()]);
+                let grad = r.product(JerkMode::Vjp, &seed);
+                assert_eq!(r.errors(), [0; 5]);
+                let mut total = vec![0.; spec.param_len()];
+                for (i, p) in lanes.iter().enumerate() {
+                    let saved = &state[i * r.c.state_len()..(i + 1) * r.c.state_len()];
+                    let y = &out[i * spec.output_len()..(i + 1) * spec.output_len()];
+                    let g = &grad[i * spec.param_len()..(i + 1) * spec.param_len()];
+                    if i >= 2 {
+                        assert!(saved.iter().chain(y).chain(g).all(|&a| a == 0.));
+                        continue;
+                    }
+                    let cpu = spec.solve(Inputs::new(p, true)).unwrap();
+                    assert!(gap(y, &cpu.result().output) < 1e-10);
+                    let mut v = vec![0.; p.len()];
+                    cpu.vjp(&w, &mut v).unwrap();
+                    assert!(gap(g, &v) < 1e-10);
+                    for (a, b) in total.iter_mut().zip(v) {
+                        *a += b;
+                    }
+                    for k in [0, 2] {
+                        assert_eq!(
+                            saved[p.len() + 3 + k],
+                            f64::from(cpu.resolved_indices()[k].is_none())
+                        );
+                    }
+                }
+                assert!(gap(&r.product(JerkMode::BatchReduce, &seed), &total) < 1e-10);
+                assert_eq!(r.errors(), [0; 5]);
+            }
+        },
+    );
+    r.dev.upload(r.input, &lanes.concat());
+    for mask in [[0, 0, 1], [1, 2, 1], [1, 0, -1]] {
+        r.dev.upload(r.f.fixed.cast_mut(), &mask);
+        r.launch();
+        assert_eq!(r.status(), [1; 5]);
+        assert!(
+            r.dev
+                .get(r.f.state, r.b * r.c.state_len())
+                .iter()
+                .all(|&a| a == 0.)
+        );
+    }
+}
+#[test]
+fn bounds_layout_and_buffers() {
+    let o = Options::default();
+    for flags in 0..32 {
+        let l = Layout::from_flags(flags).unwrap();
+        let c = JerkLayout::with_layout(32, 25, 6, o, l).unwrap();
+        let p = l.packing(25, 6).unwrap();
+        assert_eq!(c.param_len(), p.param_len());
+        assert_eq!(c.output_len(), p.output_len());
+        assert_eq!(c.state_len(), p.param_len() + 176);
+        assert_eq!(c.scratch_len(), 350 + 2 * p.param_len());
+    }
+    let s = grid(3, 1.);
+    let p = data(&s, 1, [0., 0.]);
+    let r = Run::new(&s, 1, &[], o, &p);
+    let mut f = r.f;
+    f.output = unsafe { f.state.add(r.c.state_len() - 1) }.cast();
+    assert!(unsafe { r.dev.gpu.forward(r.c, f) }.is_err());
+    let mut g = r.g;
+    g.output = g.seed.cast_mut();
+    assert!(unsafe { r.dev.gpu.products(r.c, g, JerkMode::Vjp) }.is_err());
+    let a = Run::new(
+        &s,
+        1,
+        &[],
+        o,
+        &p.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+    );
+    let c = JerkLayout::with_layout(1, 3, 1, o, Layout::from_flags(2).unwrap()).unwrap();
+    assert!(unsafe { a.dev.gpu.forward(c, a.f) }.is_err());
+    assert!(unsafe { a.dev.gpu.products(c, a.g, JerkMode::Jvp) }.is_err());
+    for dev in [&a.dev, &r.dev] {
+        for k in 0..3 {
+            println!(
+                "kernel={k} regs static_shared local {:?}",
+                dev.gpu.attributes(k).unwrap()
+            );
+        }
+    }
 }
