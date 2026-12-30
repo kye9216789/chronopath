@@ -255,23 +255,62 @@ class TOPPRAsd(ReachabilityAlgorithm):
         """The native duration solver controls precision independently of atol."""
         return super().compute_parameterization(sd_start, sd_end, return_data)
 
-    def _duration_bounds(self, raw, x_start, x_end):
-        if raw["status"] not in ("Ok", "GreedyStop"):
-            return None
+    def _solve(self, start, end, *, safety_margin=0.0):
+        data = self.problem_data
+        data.return_code = ParametrizationReturnCode.ErrUnknown
+        data.X = data.K = data.L = None
+        data.sd_vec = data.sdd_vec = data.v_vec = None
+        data.diagnostics = data.duration_status = data.stopped_profile_status = None
+        data.controllable_status = data.controllable_unresolved_predicates = None
+        return super()._solve(start, end, safety_margin=safety_margin)
+
+    def _duration_sets(self, values):
         try:
-            bounds = np.asarray(raw.get("controllable"), dtype=float)
-        except (TypeError, ValueError):
+            bounds = np.asarray(values, dtype=float)
+        except (TypeError, ValueError, OverflowError):
             return None
         if (
             bounds.shape != (self.N + 1, 2)
-            or not np.isfinite(bounds).all()
+            or not np.isfinite(bounds[:, 0]).all()
             or (bounds[:, 0] < 0).any()
-            or (bounds[:, 0] > bounds[:, 1]).any()
-            or not bounds[0, 0] <= x_start <= bounds[0, 1]
-            or not bounds[-1, 0] <= x_end <= bounds[-1, 1]
+            or not (bounds[:, 0] <= bounds[:, 1]).all()
         ):
             return None
         return bounds
+
+    def _duration_bounds(self, raw, x, fixed):
+        if raw["status"] not in ("Ok", "GreedyStop"):
+            return None
+        bounds = self._duration_sets(raw.get("controllable"))
+        if bounds is None or not all(
+            bounds[i, 0] <= x[i] <= bounds[i, 1] for i in (0, -1)
+        ):
+            return None
+        if fixed:
+            return bounds if np.isfinite(bounds[:, 1]).all() else None
+        reachable = self._duration_sets(raw.get("reachable"))
+        if reachable is None:
+            return None
+        lower = np.maximum(bounds[:, 0], reachable[:, 0])
+        upper = np.minimum(bounds[:, 1], reachable[:, 1])
+        if not np.isfinite(upper).all() or (lower > upper).any():
+            return None
+        return bounds
+
+    def _valid_profile(self, result, first, last):
+        x = result.x
+        return (
+            x.shape == (self.N + 1,)
+            and result.u.shape == (self.N,)
+            and np.isfinite(x).all()
+            and (x >= 0).all()
+            and not ((x[:-1] == 0) & (x[1:] == 0)).any()
+            and np.isfinite(result.u).all()
+            and result.seconds is not None
+            and 0 < result.seconds < np.inf
+            and first.x[0] <= x[0] <= first.x[1]
+            and last.x[0] <= x[-1] <= last.x[1]
+        )
 
     def _compute(self, start, end, *, safety_margin):
         from ...duration import solve_duration
@@ -280,9 +319,7 @@ class TOPPRAsd(ReachabilityAlgorithm):
         if validate_margin(safety_margin, 0):
             raise ValueError("TOPPRAsd does not support safety_margin")
         first, last = parse_speed(start), parse_speed(end)
-        if not (first.is_point and last.is_point):
-            raise ValueError("TOPPRAsd requires point endpoint speeds")
-        start, end = first.lo, last.lo
+        fixed = first.is_point and last.is_point
 
         if self.desired_duration is None:
             raise ValueError("set desired duration before solving")
@@ -294,20 +331,18 @@ class TOPPRAsd(ReachabilityAlgorithm):
         stages = (_cpu_rows([self.path], self.constraints, self.gridpoints)[0]
                   if self.backend == "cpu" else _stages(self.path, self.constraints, self.gridpoints))
         backend = _exact_backend(self.backend)
-        terminal = last.x
         result = solve_duration(
             self.gridpoints,
             stages,
             self.desired_duration,
             start=first.x,
-            end=terminal,
+            end=last.x,
             backend=backend,
             saturate=True,
         )
         data = self.problem_data
         data.duration_status = result.status
-        data.stopped_profile_status = None
-        if result.status == "UnresolvedPredicate" and start == end == 0:
+        if result.status == "UnresolvedPredicate" and first.lo == last.lo == 0:
             from ._duration import solve_stopped_profile
 
             result = solve_stopped_profile(
@@ -315,9 +350,6 @@ class TOPPRAsd(ReachabilityAlgorithm):
             )
             data.stopped_profile_status = result.status
         data.diagnostics = result
-        data.controllable_status = data.controllable_unresolved_predicates = None
-        data.K = None
-        data.sd_vec = data.sdd_vec = data.v_vec = None
         code = ParametrizationReturnCode
         if result.status != "Ok":
             data.return_code = (
@@ -326,28 +358,41 @@ class TOPPRAsd(ReachabilityAlgorithm):
                 else code.ErrForwardPassFail
             )
             return None
+        if not self._valid_profile(result, first, last):
+            data.return_code = code.ErrForwardPassFail
+            return None
+        initial = (0.0, np.inf) if fixed else first.x
         try:
-            (raw,) = _reach(self.gridpoints, [(stages, (0.0, np.inf), terminal)], backend)
+            (raw,) = _reach(self.gridpoints, [(stages, initial, last.x)], backend)
         except ArithmeticError:
             data.return_code = code.ErrForwardPassFail
             return None
         data.controllable_status = raw["status"]
         data.controllable_unresolved_predicates = raw["unresolved_predicates"]
-        data.K = self._duration_bounds(raw, first.x[0], last.x[0])
-        if data.K is None:
+        bounds = self._duration_bounds(raw, result.x, fixed)
+        if bounds is None:
             data.return_code = (
                 code.FailUncontrollable
                 if raw["status"] == "Infeasible"
                 else code.ErrForwardPassFail
             )
             return None
-        data.return_code = code.Ok
-        data.sd_vec = np.sqrt(result.x)
+        speeds = np.sqrt(result.x)
+        packed = np.r_[result.x, result.u, result.seconds]
+        try:
+            curve = self.parametrizer(self.path, self.gridpoints, speeds, packed=packed)
+        except ValueError as exc:
+            from ... import clock
+
+            if exc.args != ("invalid time profile",) or clock._valid_profiles(
+                np, self.gridpoints, packed
+            ):
+                raise
+            data.return_code = code.ErrForwardPassFail
+            return None
+        data.K = bounds
+        data.sd_vec = speeds
         data.sdd_vec = result.u
         data.v_vec = np.empty((self.N, 0))
-        return self.parametrizer(
-            self.path,
-            self.gridpoints,
-            data.sd_vec,
-            packed=np.r_[result.x, result.u, result.seconds],
-        )
+        data.return_code = code.Ok
+        return curve
