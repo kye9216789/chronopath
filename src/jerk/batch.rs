@@ -68,6 +68,9 @@ impl Spec {
     }
 }
 impl Batch {
+    pub fn packing(&self) -> Packing {
+        self.spec.packing()
+    }
     pub fn lanes(&self) -> &[Prepared] {
         &self.lanes
     }

@@ -32,12 +32,28 @@ impl Point<'_> {
         for i in 0..s.n() {
             let t = x[i];
             if s.free[i].is_some() {
+                if let Some((kind, k)) = s.endpoint(i) {
+                    if matches!(kind, EndpointKind::Lower | EndpointKind::Box) {
+                        slack(i, t - p[k].powi(2), [1., 0., 0.], k, -2. * p[k], [0.; 3]);
+                    }
+                    if kind == EndpointKind::Box {
+                        slack(
+                            i,
+                            p[k + 1].powi(2) - t,
+                            [-1., 0., 0.],
+                            k + 1,
+                            2. * p[k + 1],
+                            [0.; 3],
+                        );
+                    }
+                }
                 for j in 0..s.d {
                     let q = s.jet(i, j)[0];
-                    let v = p[j] * p[j] - p[q] * p[q] * t;
-                    let c = E.map(|e| -p[q] * p[q] * e);
-                    slack(i - 1, v, c, j, 2. * p[j], [0.; 3]);
-                    slack(i - 1, v, c, q, -2. * p[q] * t, E.map(|e| -2. * p[q] * e));
+                    let vel = s.pack.velocity(i, j);
+                    let v = p[vel] * p[vel] - p[q] * p[q] * t;
+                    let c = [-p[q] * p[q], 0., 0.];
+                    slack(i, v, c, vel, 2. * p[vel], [0.; 3]);
+                    slack(i, v, c, q, -2. * p[q] * t, [-2. * p[q], 0., 0.]);
                 }
             }
             if i + 1 < s.n() {
@@ -49,7 +65,7 @@ impl Point<'_> {
                     e[k - i] = 1.;
                     for j in 0..s.d {
                         let [q, r, _] = s.jet(k, j);
-                        let limit = s.d + j;
+                        let limit = s.pack.acceleration(j);
                         for sign in [-1., 1.] {
                             let a = p[limit] + sign * (p[q] * u + p[r] * x[k]);
                             let c = combine(sign * p[q], d, sign * p[r], e);
@@ -65,7 +81,7 @@ impl Point<'_> {
                     }
                 }
             }
-            if s.free[i].is_none() {
+            if !s.center(i) {
                 continue;
             }
             let st = Stencil::new(s, i);
@@ -77,12 +93,13 @@ impl Point<'_> {
                 alpha
             };
             let q = s.jet(i, winner)[0];
+            let winner = s.pack.velocity(i, winner);
             for j in 0..s.d {
                 let indices = s.jet(i, j);
                 let jet = indices.map(|k| p[k]);
                 let a = dot(jet, basis);
                 let l = st.coefficients(jet);
-                let limit = 2 * s.d + j;
+                let limit = s.pack.jerk(j);
                 let mut column = |param: usize, da: f64, dl: Triple, dj: f64, dalpha: f64| {
                     if matches!(stage, Stage::Exact) {
                         let c = combine(-a * a, E, -2. * t * a, l);
@@ -178,7 +195,7 @@ impl Point<'_> {
                     emit(sample, src, tau * v)
                 }
             }
-            if s.free[i].is_none() {
+            if !s.center(i) {
                 continue;
             }
             let st = Stencil::new(s, i);
@@ -223,6 +240,17 @@ impl Prepared {
         if !seed.iter().all(|v| v.is_finite()) {
             return Err(Product("nonfinite seed"));
         }
+        let ties = [0, s.n() - 1].map(|i| {
+            s.boundary(i)
+                .filter(|_| matches!(s.endpoint(i), Some((EndpointKind::Box, _))))
+        });
+        let tangent = |k: usize| {
+            if ties.contains(&Some(k)) {
+                0.5 * seed[k] + 0.5 * seed[k + 1]
+            } else {
+                seed[k]
+            }
+        };
         let point = Point {
             s,
             p: &self.params,
@@ -238,7 +266,7 @@ impl Prepared {
                 Source::Param(k) => result[k].add(seed[i] * v),
             });
         } else {
-            point.mixed(|i, k, v| b[i].add(-v * seed[k]));
+            point.mixed(|i, k, v| b[i].add(-v * tangent(k)));
         }
         let rhs = b.iter().map(|a| a.value).collect::<Vec<_>>();
         let (solution, res) = factor
@@ -251,7 +279,7 @@ impl Prepared {
                 result[i].add(
                     v * match src {
                         Source::Free(k) => solution[k],
-                        Source::Param(k) => seed[k],
+                        Source::Param(k) => tangent(k),
                     },
                 )
             });
@@ -261,6 +289,12 @@ impl Prepared {
         }
         for (v, a) in out.iter_mut().zip(result) {
             *v = a.value;
+        }
+        if transpose {
+            for k in ties.into_iter().flatten() {
+                out[k] *= 0.5;
+                out[k + 1] = out[k]
+            }
         }
         Ok(res)
     }
