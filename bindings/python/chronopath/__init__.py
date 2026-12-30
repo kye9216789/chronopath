@@ -10,6 +10,7 @@ from . import resident as resident
 
 from .retime import RetimeResult as RetimeResult, RetimeStatus as RetimeStatus, retime as retime
 
+from .enclosed import EnclosedPath as EnclosedPath
 from .validation import (
     InterNodeReport as InterNodeReport,
     verify_between_nodes as verify_between_nodes,

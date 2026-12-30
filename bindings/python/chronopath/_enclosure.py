@@ -1,5 +1,7 @@
 """Outward binary64 boxes for offline continuous checks."""
 
+from bisect import bisect_left, bisect_right
+
 import numpy as np
 
 from ._continuous import boxes, checked_box
@@ -37,6 +39,13 @@ def mul(a, b):
     return extrema(-np.inf, np.min), extrema(np.inf, np.max)
 
 
+def reciprocal(interval):
+    lo, hi = interval
+    if not 0 < lo <= hi or not np.isfinite(hi):
+        raise FloatingPointError
+    return np.nextafter(1 / hi, -np.inf), np.nextafter(1 / lo, np.inf)
+
+
 def total(a):
     lo, hi = a
     result = point(0.0)
@@ -50,7 +59,18 @@ def inside(value, band):
     return np.all(lo >= band[1][..., 0]) and np.all(hi <= band[0][..., 1])
 
 
-def canonical(fields, u, x, conic):
+def linear(y, matrix, rhs, u, x, axes):
+    lhs = total(mul(matrix, tuple(v[None, :] for v in y)))
+    if axes is None:
+        return np.all(lhs[1] <= rhs[0])
+    t = add(rhs, neg(lhs))
+    if np.any(t[0] < 0):
+        return False
+    z = mul(point(axes), tuple(np.array([a, b, 1.0]) for a, b in zip(u, x)))
+    return np.all(total(mul(z, z))[1] <= mul(t, t)[0])
+
+
+def canonical(fields, u, x, conic, axes=None):
     a, b, c, matrix, *rest = fields
     if any(
         band is not None and not inside(v, band) for v, band in zip((u, x), fields[-2:])
@@ -60,8 +80,7 @@ def canonical(fields, u, x, conic):
         return True
     y = add(add(mul(a, u), mul(b, x)), c)
     if not conic:
-        lhs = total(mul(matrix, tuple(v[None, :] for v in y)))
-        return np.all(lhs[1] <= rest[0][0])
+        return linear(y, matrix, rest[0], u, x, axes)
     t = neg(y)
     if np.any(t[0] < 0):
         return False
@@ -142,5 +161,68 @@ def prove(path, poly, grid, values, rate, execution, right, z, fields, row, dept
     with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
         try:
             return visit(grid[0], right, depth)
+        except (FloatingPointError, OverflowError):
+            return False
+
+
+def prove_enclosed(
+    path, grid, values, rate, execution, right, z, jets, limits, extended, depth
+):
+    def visit(left, right, remaining):
+        selection = slice(z.searchsorted(left), z.searchsorted(right, side="right"))
+        d, c = path._boxes(left, right, (jet[selection] for jet in jets))
+        x = state(grid, values, u, execution, left, right)
+        w = (
+            max(0.0, np.nextafter(np.sqrt(x[0]), -np.inf)),
+            np.nextafter(np.sqrt(x[1]), np.inf),
+        )
+        velocity = mul(d, w)
+        du = mul(d, u)
+        accelerations = add(mul(c, x), du), add(mul(mul(c, w), w), du)
+        safe = True
+        if "vlim" in limits:
+            safe &= inside(velocity, point(limits["vlim"]))
+        if "alim" in limits:
+            safe &= all(inside(y, point(limits["alim"])) for y in accelerations)
+        for row, fields, _ in extended:
+            if row.conic is None:
+                band = checked_box(
+                    row.bounds(left, right), fields[selection], bound=True, strict=True
+                )
+                safe &= inside(velocity, band)
+            elif row.acceleration:
+                matrix, rhs = point(fields[3][0]), point(fields[4][0])
+                safe &= all(
+                    linear(y, matrix, rhs, u, x, row.axes) for y in accelerations
+                )
+            else:
+                raw = boxes(row, path, left, right, fields, selection)
+                safe &= canonical(raw, u, x, row.conic, row.axes)
+        if safe:
+            return True
+        mid = left + (right - left) / 2
+        return (
+            remaining > 0
+            and left < mid < right
+            and visit(left, mid, remaining - 1)
+            and visit(mid, right, remaining - 1)
+        )
+
+    with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+        try:
+            u = point(rate)
+            if values[0] != values[1]:
+                span = add(point(grid[1]), point(-grid[0]))
+                delta = add(point(values[1]), point(-values[0]))
+                nominal = mul(delta, reciprocal(mul(point(2.0), span)))
+                u = min(nominal[0], rate), max(nominal[1], rate)
+            elif rate != 0:
+                u = min(0.0, rate), max(0.0, rate)
+            if not np.isfinite(u).all():
+                return False
+            first = bisect_right(path.breaks, grid[0])
+            last = bisect_left(path.breaks, right)
+            knots = [grid[0], *path.breaks[first:last], right]
+            return all(visit(a, b, depth) for a, b in zip(knots, knots[1:]))
         except (FloatingPointError, OverflowError):
             return False
