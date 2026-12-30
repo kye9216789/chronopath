@@ -1,5 +1,5 @@
 use super::{
-    Face, POS, Result,
+    Face, Result,
     Status::{Infeasible, Unresolved},
     projection::{ALL, Stage, checked, eliminate, middle},
     value,
@@ -35,7 +35,7 @@ pub(super) fn project(rows: &[Face], faces: &mut Vec<Face>) -> Result<bool> {
             }
             for b in rows.iter().filter(|f| f.t[1] < 0.) {
                 let [s, _, c] = eliminate(a.t, b.t);
-                if s == 0. {
+                if s == 0. && c <= 0. {
                     if c < 0. {
                         return Err(Infeasible);
                     }
@@ -59,15 +59,37 @@ pub(super) fn project(rows: &[Face], faces: &mut Vec<Face>) -> Result<bool> {
         return Ok(true);
     }
     let stage = Stage::new(rows, false, 0.);
-    let r = stage.project(POS, ALL)?;
+    let r = stage.project(ALL, ALL)?;
     let mut regular = true;
     for (x, sign) in [(r.lo, 1.), (r.hi, -1.)] {
-        if !x.is_finite() || sign > 0. && x == 0. {
+        if !x.is_finite() {
             continue;
         }
-        let u = middle(stage.slice(x, ALL)?);
         let mut f = Face::plane([0., sign, -sign * x]);
-        regular &= extremum(rows, x, u, sign, &mut f)?;
+        let slice = match stage.extremal_slice(x) {
+            Err(Infeasible) if r.lo < r.hi => {
+                regular = false;
+                faces.push(f);
+                continue;
+            }
+            result => result?,
+        };
+        let mut result = Err(Unresolved);
+        for u in [middle(slice), slice.lo, slice.hi] {
+            if !u.is_finite() {
+                continue;
+            }
+            match extremum(rows, x, u, sign, &mut f) {
+                Ok(true) => {
+                    result = Ok(true);
+                    break;
+                }
+                Ok(false) => result = Ok(false),
+                Err(e) if e != Unresolved => return Err(e),
+                Err(_) => (),
+            }
+        }
+        regular &= result?;
         faces.push(f);
     }
     Ok(regular)
@@ -77,7 +99,7 @@ fn extremum(rows: &[Face], x: f64, u: f64, sign: f64, out: &mut Face) -> Result<
     let mut active = vec![];
     for row in rows {
         let (t, z, norm) = row.eval(x, u);
-        let scale = row.t[0].abs() * x + row.t[1].abs() * u.abs() + row.t[2].abs() + norm;
+        let scale = row.t[0].abs() * x.abs() + row.t[1].abs() * u.abs() + row.t[2].abs() + norm;
         let tol = 256. * f64::EPSILON * scale;
         if !scale.is_finite() || t - norm < -tol {
             return Err(Unresolved);
@@ -85,7 +107,7 @@ fn extremum(rows: &[Face], x: f64, u: f64, sign: f64, out: &mut Face) -> Result<
         if t - norm > tol {
             continue;
         }
-        if row.soc && norm == 0. {
+        if row.soc && !row.z.is_empty() && norm == 0. {
             return Ok(false);
         }
         let unit: Vec<_> = z.iter().map(|v| v / norm).collect();
@@ -94,8 +116,15 @@ fn extremum(rows: &[Face], x: f64, u: f64, sign: f64, out: &mut Face) -> Result<
         active.push((row, grad(0), grad(1), unit))
     }
     let weights = match active.as_slice() {
-        [(row, a, b, _)] if sign * a > 0. && b.abs() <= 512. * f64::EPSILON * a.abs() => {
-            if row.t[1] != 0. || row.z.iter().any(|v| v[1] != 0.) {
+        [(row, a, b, _)] if sign * a > 0. => {
+            let scale_u = row.z.iter().fold(row.t[1].abs(), |n, v| n.hypot(v[1]));
+            if b.abs() > 512. * f64::EPSILON * a.abs().max(scale_u) {
+                return Ok(false);
+            }
+            if rows
+                .iter()
+                .any(|r| r.t[1] != 0. || r.z.iter().any(|v| v[1] != 0.))
+            {
                 let curvature =
                     row.z.iter().map(|v| v[1] * v[1]).sum::<f64>() - row.t[1] * row.t[1];
                 if curvature <= 0. {

@@ -424,10 +424,13 @@ fn scalar_stationarity(p: &[C], x: C) -> C {
         q = [q[0] - c * c, q[1] - c * d, q[2] - d * d]
     }
     let upper = (C(0., 0.) - q[1] - (q[1] * q[1] - q[0] * q[2]).sqrt()) / q[2];
+    let lower = (C(0., 0.) - q[1] + (q[1] * q[1] - q[0] * q[2]).sqrt()) / q[2];
     let r = x.sqrt();
-    let logs =
-        one / (x - p[2] * p[2]) - one / (p[3] * p[3] - x) + log_linear + two * numerator / det
-            - one / (upper - x);
+    let logs = one / (x - p[2] * p[2]) - one / (p[3] * p[3] - x)
+        + log_linear
+        + two * numerator / det
+        + one / (x - lower)
+        - one / (upper - x);
     C(-0.5, 0.) / r / (v + r) / (v + r) - C(0.04, 0.) * logs
 }
 #[test]
@@ -552,4 +555,182 @@ fn two_sided_terminal_ellipse() {
         ],
         &[],
     );
+}
+
+fn terminal_column(l: &Layout, p: &[f64], j: usize) -> f64 {
+    let b = solve_batch(l, p).unwrap();
+    assert_eq!(b.status, [0], "{p:?}");
+    let mut v = vec![0.; p.len()];
+    v[j] = 1.;
+    let forward = products_batch(l, p, &b.state, &b.status, 1, &v).unwrap();
+    let reverse = products_batch(l, p, &b.state, &b.status, 2, &[0., 1., 0., 0.]).unwrap();
+    assert_eq!(forward.product_status, [0], "{p:?}");
+    assert_eq!(reverse.product_status, [0], "{p:?}");
+    let dx = forward.out[1];
+    assert!((dx - reverse.out[j]).abs() <= 8. * f64::EPSILON * dx.abs().max(1.));
+    let h = 1e-5;
+    let [a, c, d, e] = [-2., -1., 1., 2.].map(|s| {
+        let mut q = p.to_vec();
+        q[j] += s * h;
+        solve(l, &q)[1]
+    });
+    let fd = (8. * (d - c) - (e - a)) / (12. * h);
+    assert!(
+        (dx - fd).abs() < 2e-10 * dx.abs().max(1.),
+        "{p:?} {j} {dx} {fd}"
+    );
+    dx
+}
+
+#[test]
+fn mixed_columns_at_zero_free_slope() {
+    for (side, a, b) in [(0, 0., 1.), (1, 1., -1.)] {
+        let l = layout(&[1.], 1, &[[0, side, 0, 0]]);
+        let p = [0.5, 0.5, 0., 1., a, b, -INF, 1.];
+        assert!(terminal_column(&l, &p, 4) < 0.);
+        terminal_column(&l, &p, 5);
+    }
+    let l = layout(&[1.], 1, &[[0, 0, 0, 0]]);
+    solve(&l, &[0.5, 0.5, 0., 1., 0., 1., 0.25, 0.25]);
+}
+
+#[test]
+fn parallel_terminal_columns() {
+    let l = layout(&[1.], 2, &[[1, 3, 0, 0]; 2]);
+    let p = [0.5, 0.5, 0., 1., 1., -0.25, 0., INF, 1., -0.25, -INF, 1.];
+    for j in [4, 5, 6, 8, 9, 11] {
+        terminal_column(&l, &p, j);
+    }
+}
+
+#[test]
+fn flat_terminal_extremum_rejects_products() {
+    let l = layout(&[1.], 1, &[[1, 3, 0, 0], [1, 3, 0, 1]]);
+    let p = [0.5, 0.5, 0., INF, 1., 0., -1., 2., 0., 1., 1.5, 0., 0., 0.5];
+    let b = solve_batch(&l, &p).unwrap();
+    assert_eq!(b.status, [0]);
+    let mut v = [0.; 14];
+    v[8] = 1.;
+    for (mode, seed) in [(1, &v[..]), (2, &[0., 1., 0., 0.][..])] {
+        let result = products_batch(&l, &p, &b.state, &b.status, mode, seed).unwrap();
+        assert_eq!(result.product_status, [7]);
+        assert!(result.out.iter().all(|x| *x == 0.));
+    }
+    let slopes = [-1e-6, 1e-6].map(|d| {
+        let mut q = p;
+        q[8] = d;
+        (solve(&l, &q)[1] - b.y[1]) / d
+    });
+    assert!(slopes[0] < -1.7 && slopes[1] > 0.85);
+}
+
+#[test]
+fn terminal_lower_bound_crosses_zero() {
+    let l = layout(&[1.], 0, &[[1, 3, 0, 2]]);
+    let circle = [0.5, 0.5, 0., INF, 0., 0., 1., 1., 0., 0., 0., 1., -1.];
+    let tilted = [0.5, 0.5, 0.2, INF, 0., 0., 1., 0., 0.5, -1., 100., -1., 0.];
+    for (p, j) in [(circle, 12), (tilted, 6)] {
+        let x = solve(&l, &p)[1];
+        let dx = terminal_column(&l, &p, j);
+        for d in [-1e-6, 1e-6] {
+            let mut q = p;
+            q[j] += d;
+            let slope = (solve(&l, &q)[1] - x) / d;
+            assert!((slope - dx).abs() < 2e-8);
+            assert!((terminal_column(&l, &q, j) - dx).abs() < 2e-8);
+        }
+    }
+    for (shift, status) in [(1., 3), (2., 2)] {
+        let mut p = circle;
+        p[12] = shift;
+        assert_eq!(solve_batch(&l, &p).unwrap().status, [status]);
+    }
+}
+
+#[test]
+fn parabolic_recession() {
+    let l = layout(&[1.], 0, &[[1, 3, 0, 2]]);
+    for (v, lo, hi, b, c) in [
+        (0.6, 0., 1., 1., 0.),
+        (0.5, 0., 1., 2., 0.),
+        (0.5, 0.2, 0.9, 2., -1.),
+    ] {
+        let mut p = [v, v, lo, hi, -1., 0., 1., 1., 0., -1., 0., b, c];
+        assert_eq!(terminal_column(&l, &p, 6), 0.);
+        assert_eq!(solve(&l, &p), solve(&layout(&[1.], 0, &[]), &p[..4]));
+        p[3] = INF;
+        assert_eq!(solve_batch(&l, &p).unwrap().status, [4]);
+        p[4] = 1.;
+        p[7] = -1.;
+        assert_eq!(solve_batch(&l, &p).unwrap().status, [4]);
+    }
+    let mut reciprocal = [0.5, 0.5, 0., INF, -1., -1., 0., 1., -1., 0., 0., 0., 2.];
+    assert_eq!(solve_batch(&l, &reciprocal).unwrap().status, [4]);
+    reciprocal[3] = 1.;
+    solve(&l, &reciprocal);
+    let l = layout(&[1.], 0, &[[0, 0, 0, 2]]);
+    let p = [0., INF, 0., INF, -1., -1., 1., 1., 1., -1., 0., 2., 0.];
+    assert_eq!(solve_batch(&l, &p).unwrap().status, [4]);
+}
+
+#[test]
+fn terminal_constant_norm_planes() {
+    for count in [0, 1] {
+        let l = layout(&[1.], 0, &[[1, 3, 0, count]]);
+        let mut p = vec![0.5, 0.5, 0.1, INF, 0., 0.7, 1.];
+        if count == 1 {
+            p.extend([0., 0., 0.15])
+        }
+        for j in [5, 6] {
+            terminal_column(&l, &p, j);
+        }
+        for i in 0..100 {
+            p[5] = 0.1 + 1.9 * i as f64 / 99.;
+            let x = solve(&l, &p)[1];
+            assert!(x > 0.01 && x * p[5] < 1. - 0.15 * count as f64);
+        }
+    }
+}
+
+#[test]
+fn tilted_hyperbola_search() {
+    let l = layout(&[1.], 1, &[[1, 3, 0, 0], [1, 3, 0, 2]]);
+    let mut p = [
+        0.5, 0.5, 0., 20., 1., 0., 10., 11., -0.3, -0.7, 0., 1., 0., 0., 0., 0., 1.685,
+    ];
+    solve(&l, &p);
+    for i in 1..=99 {
+        p[16] = 1. + 0.137 * i as f64;
+        let x = solve(&l, &p)[1];
+        assert!(0.7 * x + 3. > 10f64.hypot(p[16]) && x < 400.);
+    }
+}
+
+#[test]
+fn closed_faces_without_strict_interior() {
+    let l = layout(&[1.], 2, &[[0, 0, 0, 0]; 2]);
+    for (b, r) in [(0., 0.), (2., 1.)] {
+        for scale in [1., 3.] {
+            let p = [
+                0.,
+                1.,
+                0.,
+                1.,
+                1.,
+                b,
+                r,
+                INF,
+                scale,
+                b * scale,
+                -INF,
+                r * scale,
+            ];
+            assert_eq!(solve_batch(&l, &p).unwrap().status, [3]);
+        }
+    }
+    let l = layout(&[1.], 0, &[[0, 0, 0, 1]]);
+    for row in [[0., 0., 0., 1., 0., 0.], [1., 0., 1., -1., 0., 1.]] {
+        let p = [&[0., 1., 0., 1.][..], &row].concat();
+        assert_eq!(solve_batch(&l, &p).unwrap().status, [3]);
+    }
 }

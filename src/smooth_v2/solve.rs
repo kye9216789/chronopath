@@ -93,9 +93,9 @@ impl<'a> Problem<'a> {
         };
         for (i, stage) in stages.iter_mut().enumerate() {
             for f in std::mem::take(stage) {
-                let active = std::iter::once(&f.t)
-                    .chain(&f.z)
-                    .any(|v| (0..2).any(|k| !pinned(windows[i + k]) && v[k] != 0.));
+                let varies =
+                    |v: &super::Affine| (0..2).any(|k| !pinned(windows[i + k]) && v[k] != 0.);
+                let active = std::iter::once(&f.t).chain(&f.z).any(varies);
                 if active {
                     stage.push(f)
                 } else {
@@ -105,6 +105,9 @@ impl<'a> Problem<'a> {
                     }
                     if t < norm {
                         return Err(Infeasible);
+                    }
+                    if t > norm && f.partials.iter().any(|(_, _, v)| varies(v)) {
+                        stage.push(f)
                     }
                 }
             }
@@ -167,6 +170,7 @@ impl<'a> Problem<'a> {
         Ok(x)
     }
     fn verify(&self, x: &[f64]) -> Result<()> {
+        let mut boundary = false;
         for (i, (&v, &r)) in x.iter().zip(&self.windows).enumerate() {
             if !v.is_finite()
                 || if pinned(r) {
@@ -180,13 +184,22 @@ impl<'a> Problem<'a> {
             if let Some(stage) = self.stages.get(i) {
                 for f in stage {
                     let (t, _, norm) = f.eval(v, x[i + 1]);
-                    if !t.is_finite() || t <= norm {
+                    if !t.is_finite() || !norm.is_finite() || t < norm {
                         return Err(Unresolved);
+                    }
+                    if t == norm && !boundary {
+                        if !Stage::new(stage, false, 0.).forces_boundary() {
+                            return Err(Unresolved);
+                        }
+                        boundary = true;
                     }
                 }
             }
         }
         terminal::witness(&self.terminal, x[x.len() - 1])?;
+        if boundary {
+            return Err(BoundaryOnly);
+        }
         Ok(())
     }
     fn phase_one(&self) -> Result<Vec<f64>> {
