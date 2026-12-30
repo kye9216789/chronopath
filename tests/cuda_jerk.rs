@@ -958,3 +958,95 @@ fn auto_timings() {
         }
     }
 }
+
+#[test]
+fn auto_graph_and_streams() {
+    let s = grid(49, 1.);
+    let mut p = data(&s, 1, [0.; 2]);
+    let mut paths = Vec::new();
+    for limits in [[3., 5., 4.], [2., 1., 4.], [0.5, 1., 4.], [0.25, 3., 4.]] {
+        p[..3].copy_from_slice(&limits);
+        for h in [0.01_f64, 1., 100.] {
+            let mut lane = p.clone();
+            for (i, v) in lane[..3].iter_mut().enumerate() {
+                *v /= h.powi(i as i32 + 1)
+            }
+            paths.extend(lane);
+        }
+    }
+    let mut runs = Vec::new();
+    for model in MODELS {
+        let o = Options {
+            model,
+            ..Options::default()
+        };
+        let mut r = Run::new(&s, 1, &[], o, &paths);
+        r.auto();
+        let spec = Spec::new(&s, 1, &[], o).unwrap();
+        let inputs = paths
+            .chunks_exact(p.len())
+            .map(|x| Inputs::new(x, true))
+            .collect::<Vec<_>>();
+        let cpu = spec.prepare_auto_batch(&inputs).unwrap();
+        let diag = r.dev.get(r.f.diagnostics, r.b * AUTO_DIAGNOSTICS);
+        let output = r.out();
+        assert_eq!(r.status(), vec![0; r.b]);
+        for (i, a) in cpu.iter().enumerate() {
+            assert!(a.converged());
+            assert_eq!(diag[i * 24 + 23], a.diagnostics[23]);
+            let y = r.c.output_len();
+            let error = gap(&output[i * y..(i + 1) * y], &a.output);
+            eprintln!("{model:?} lane={i} error={error:e}");
+            assert!(error <= 1e-8);
+        }
+        runs.push((r, output));
+    }
+    for (r, _) in &runs {
+        unsafe { r.dev.gpu.forward_auto(r.c, r.f).unwrap() }
+    }
+    for (r, output) in &runs {
+        assert_eq!(r.out(), *output)
+    }
+    let (r, output) = &runs[0];
+    let mut graph = null_mut();
+    let mut executable = null_mut();
+    let mut nodes = 0;
+    driver!(
+        "cuStreamBeginCapture_v2",
+        extern "C" fn(Ptr, i32) -> i32,
+        r.dev.stream,
+        1
+    );
+    unsafe { r.dev.gpu.forward_auto(r.c, r.f).unwrap() }
+    driver!(
+        "cuStreamEndCapture",
+        extern "C" fn(Ptr, &mut Ptr) -> i32,
+        r.dev.stream,
+        &mut graph
+    );
+    driver!(
+        "cuGraphGetNodes",
+        extern "C" fn(Ptr, Ptr, &mut usize) -> i32,
+        graph,
+        null_mut(),
+        &mut nodes
+    );
+    assert_eq!(nodes, 1);
+    driver!(
+        "cuGraphInstantiateWithFlags",
+        extern "C" fn(&mut Ptr, Ptr, u64) -> i32,
+        &mut executable,
+        graph,
+        0
+    );
+    r.launch();
+    driver!(
+        "cuGraphLaunch",
+        extern "C" fn(Ptr, Ptr) -> i32,
+        executable,
+        r.dev.stream
+    );
+    assert_eq!(r.out(), *output);
+    driver!("cuGraphExecDestroy", extern "C" fn(Ptr) -> i32, executable);
+    driver!("cuGraphDestroy", extern "C" fn(Ptr) -> i32, graph);
+}

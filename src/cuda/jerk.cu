@@ -651,6 +651,8 @@ struct Work : Path {
         __syncwarp();
         if (automatic && !reference())
             return Accuracy;
+        if (automatic && !threadIdx.x)
+            diag[18] = 1;
         double bump = beta;
         for (int attempt = 0; attempt <= 64; attempt++) {
             EACH(i, n) if (!fixed[i]) {
@@ -727,6 +729,8 @@ struct Work : Path {
                             double scaled = 0;
                             EACH(i, n) scaled = fmax(scaled, fabs(rhs[i]) / sqrt(H[i]));
                             scaled = peak(scaled);
+                            if (automatic && !isfinite(scaled))
+                                return Accuracy;
                             if (!threadIdx.x) {
                                 diag[8] = scaled;
                                 diag[9] = rel;

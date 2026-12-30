@@ -343,16 +343,20 @@ impl<'a> Solver<'a> {
             .solve(&rhs, |v, y| pt.apply(None, 0., v, y))
             .ok_or(ACCURACY)?;
         self.diag.linear_residual = res;
-        if !(if self.auto {
+        let centered = if self.auto {
             pt.centered(&sys.g, &step)
         } else {
             pt.small_step(&step)
-        }) {
+        };
+        if !centered {
             return Err(ACCURACY);
         }
         self.diag.min_pivot = f.pivot;
         self.diag.condition = f.condition(false);
         self.diag.scaled_condition = f.condition(true);
+        if self.auto && !self.diag.scaled_residual.is_finite() {
+            return Err(ACCURACY);
+        }
         if self.auto
             && [self.diag.condition, self.diag.scaled_condition]
                 .iter()
@@ -460,6 +464,10 @@ impl Point<'_> {
                 let speed = (p[s.jet(i, j)[0]] * v).abs();
                 if auto {
                     *margin = margin.min(1. - speed / p[j]);
+                    let slack = p[j] * p[j] - p[s.jet(i, j)[0]].powi(2) * x[i];
+                    if !slack.is_finite() || slack <= 0. {
+                        return false;
+                    }
                 }
                 if speed >= p[j] {
                     return false;
@@ -587,15 +595,7 @@ impl Spec {
 }
 
 pub(super) fn run_auto(s: &Spec, input: Inputs, scratch: &mut Bands) -> AutoSolution {
-    let mut result = AutoSolution {
-        status: Status::InsufficientAccuracy,
-        reason: "no checkpoint",
-        model: s.options.model,
-        output: vec![0.; s.output_len()],
-        diagnostics: [0.; AUTO_DIAGNOSTICS],
-    };
-    result.diagnostics[15] = 1.;
-    result.diagnostics[23] = 7.;
+    let mut result = AutoSolution::empty(s);
     let scales = input
         .validate(s)
         .map_err(|_| (Status::InvalidInput, "invalid parameters"))
@@ -663,6 +663,18 @@ pub(super) fn run_auto(s: &Spec, input: Inputs, scratch: &mut Bands) -> AutoSolu
 }
 
 impl AutoSolution {
+    fn empty(s: &Spec) -> Self {
+        let mut result = Self {
+            status: Status::InsufficientAccuracy,
+            reason: "no checkpoint",
+            model: s.options.model,
+            output: vec![0.; s.output_len()],
+            diagnostics: [0.; AUTO_DIAGNOSTICS],
+        };
+        result.diagnostics[15] = 1.;
+        result.diagnostics[23] = 7.;
+        result
+    }
     fn continue_with(
         &mut self,
         initial: f64,
@@ -727,5 +739,77 @@ impl AutoSolution {
             mu = d[16] * 0.5;
         }
         d[23] = 6.;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn atomic_auto_retries() {
+        let s = Spec::new(&[0., 0.5, 1.], 1, &[], Options::default()).unwrap();
+        for (code, error) in [
+            (1, Some(CONDITION)),
+            (2, Some(STALLED)),
+            (3, Some(REPLAY)),
+            (4, None),
+        ] {
+            let mut record = AutoSolution::empty(&s);
+            let mut schedule = vec![];
+            record.continue_with(
+                1.,
+                |mu, x, out| {
+                    schedule.push(mu);
+                    if let Some(x) = x {
+                        assert_eq!(x, [0., 0.5, 0.]);
+                        out.fill(2.);
+                        if let Some(failure) = error {
+                            return Err(failure);
+                        }
+                        return Ok([99.; 10]);
+                    }
+                    out[..4].copy_from_slice(&[1., 0., 0.5, 0.]);
+                    Ok([0.25; 10])
+                },
+                3,
+            );
+            assert_eq!(schedule, [1., 0.25, 0.5]);
+            assert!(record.feasible() && !record.converged());
+            assert_eq!(record.output, [1., 0., 0.5, 0., 0., 0., 0., 0.]);
+            assert_eq!(record.diagnostics[7..15], [0.25; 8]);
+            assert_eq!(
+                record.diagnostics[16..],
+                [1., 1., 3., 0.25, 0., 0.25, 0., code as f64]
+            );
+        }
+        let mut record = AutoSolution::empty(&s);
+        record.continue_with(
+            1.,
+            |_, _, out| {
+                out.fill(f64::NAN);
+                Err(STALLED)
+            },
+            3,
+        );
+        assert_eq!(record.status, Status::Unresolved);
+        assert_eq!(record.diagnostics[23], 7.);
+        assert_eq!(record.output, [0.; 8]);
+        let mut record = AutoSolution::empty(&s);
+        let mut schedule = vec![];
+        record.continue_with(
+            1.,
+            |mu, _, out| {
+                schedule.push(mu);
+                if mu == 0.25 {
+                    return Err(REPLAY);
+                }
+                out[0] = 1.;
+                Ok([0.001; 10])
+            },
+            3,
+        );
+        assert_eq!(schedule, [1., 0.25, 0.5, 0.125]);
+        assert!(record.converged());
+        assert_eq!(record.diagnostics[17..19], [3., 4.]);
     }
 }

@@ -593,7 +593,22 @@ fn auto_profiles() {
             let a = spec(&g, d, &stops, model, 1.)
                 .solve_auto(Inputs::new(&p, true))
                 .unwrap();
-            eprintln!("{model:?} n={n} d={d} {:?}", a.diagnostics);
+            eprintln!(
+                "{model:?} n={n} d={d} stops={stops:?} T={} kappa={}",
+                a.duration(),
+                a.diagnostics[12]
+            );
+            if d == 2 {
+                let k7 = match (n, stops.is_empty(), model == Model::A) {
+                    (13, _, true) => 1.2879763449120054,
+                    (13, _, false) => 1.2692392334490716,
+                    (_, true, true) => 1.435322460667265,
+                    (_, true, false) => 1.3963236311567813,
+                    (_, false, true) => 2.0127772773235653,
+                    (_, false, false) => 1.873433292674901,
+                };
+                close(a.duration() / k7, 1., 0.005);
+            }
             assert!(a.feasible() && a.diagnostics[21] > 0.);
             assert!(a.output.iter().chain(&a.diagnostics).all(|x| x.is_finite()));
             assert!(a.converged());
@@ -608,15 +623,27 @@ fn auto_line_scaling() {
     let g = grid(49, 1.);
     for model in MODELS {
         let s = spec(&g, 1, &[], model, 1.);
-        for limits in LIMITS {
+        let k7 = if model == Model::A {
+            [
+                2.2404388065838554,
+                2.0705202331495176,
+                2.5113119205161376,
+                4.2983722729474385,
+            ]
+        } else {
+            [
+                1.4534806166320593,
+                2.02084880179434,
+                2.510901568158746,
+                4.292338046417713,
+            ]
+        };
+        for (limits, reference) in LIMITS.into_iter().zip(k7) {
             let mut p = data(&g, 1, [0.; 2]);
             p[..3].copy_from_slice(&limits);
             let base = s.solve_auto(Inputs::new(&p, true)).unwrap();
-            eprintln!(
-                "{model:?} {limits:?} {} {:?}",
-                base.duration(),
-                base.diagnostics
-            );
+            eprintln!("{model:?} {limits:?} T={}", base.duration());
+            close(base.duration() / reference, 1., 0.005);
             assert!(base.converged());
             for (unit, h) in [(0.01, 1.), (100., 1.), (1., 0.01), (1., 100.)] {
                 let mut q = p.clone();
@@ -634,6 +661,47 @@ fn auto_line_scaling() {
                 );
                 close(base.duration(), b.duration() / h, 1e-8);
                 close(base.mu_final(), b.mu_final() / h, 1e-15);
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_lane_isolation() {
+    let g = grid(3, 1.);
+    let p = data(&g, 1, [0.; 2]);
+    let mut slow = p.clone();
+    slow[0] = 0.25;
+    let mut missing = p.clone();
+    missing[5..8].fill(0.);
+    let mut invalid = p.clone();
+    invalid[0] = f64::NAN;
+    for model in MODELS {
+        let s = spec(&g, 1, &[], model, 0.01);
+        let paths = [&p, &missing, &slow, &invalid].map(|p| Inputs::new(p, true));
+        let baseline = paths[..3]
+            .iter()
+            .map(|&p| s.solve_auto(p).unwrap())
+            .collect::<Vec<_>>();
+        assert!(baseline[0].duration() < baseline[2].duration());
+        assert_ne!(baseline[0].mu_final(), baseline[2].mu_final());
+        assert_eq!(baseline[1].status, Status::InsufficientAccuracy);
+        for b in [1, 32, 256] {
+            let inputs = paths.into_iter().cycle().take(b).collect::<Vec<_>>();
+            let lanes = s.prepare_auto_batch(&inputs).unwrap();
+            assert_eq!(lanes.len(), b);
+            for (i, lane) in lanes.iter().enumerate() {
+                if i % 4 == 3 {
+                    assert_eq!(lane.status, Status::InvalidInput)
+                } else {
+                    assert_eq!(lane.output, baseline[i % 4].output);
+                    assert_eq!(lane.diagnostics, baseline[i % 4].diagnostics);
+                }
+                if !lane.feasible() {
+                    assert_eq!(lane.output, [0.; 8]);
+                    assert_eq!(lane.diagnostics[23], 7.);
+                    assert!(lane.diagnostics.iter().all(|v| v.is_finite()));
+                }
             }
         }
     }
