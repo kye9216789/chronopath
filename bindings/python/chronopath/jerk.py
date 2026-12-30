@@ -3,6 +3,7 @@ from functools import lru_cache
 from typing import NamedTuple
 from enum import Enum
 from numbers import Real
+from importlib.util import find_spec
 import numpy as np
 from . import _native
 from .paths import PiecewisePolynomial
@@ -684,6 +685,7 @@ def retime_jerk(
         )
     g = Geometry(path, constraint, gridpoints, boundary)
     spec = Spec(gridpoints, g.d, stops, model, mu, fraction, backend, c2=g.c2)
-    return PathBatch(
-        spec, [g], "torch" if backend == "cuda" else "numpy", backward
-    ).results[0]
+    framework = "numpy"
+    if backend == "cuda":
+        framework = "jax" if spec.auto and find_spec("torch") is None else "torch"
+    return PathBatch(spec, [g], framework, backward).results[0]
