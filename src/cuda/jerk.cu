@@ -5,10 +5,20 @@ constexpr double eps = 0x1p-52;
 #define INF __longlong_as_double(0x7ff0000000000000LL)
 enum Stage { Cap, Exact, Frozen, Restore };
 enum Status { Ok, Invalid, Infeasible, Unresolved, Accuracy };
+enum Kind { Fixed, Box, Lower, Free };
 struct Layout {
     int batch, n, d, model;
     double mu, beta, fraction, tolerance;
-    D int P() const { return 3 * d * (n + 1) + 2; }
+    unsigned flags, padding;
+    D Kind kind(int i) const { return Kind((flags >> (i ? 2 : 0)) & 3); }
+    D int width(int i) const { return kind(i) == Box ? 2 : kind(i) != Free; }
+    D bool node() const { return flags & 16; }
+    D int velocity(int i, int j) const { return node() ? i * d + j : j; }
+    D int acc(int j) const { return (node() ? n : 1) * d + j; }
+    D int jerk(int j) const { return acc(j) + d; }
+    D int boundary(int i) const { return jerk(d) + (i ? width(0) : 0); }
+    D int jets() const { return boundary(n - 1) + width(n - 1); }
+    D int P() const { return jets() + 3 * n * d; }
     D int Y() const { return 2 * n + 1 + (n - 2) * d; }
     D int state() const { return 7 * n + P() + 1; }
     D int scratch() const { return 14 * n + 2 * P(); }
@@ -93,11 +103,18 @@ struct Path : Layout {
     D Path(Layout cfg, const double *state)
         : Layout(cfg), p(state), s(p + P()), fixed(s + n), x(fixed + n) {}
     D bool end(int i) const { return i == 0 || i == n - 1; }
-    D int boundary(int i) const { return 3 * d + (i != 0); }
-    D double v(int i) const { return end(i) ? p[boundary(i)] : sqrt(x[i]); }
+    D bool pin(int i) const { return end(i) && fixed[i]; }
+    D bool center(int i) const { return !end(i) && !fixed[i]; }
+    D bool both_pinned() const { return fixed[0] && fixed[n - 1]; }
+    D bool boxed(int i) const { return end(i) && !fixed[i] && kind(i) == Box; }
+    D double lo_speed(int i) const {
+        return end(i) && (kind(i) == Box || kind(i) == Lower) ? p[boundary(i)] : 0;
+    }
+    D double hi_speed(int i) const { return boxed(i) ? p[boundary(i) + 1] : INF; }
+    D double v(int i) const { return pin(i) ? p[boundary(i)] : sqrt(x[i]); }
     D double h(int i) const { return 2 * (s[i + 1] - s[i]); }
     D double u(int i) const { return (x[i + 1] - x[i]) / h(i); }
-    D int q(int i, int j) const { return 3 * d + 2 + i * d + j; }
+    D int q(int i, int j) const { return jets() + i * d + j; }
     D Vec jet(int i, int j) const {
         int k = q(i, j);
         return {p[k], p[k + n * d], p[k + 2 * n * d]};
@@ -105,7 +122,7 @@ struct Path : Layout {
     D CapInfo cap(int i) const {
         CapInfo a{};
         for (int j = 0; j < d; j++) {
-            double t = fabs(p[q(i, j)]) / p[j];
+            double t = fabs(p[q(i, j)]) / p[velocity(i, j)];
             if (t > a.alpha)
                 a = {t, j, false};
             else if (t == a.alpha)
@@ -252,24 +269,29 @@ struct Work : Path {
                 bool own = i == r;
                 double t = x[i];
                 if (own) {
-                    if (!fixed[i])
-                        row.slack(i, true, t, {1, 0, 0}, 1);
+                    if (!fixed[i]) {
+                        double lo = sq(lo_speed(i)), hi = sq(hi_speed(i));
+                        double size = boxed(i) ? hi - lo : fmax(lo, 1.);
+                        row.slack(i, true, t - lo, {1, 0, 0}, size);
+                        if (boxed(i))
+                            row.slack(i, true, hi - t, {-1, 0, 0}, size);
+                    }
                     for (int j = 0; j < d; j++) {
                         double a = sq(p[q(i, j)]);
-                        row.slack(i, true, sq(p[j]) - a * t, {-a, 0, 0}, sq(p[j]));
+                        row.slack(i, true, sq(p[velocity(i, j)]) - a * t, {-a, 0, 0}, sq(p[velocity(i, j)]));
                     }
                 }
                 if (i < n - 1 && i <= r) {
                     for (int k = i; k <= i + 1; k++)
                         for (int j = 0; j < d; j++) {
                             Vec z = jet(k, j);
-                            double a = z.a * u(i) + z.b * x[k], b = z.a / h(i), limit = p[d + j];
+                            double a = z.a * u(i) + z.b * x[k], b = z.a / h(i), limit = p[acc(j)];
                             Vec c{-b + (k == i ? z.b : 0), b + (k == i ? 0 : z.b), 0};
                             for (int sign = -1; sign <= 1; sign += 2)
                                 row.slack(i, own, limit + sign * a, c * sign, limit);
                         }
                 }
-                if (fixed[i])
+                if (!center(i))
                     continue;
                 Stencil st = stencil(i);
                 Vec basis = st.basis(x + i);
@@ -279,12 +301,14 @@ struct Work : Path {
                                                            : 0;
                 for (int j = 0; j < d; j++) {
                     Vec z = jet(i, j), l = st.coeff(z);
-                    double a = z.dot(basis), limit = p[2 * d + j];
+                    double a = z.dot(basis), limit = p[jerk(j)];
                     if (stage == Exact && !bound) {
                         row.slack(i - 1, own, sq(limit) - t * a * a,
                                   E * (-a * a) + l * (-2 * t * a), sq(limit), a, t, l);
                     } else {
-                        double b = limit * alpha * (3 - t * alpha * alpha) * .5;
+                        double b = stage == Restore && !both_pinned()
+                                       ? limit / sqrt(t)
+                                       : limit * alpha * (3 - t * alpha * alpha) * .5;
                         for (int sign = -1; sign <= 1; sign += 2)
                             row.slack(i - 1, own, b + sign * a,
                                       E * (-.5 * limit * (alpha * alpha * alpha)) + l * sign,
@@ -510,57 +534,90 @@ struct Work : Path {
                         double al = a + b - da, ah = a + b + da, bl = -a + c - db, bh = -a + c + db;
                         double lo = lower(al * (al < 0 ? trial[src] : step[src])),
                                hi = upper(ah * (ah > 0 ? trial[src] : step[src]));
-                        if (isfinite(lo) && !intersect(dst, bl, upper(p[d + j] - lo)))
+                        if (isfinite(lo) && !intersect(dst, bl, upper(p[acc(j)] - lo)))
                             return false;
-                        if (isfinite(hi) && !intersect(dst, -bh, upper(p[d + j] + hi)))
+                        if (isfinite(hi) && !intersect(dst, -bh, upper(p[acc(j)] + hi)))
                             return false;
                     }
             }
         return true;
     }
-    D int check(double *z) {
+    D __noinline__ bool ranges() {
+        bool empty = false;
+        EACH(i, n) {
+            double lo = fixed[i] ? x[i] : sq(lo_speed(i));
+            double hi = fixed[i] ? upper(x[i]) : upper(sq(hi_speed(i)));
+            if (!fixed[i])
+                for (int j = 0; j < d; j++) {
+                    double qabs = fabs(p[q(i, j)]);
+                    if (qabs > 0)
+                        hi = fmin(hi, upper(sq(p[velocity(i, j)] / qabs)));
+                }
+            step[i] = fmax(0., lower(lo));
+            trial[i] = hi;
+            empty |= step[i] > hi;
+        }
+        __syncwarp();
+        int ok = threadIdx.x ? 0 : intervals();
+        __syncwarp();
+        return root(ok) && !any(empty);
+    }
+    D bool square_ok(double a) const { return isfinite(a * a) && (!a || a * a > 0); }
+    D __noinline__ int check(double *z, bool automatic) {
         bool bad = false, adjacent = false, equal = false, infeasible = false, overflow = false,
              missing = false, tie = false;
-        EACH(i, P()) bad |= !isfinite(p[i]) || (i < 3 * d && p[i] <= 0);
-        EACH(i, n) {
-            bad |= !isfinite(s[i]) || (i && s[i] <= s[i - 1]) || (fixed[i] != 0 && fixed[i] != 1);
-            adjacent |= i && fixed[i] && fixed[i - 1];
+        EACH(i, P()) {
+            bad |= !isfinite(p[i]) || (i < boundary(0) && p[i] <= 0);
+            overflow |= i < boundary(0) && !square_ok(p[i]);
         }
-        if (any(bad) || s[0] != 0 || s[n - 1] != 1 || !fixed[0] || !fixed[n - 1])
+        EACH(i, n) {
+            bad |= !isfinite(s[i]) || (i && s[i] <= s[i - 1]);
+            adjacent |= i && fixed[i] && fixed[i - 1];
+            if (end(i) && (kind(i) == Box || kind(i) == Lower))
+                bad |= lo_speed(i) < 0 || hi_speed(i) < lo_speed(i);
+        }
+        if (any(bad) || s[0] != 0 || s[n - 1] != 1)
             return Invalid;
         if (any(adjacent))
             return Unresolved;
+        if (any(overflow))
+            return Accuracy;
         EACH(i, n) {
-            double speed = end(i) ? p[boundary(i)] : 0, limit = INF;
+            double speed = pin(i) ? p[boundary(i)] : 0;
             z[i] = sq(speed);
-            overflow |= !isfinite(z[i]);
+            overflow |= !square_ok(speed);
             infeasible |= speed < 0;
-            for (int j = 0; j < d; j++) {
-                double a = fabs(p[q(i, j)]);
-                if (a > 0)
-                    limit = fmin(limit, upper(sq(p[j] / a)));
-                infeasible |= a * speed > p[j];
-                equal |= a * speed == p[j];
-            }
-            step[i] = fixed[i] ? fmax(0., lower(z[i])) : 0;
-            trial[i] = fixed[i] ? upper(z[i]) : limit;
-            if (model == 0 && !fixed[i]) {
+            if (pin(i))
+                for (int j = 0; j < d; j++) {
+                    double value = fabs(p[q(i, j)]) * speed;
+                    infeasible |= value > p[velocity(i, j)];
+                    equal |= value == p[velocity(i, j)];
+                }
+            if (model == 0 && center(i)) {
                 auto a = cap(i);
-                missing |= a.alpha == 0;
+                missing |= !isfinite(a.alpha) || a.alpha == 0;
                 tie |= a.tie;
             }
         }
+        if (any(overflow))
+            return Accuracy;
         if (any(infeasible))
             return Infeasible;
         if (any(equal))
             return Unresolved;
+        EACH(i, n) if (end(i) && !fixed[i]) {
+            double lo = lo_speed(i), hi = hi_speed(i);
+            overflow |= !square_ok(lo) || (boxed(i) && (!square_ok(hi) ||
+                        nextafter(lo, INF) >= hi || nextafter(sq(lo), INF) >= sq(hi)));
+        }
         if (any(overflow))
             return Accuracy;
         __syncwarp();
-        int ok = threadIdx.x ? 0 : intervals();
-        __syncwarp();
-        if (!root(ok))
+        if (!ranges())
             return Infeasible;
+        if (automatic && !model && !both_pinned()) {
+            EACH(i, n) missing |= !fixed[i] && !isfinite(trial[i]);
+        }
         if (any(missing))
             return Accuracy;
         if (any(tie) && !threadIdx.x)
@@ -584,10 +641,31 @@ struct Work : Path {
         return changed && !any(bad);
     }
     D double terms() const {
-        return count + d * (n + 4 * (n - 1) + (model ? 1 : 2) * count);
+        int centers = count - !fixed[0] - !fixed[n - 1];
+        return count + boxed(0) + boxed(n - 1) + d * (n + 4 * (n - 1) + (model ? 1 : 2) * centers);
     }
     D __noinline__ bool reference() {
-        EACH(i, n) trial[i] = fixed[i] ? 0 : 4 * (s[i] - s[(int)temp[i]]) * (s[(int)scale[i]] - s[i]);
+        EACH(i, n) {
+            if (fixed[i]) {
+                trial[i] = 0;
+                continue;
+            }
+            if (end(i)) {
+                int k = i, direction = i == 0 ? 1 : -1;
+                while (!fixed[k] && k != n - 1 - i)
+                    k += direction;
+                trial[i] = fixed[k] ? sq(s[k] - s[i]) : 1;
+                continue;
+            }
+            int l = (int)temp[i], r = (int)scale[i];
+            if (fixed[l] && fixed[r])
+                trial[i] = 4 * (s[i] - s[l]) * (s[r] - s[i]);
+            else if (fixed[l] || fixed[r]) {
+                double a = fabs(s[i] - s[fixed[l] ? l : r]);
+                trial[i] = a * (2 * (s[r] - s[l]) - a);
+            } else
+                trial[i] = 1;
+        }
         __syncwarp();
         double tau = 0;
         bool bad = false;
@@ -598,17 +676,23 @@ struct Work : Path {
                 for (int k = i; k <= i + 1; k++)
                     for (int j = 0; j < d; j++) {
                         Vec q = jet(k, j);
-                        double t = sqrt(fabs(q.a * a + q.b * trial[k]) / p[d + j]);
+                        double t = sqrt(fabs(q.a * a + q.b * trial[k]) / p[acc(j)]);
                         bad |= !isfinite(t);
                         tau = fmax(tau, t);
                     }
             }
             if (!fixed[i]) {
                 double alpha = cap(i).alpha;
+                bad |= !isfinite(alpha * sqrt(w));
                 tau = fmax(tau, alpha * sqrt(w));
+                if (end(i)) {
+                    if (boxed(i))
+                        tau = fmax(tau, sqrt(w) / hi_speed(i));
+                    continue;
+                }
                 Vec basis = stencil(i).basis(trial + i);
                 for (int j = 0; j < d; j++) {
-                    double l = fabs(basis.dot(jet(i, j))), limit = p[2 * d + j];
+                    double l = fabs(basis.dot(jet(i, j))), limit = p[jerk(j)];
                     double t = model ? cbrt(sqrt(w) * l / limit) : sqrt(l / (limit * alpha));
                     bad |= !isfinite(t);
                     tau = fmax(tau, t);
@@ -643,7 +727,7 @@ struct Work : Path {
         if (!threadIdx.x) {
             int left = 0;
             for (int right = 1; right < n; right++)
-                if (fixed[right]) {
+                if (!center(right)) {
                     for (int i = left + 1; i < right; i++) {
                         temp[i] = left;
                         scale[i] = right;
@@ -652,13 +736,25 @@ struct Work : Path {
                 }
         }
         __syncwarp();
+        EACH(i, n) if (end(i) && !fixed[i]) {
+            double lo = step[i], hi = trial[i], other = z[n - 1 - i];
+            step[i] = lo < other && other < hi && other > sq(lo_speed(i)) && other < sq(hi_speed(i))
+                          ? other
+                          : isfinite(hi) ? lo + .5 * (hi - lo) : lo + fmax(lo, 1.);
+        }
+        __syncwarp();
         if (automatic && !reference())
             return Accuracy;
         if (automatic && !threadIdx.x)
             diag[18] = 1;
-        double bump = beta;
+        double bump = beta, shrink = 1;
         for (int attempt = 0; attempt <= 64; attempt++) {
-            EACH(i, n) if (!fixed[i]) {
+            EACH(i, n) if (end(i) && !fixed[i]) {
+                double lo = sq(lo_speed(i));
+                z[i] = lo + (step[i] - lo) * shrink;
+            }
+            __syncwarp();
+            EACH(i, n) if (center(i)) {
                 int l = (int)temp[i], r = (int)scale[i];
                 double a = s[i] - s[l], b = s[r] - s[i];
                 z[i] = (b * z[l] + a * z[r]) / (a + b) + bump * a * b;
@@ -668,6 +764,7 @@ struct Work : Path {
                 copy(anchor, z);
             if (assemble(z, target).valid)
                 return Ok;
+            shrink *= .25;
             bump = attempt == 63 ? 0 : bump * .25;
         }
         copy(z, anchor);
@@ -794,7 +891,7 @@ struct Work : Path {
         return Unresolved;
     }
     D __noinline__ int initialize(double *z, bool automatic) {
-        int status = check(z);
+        int status = check(z, automatic);
         if (status)
             return status;
         Stage target = model ? Exact : Cap;
@@ -865,6 +962,13 @@ struct Work : Path {
                 x = trial;
             EACH(i, n) {
                 bad |= (!fixed[i] && x[i] <= 0) || (end(i) && v(i) > 0 && x[i] == 0);
+                if (end(i) && !fixed[i]) {
+                    double lo = lo_speed(i), hi = hi_speed(i), speed = v(i);
+                    bad |= !(sq(lo) < x[i] && x[i] < sq(hi) && lo < speed && speed < hi);
+                    margin = fmin(margin, (speed - lo) / speed);
+                    if (boxed(i))
+                        margin = fmin(margin, (hi - speed) / hi);
+                }
                 if (i < n - 1) {
                     bad |= !(dt(i) > 0 && isfinite(dt(i)));
                     if (pass)
@@ -874,16 +978,16 @@ struct Work : Path {
                 for (int j = 0; j < d; j++) {
                     Vec z = jet(i, j);
                     if (physical)
-                        margin = fmin(margin, 1 - fabs(z.a * v(i)) / p[j]);
-                    bad |= !(fabs(z.a * v(i)) < p[j] && sq(p[j]) - sq(z.a) * x[i] > 0);
+                        margin = fmin(margin, 1 - fabs(z.a * v(i)) / p[velocity(i, j)]);
+                    bad |= !(fabs(z.a * v(i)) < p[velocity(i, j)] && sq(p[velocity(i, j)]) - sq(z.a) * x[i] > 0);
                     for (int a = max(0, i - 1); a <= min(i, n - 2); a++) {
                         if (physical)
-                            margin = fmin(margin, 1 - fabs(z.a * u(a) + z.b * x[i]) / p[d + j]);
-                        bad |= !(fabs(z.a * u(a) + z.b * x[i]) < p[d + j] &&
-                                 fabs(z.a * out[n + 1 + a] + z.b * x[i]) < p[d + j]);
+                            margin = fmin(margin, 1 - fabs(z.a * u(a) + z.b * x[i]) / p[acc(j)]);
+                        bad |= !(fabs(z.a * u(a) + z.b * x[i]) < p[acc(j)] &&
+                                 fabs(z.a * out[n + 1 + a] + z.b * x[i]) < p[acc(j)]);
                     }
                     if (i && i < n - 1) {
-                        double b = z.dot(stencil(i).basis(x + i)), limit = p[2 * d + j];
+                        double b = z.dot(stencil(i).basis(x + i)), limit = p[jerk(j)];
                         int idx = 2 * n + (i - 1) * d + j;
                         if (pass) {
                             Stencil st = stencil(i);
@@ -925,17 +1029,23 @@ struct Work : Path {
         if (status)
             return 2;
         status = Accuracy;
-        double slope = 0, extra = 0;
-        EACH(i, n) if (!fixed[i]) {
-            slope -= rhs[i] * step[i];
-            if (!model) {
-                double upper = sq(1 / cap(i).alpha);
-                extra += isfinite(upper) ? fmax(-rhs[i] * x[i], -rhs[i] * (x[i] - upper)) : INF;
-            }
-        }
+        double slope = 0;
+        EACH(i, n) if (!fixed[i]) slope -= rhs[i] * step[i];
         if (!centered(sum(slope)))
             return 2;
-        double gap = mu * terms() + sum(extra);
+        __syncwarp();
+        if (!model && !both_pinned() && !ranges())
+            return 3;
+        double gap = mu * terms();
+        if (!model && !threadIdx.x)
+            for (int i = 0; i < n; i++) {
+                if (fixed[i])
+                    continue;
+                double hi = both_pinned() ? sq(1 / cap(i).alpha) : trial[i];
+                gap += isfinite(hi) ? fmax(-rhs[i] * (x[i] - sq(lo_speed(i))),
+                                           -rhs[i] * (x[i] - hi)) : INF;
+            }
+        gap = root(gap);
         __syncwarp();
         double raw = condition(false), scaled = condition(true);
         if (!isfinite(raw) || !isfinite(scaled) || raw > 1e11 || scaled > 1e11)
@@ -1031,8 +1141,20 @@ extern "C" __global__ void jerk_forward(Layout c, Forward f, int mode) {
     }
     EACH(i, width) diag[i] = 0;
     __syncwarp();
+    bool bad = false;
+    EACH(i, n) {
+        int mask = f.fixed[i];
+        bad |= mask != 0 && mask != 1;
+        if (i == 0 || i == n - 1) {
+            bad |= mask != 1;
+            int k = c.boundary(i);
+            state[c.P() + n + i] = c.kind(i) == Fixed ||
+                                    (c.kind(i) == Box && state[k] == state[k + 1]);
+        }
+    }
+    __syncwarp();
     Work w(c, state, f.scratch + b * c.scratch(), shared, diag);
-    int status = automatic ? w.run_auto(z, out) : w.run(z);
+    int status = any(bad) ? Invalid : automatic ? w.run_auto(z, out) : w.run(z);
     if (!automatic && !status && !w.replay(out))
         status = Accuracy;
     __syncwarp();
@@ -1085,7 +1207,7 @@ struct Products : Work {
     D __noinline__ Mixed mixed(int i, int j, Vec w, double alpha) {
         Mixed m;
         Vec z = jet(i, j);
-        double t = x[i], V = p[j], A = p[d + j], J = p[2 * d + j];
+        double t = x[i], V = p[velocity(i, j)], A = p[acc(j)], J = p[jerk(j)];
         if (!fixed[i]) {
             double slack = sq(V) - sq(z.a) * t, c = -sq(z.a) * w.b;
             m.limits.a = mu / slack * (c * (2 * V / slack));
@@ -1100,13 +1222,13 @@ struct Products : Work {
                 m.jet.a += sign * (ds * u(k) - first * dw);
                 m.jet.b += sign * (ds * t - first * w.b);
                 for (int l = k; l <= k + 1; l++)
-                    if (end(l))
+                    if (pin(l))
                         m.boundary(l, n,
                                    ds * sign * ((l == k ? -z.a : z.a) / h(k) + (l == i ? z.b : 0)) *
                                        2 * v(l));
             }
         }
-        if (fixed[i])
+        if (!center(i))
             return m;
         Stencil st = stencil(i);
         Vec basis = st.basis(x + i), dw = st.basis(w.a, w.b, w.c);
@@ -1132,9 +1254,9 @@ struct Products : Work {
         }
         m.jet = m.jet + basis * da + dw * db;
         Vec l = st.coeff(z);
-        if (i == 1)
+        if (i == 1 && fixed[0])
             m.left += da * l.a * 2 * v(0);
-        if (i == n - 2)
+        if (i == n - 2 && fixed[n - 1])
             m.right += da * l.c * 2 * v(n - 1);
         return m;
     }
@@ -1142,36 +1264,50 @@ struct Products : Work {
         double w = v(i) + v(i + 1);
         return h(i) / (v(k) * w * w * w);
     }
+    D double pin_seed(int i) const {
+        int k = boundary(i);
+        return kind(i) == Box ? .5 * seed[k] + .5 * seed[k + 1] : seed[k];
+    }
+    D double bound_mixed(int i, int k) const {
+        double slack = fabs(x[i] - sq(p[k]));
+        return -mu / slack * (2 * p[k] / slack);
+    }
     D __noinline__ double tangent_rhs(int r) {
         Sum b;
-        for (int k = r - 1; k <= r; k++) {
+        if (end(r))
+            for (int k = boundary(r); k < boundary(r) + width(r); k++)
+                b.add(bound_mixed(r, k) * seed[k]);
+        for (int k = max(0, r - 1); k <= min(r, n - 2); k++) {
             int l = 2 * k + 1 - r;
-            if (end(l))
-                b.add(time_mixed(k, r) * seed[boundary(l)]);
+            if (pin(l))
+                b.add(time_mixed(k, r) * pin_seed(l));
         }
-        for (int i = r - 1; i <= r + 1; i++) {
+        for (int i = max(0, r - 1); i <= min(n - 1, r + 1); i++) {
             Vec w{double(r == i - 1), double(r == i), double(r == i + 1)};
             auto capinfo = cap(i);
             int win = capinfo.winner, qw = q(i, win);
             double alpha = capinfo.alpha;
-            double dalpha = model || fixed[i]
+            int vw = velocity(i, win);
+            double dalpha = model || !center(i)
                                 ? 0
-                                : (copysign(1., p[qw]) * seed[qw] - alpha * seed[win]) / p[win];
+                                : (copysign(1., p[qw]) * seed[qw] - alpha * seed[vw]) / p[vw];
             for (int j = 0; j < d; j++) {
                 Mixed m = mixed(i, j, w, alpha);
                 for (int a = 0; a < 3; a++) {
                     b.add(m.jet[a] * seed[q(i, j) + a * n * d]);
-                    b.add(m.limits[a] * seed[j + a * d]);
+                    b.add(m.limits[a] * seed[a ? acc(j) + (a - 1) * d : velocity(i, j)]);
                 }
                 b.add(m.alpha * dalpha);
-                b.add(m.left * seed[3 * d]);
-                b.add(m.right * seed[3 * d + 1]);
+                if (fixed[0])
+                    b.add(m.left * pin_seed(0));
+                if (fixed[n - 1])
+                    b.add(m.right * pin_seed(n - 1));
             }
         }
         return -b.v;
     }
-    D double dx(int i) { return end(i) ? 2 * v(i) * seed[boundary(i)] : step[i]; }
-    D double dv(int i) { return end(i) ? seed[boundary(i)] : fixed[i] ? 0 : step[i] / (2 * v(i)); }
+    D double dx(int i) { return pin(i) ? 2 * v(i) * pin_seed(i) : step[i]; }
+    D double dv(int i) { return pin(i) ? pin_seed(i) : fixed[i] ? 0 : step[i] / (2 * v(i)); }
     D __noinline__ void tangent() {
         Sum total, sample;
         EACH(i, n) {
@@ -1203,7 +1339,7 @@ struct Products : Work {
         }
     }
     D __noinline__ double output_pull(int r) {
-        double a = end(r) ? 2 * v(r) : 1, b = end(r) ? 1 : .5 / v(r), sigma = seed[Y() - 1];
+        double a = pin(r) ? 2 * v(r) : 1, b = pin(r) ? 1 : .5 / v(r), sigma = seed[Y() - 1];
         Sum g;
         g.add(a * seed[1 + r]);
         if (r == segment_index)
@@ -1226,43 +1362,64 @@ struct Products : Work {
             }
         return g.v;
     }
+    D __noinline__ void endpoint_pull(int i, double mixed_value) {
+        int k = boundary(i);
+        if (pin(i)) {
+            int neighbor = i ? n - 2 : 1;
+            double g = mixed_value + output_pull(i) - step[neighbor] * time_mixed(i ? n - 2 : 0, neighbor);
+            reduced[k] = kind(i) == Box ? .5 * g : g;
+            if (kind(i) == Box)
+                reduced[k + 1] = .5 * g;
+        } else {
+            for (int a = 0; a < width(i); a++)
+                reduced[k + a] = -step[i] * bound_mixed(i, k + a);
+        }
+    }
     D __noinline__ void adjoint() {
         Sum left, right;
         EACH(i, n) {
             Vec w{i ? step[i - 1] : 0, step[i], i + 1 < n ? step[i + 1] : 0};
             auto info = cap(i);
             Sum alpha;
-            Vec basis = fixed[i] ? Vec{} : stencil(i).basis(x + i);
+            Vec basis = !center(i) ? Vec{} : stencil(i).basis(x + i);
             for (int j = 0; j < d; j++) {
                 Mixed m = mixed(i, j, w, info.alpha);
-                double direct = fixed[i] ? 0 : v(i) * seed[2 * n + (i - 1) * d + j];
+                double direct = !center(i) ? 0 : v(i) * seed[2 * n + (i - 1) * d + j];
                 for (int k = 0; k < 3; k++) {
                     int idx = q(i, j) + k * n * d;
                     reduced[idx] = direct * basis[k] - m.jet[k];
-                    aux[idx] = -m.limits[k];
+                    if (!k && node())
+                        reduced[velocity(i, j)] = -m.limits.a;
+                    else
+                        aux[idx] = -m.limits[k];
                 }
                 alpha.add(m.alpha);
                 left.add(-m.left);
                 right.add(-m.right);
             }
-            if (!model && !fixed[i]) {
+            if (!model && center(i)) {
                 int win = info.winner, idx = q(i, win);
-                reduced[idx] -= alpha.v * copysign(1., p[idx]) / p[win];
-                aux[idx] += alpha.v * info.alpha / p[win];
+                int vw = velocity(i, win);
+                reduced[idx] -= alpha.v * copysign(1., p[idx]) / p[vw];
+                double correction = alpha.v * info.alpha / p[vw];
+                if (node())
+                    reduced[vw] += correction;
+                else
+                    aux[idx] += correction;
             }
         }
         double l = sum(left.v), r = sum(right.v);
         if (!threadIdx.x) {
-            reduced[3 * d] = l + output_pull(0) - step[1] * time_mixed(0, 1);
-            reduced[3 * d + 1] = r + output_pull(n - 1) - step[n - 2] * time_mixed(n - 2, n - 2);
+            endpoint_pull(0, l);
+            endpoint_pull(n - 1, r);
         }
         __syncwarp();
-        for (int j = 0; j < 3 * d; j++) {
+        for (int j = node() ? d : 0; j < 3 * d; j++) {
             Sum g;
             EACH(i, n) g.add(aux[q(i, j % d) + j / d * n * d]);
             double a = sum(g.v);
             if (!threadIdx.x)
-                reduced[j] = a;
+                reduced[j < d ? j : acc(j - d)] = a;
         }
     }
     D int run_product(bool reverse, double &res) {
