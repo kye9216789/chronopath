@@ -171,6 +171,7 @@ class _Solve(torch.autograd.Function):
 
 
 def apply(spec, params):
+    spec._guard_auto_options()
     if spec.auto:
         guard(params)
     if params.device.type != spec.backend or params.dtype not in (

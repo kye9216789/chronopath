@@ -4,6 +4,7 @@ from typing import NamedTuple
 from enum import Enum
 from numbers import Real
 from importlib.util import find_spec
+import sys
 import numpy as np
 from . import _native
 from .paths import PiecewisePolynomial
@@ -24,18 +25,29 @@ def _backward(mu, backward):
     return True if backward is None else backward
 
 
+def _framework(value):
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and isinstance(value, torch_mod.Tensor):
+        return "torch"
+    if any(
+        c.__module__.split(".")[0] in ("jax", "jaxlib") for c in type(value).__mro__
+    ):
+        return "jax"
+    return None
+
+
 def _guard(value, *, static=False):
     if isinstance(value, (tuple, list)):
         items = (_guard(a, static=static) for a in value)
         if isinstance(value, tuple) and hasattr(value, "_fields"):
             return type(value)(*items)
         return type(value)(items)
-    module = type(value).__module__.split(".")[0]
-    if module == "torch":
+    framework = _framework(value)
+    if framework == "torch":
         from ._jerk_torch import guard
 
         guard(value, static=static)
-    elif module in ("jax", "jaxlib"):
+    elif framework == "jax":
         if static:
             from jax.core import Tracer
 
@@ -185,10 +197,10 @@ def solve(spec, params):
         or spec.c2 is not True
     ):
         raise ValueError("expected nonempty packed parameters and declared C2 geometry")
-    module = type(params).__module__.split(".")[0]
-    if module == "torch":
+    framework = _framework(params)
+    if framework == "torch":
         from ._jerk_torch import apply
-    elif module in ("jax", "jaxlib"):
+    elif framework == "jax":
         from ._jerk_jax import apply
     elif isinstance(params, np.ndarray) and spec.backend == "cpu":
         apply = _numpy
@@ -556,6 +568,7 @@ _AUTO_FIELDS = (
 
 class PathBatch:
     def __init__(self, spec, geometries, framework="numpy", backward=None):
+        spec._guard_auto_options()
         backward = _backward(spec.mu, backward)
         self.spec = spec
         if not geometries or any(

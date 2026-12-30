@@ -398,17 +398,44 @@ if "torch" in FRAMEWORKS:
 
     @pytest.mark.parametrize("option", ["fraction", "beta"])
     @pytest.mark.parametrize("mode", ["reverse", "forward"])
-    def test_torch_reused_auto_spec(option, mode):
+    @pytest.mark.parametrize("subclass", [False, True])
+    @pytest.mark.parametrize("framework", FRAMEWORKS)
+    def test_torch_reused_auto_spec(option, mode, subclass, framework):
         import torch
         from torch.autograd import forward_ad
 
         spec, row = packed(line(), "A")
-        params = torch.tensor(row, device=DEVICE)
-        value = params.new_tensor(getattr(spec, option))
-        z = torch.nn.Parameter(value.clone(), requires_grad=False)
+        option_device = DEVICE if framework == "torch" else "cpu"
+        value = torch.tensor(
+            getattr(spec, option), device=option_device, dtype=torch.float64
+        )
+
+        class Weight(torch.nn.Parameter):
+            pass
+
+        parameter = Weight if subclass else torch.nn.Parameter
+        z = parameter(value.clone(), requires_grad=False)
         spec = replace(spec, backend=DEVICE, **{option: z})
         z.fill_(0.4)
         assert getattr(spec, option) is z
+        assert float(getattr(spec, option)) == 0.4
+        geom = jerk.Geometry(
+            PolynomialPath([0.0, 1.0]),
+            jerk.JerkConstraint(2.0, 3.0, 20.0),
+            spec.gridpoints,
+            (0.0,) * 4,
+        )
+        if framework == "jax":
+            import jax.numpy as jnp
+            from chronopath import _jerk_jax as backend
+
+            params = jnp.asarray(row)
+        else:
+            from chronopath import _jerk_torch as backend
+
+            params = torch.tensor(row, device=DEVICE)
+        batch = jerk.PathBatch(spec, [geom], framework=framework)
+        assert batch.results[0].feasible
         assert jerk.solve(spec, params).feasible
 
         with forward_ad.dual_level():
@@ -420,6 +447,29 @@ if "torch" in FRAMEWORKS:
                 _ = spec.settings
             with pytest.raises(ValueError, match="positive fixed mu"):
                 jerk.solve(spec, params)
+
+            with pytest.raises(ValueError, match="positive fixed mu"):
+                jerk.PathBatch(spec, [geom], framework=framework)
+            with pytest.raises(ValueError, match="positive fixed mu"):
+                backend.apply(spec, params)
+            if framework == "jax":
+                with pytest.raises(ValueError, match="positive fixed mu"):
+                    backend.Products(spec, row[None])
+
+    def test_torch_fixed_mu_derivatives():
+        import torch
+        from torch.autograd import forward_ad
+
+        spec, row = packed(line(), "A")
+        spec = replace(spec, backend=DEVICE, mu=0.01)
+        params = torch.tensor(row, device=DEVICE, requires_grad=True)
+        duration = jerk.solve(spec, params).duration
+        (grad,) = torch.autograd.grad(duration, params)
+        with forward_ad.dual_level():
+            dual = forward_ad.make_dual(params, torch.ones_like(params))
+            tangent = forward_ad.unpack_dual(jerk.solve(spec, dual).duration).tangent
+        assert grad.isfinite().all() and grad.any()
+        torch.testing.assert_close(tangent, grad.sum())
 
     def test_torch_vmap_guards():
         import torch

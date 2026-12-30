@@ -178,6 +178,7 @@ ad.primitive_transposes[_product] = _transpose
 
 
 def apply(spec, params):
+    spec._guard_auto_options()
     if spec.auto and (not jax.config.x64_enabled or params.dtype != jnp.float64):
         raise ValueError(_FP64 + " and JAX_ENABLE_X64=1")
     if not jax.config.x64_enabled or params.dtype not in (jnp.float32, jnp.float64):
@@ -208,6 +209,7 @@ def _transform(spec, mode, p, w):
 
 class Products:
     def __init__(self, spec, params):
+        spec._guard_auto_options()
         self.spec = spec
         self.params = jax.device_put(
             params, jax.devices("gpu" if spec.backend == "cuda" else "cpu")[0]
