@@ -7,7 +7,7 @@ import jax.numpy as jnp
 from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 from . import _native
-from .jerk import _FP64, _NO_AD
+from .jerk import _FP64, _NO_AD, _fp64
 
 
 @jax.custom_jvp
@@ -41,6 +41,8 @@ def _width(spec):
 
 
 def _call(seed, *state, spec, mode):
+    if spec.flags:
+        _fp64(seed)
     if spec.auto and mode != 4:
         raise ValueError(_NO_AD)
     leading = seed.shape[:-1]
@@ -59,7 +61,7 @@ def _call(seed, *state, spec, mode):
             *spec.config,
         ]
     else:
-        settings = [operation, spec.n, *spec.settings]
+        settings = [-2, 2, spec.flags, operation, spec.n, *spec.settings]
     product = mode in (1, 2)
     if not cuda and spec.model != "D":
         settings.extend((*spec.gridpoints, *spec.stops))
@@ -102,6 +104,8 @@ _product = core.Primitive("chronopath_jerk_product")
 
 
 def _abstract(seed, *args, spec, mode):
+    if spec.flags:
+        _fp64(seed)
     shape = seed.shape[:-1]
     y = seed.update(shape=shape + (spec.p if mode == 2 else spec.y,))
     if mode in (1, 2):
@@ -191,6 +195,8 @@ ad.primitive_transposes[_product] = _transpose
 
 def apply(spec, params):
     spec._guard_auto_options()
+    if spec.flags:
+        _fp64(params)
     if spec.auto and (not jax.config.x64_enabled or params.dtype != jnp.float64):
         raise ValueError(_FP64 + " and JAX_ENABLE_X64=1")
     if not jax.config.x64_enabled or params.dtype not in (jnp.float32, jnp.float64):
@@ -235,6 +241,8 @@ class Products:
     def product(self, mode, seed):
         if self.spec.auto:
             raise ValueError(_NO_AD)
+        if self.spec.flags:
+            _fp64(seed)
         if self.spec.model == "D" and mode == "jvp":
             seed = np.pad(seed, ((0, 0), (0, self.spec.dynamic_breaks)))
         out = np.asarray(

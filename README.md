@@ -593,7 +593,7 @@ when perturbing the inputs.
 
 For tuning-free sampled control, pass `mu="auto"` to `cp.retime_jerk` or
 `cp.jerk.Spec` with model `"A"`, `"B"` or `"C->B"`. Packed arrays and
-tensor inputs require float64 (enable JAX x64). Host geometry is widened
+tensor inputs require float64 (enable JAX x64). Legacy host geometry is widened
 to float64. Auto selects a positive barrier per path and rejects AD and
 `backward=True`. For training, choose a positive fixed `mu` (default 0.01).
 
@@ -614,16 +614,44 @@ return `Unresolved`. Stops are sorted interior node indices. At a knot the
 third derivative uses the right piece. The sample is the joint position at
 `fraction * duration` (default 0.37), including the moving-time derivative.
 
+Each sampled speed accepts a scalar, `"free"`, a finite `(lo, hi)` pair or
+`(lo, None)` for a lower bound. A static positive infinity also means no upper
+bound. Use float64 for these extensions and for node velocity limits. A tied
+pair pins the speed and splits its gradient equally. Model D requires fixed
+speeds and constant limits.
+
+```python
+import numpy as np
+import chronopath as cp
+from chronopath.paths import PolynomialPath
+
+grid = np.linspace(0., 1., 25)
+velocity = (1.6 - 0.6 * np.exp(-((grid - 0.5) / 0.12)**2))[:, None]
+limits = cp.JerkConstraint(velocity, 3., 20., velocity_layout="node")
+result = cp.retime_jerk(PolynomialPath([0., 1.]), limits, gridpoints=grid,
+                        boundary=((0.3, 0.8), 0, "free", 0))
+assert result.feasible and 0.3**2 < result.x[0] < 0.8**2
+```
+
+The default `velocity_layout="auto"` prefers constant limits if both
+`(..., d)` and `(..., n, d)` broadcast to the path batch. Select `"node"`
+for a shared grid when the batch size equals the node count. Host paths
+also accept a symmetric `JointVelocityConstraintVarying` as the first limit.
+
 Host JVP inputs follow the original velocity, acceleration and jerk limit
-shapes, then the four boundary slots and, for a `DynamicNurbsPath`, flattened
+shapes, then start payload, zero acceleration slot, end payload, zero
+acceleration slot and, for a `DynamicNurbsPath`, flattened
 control points with fixed weights. Outputs follow duration, squared speeds
 `x`, segment accelerations `u`, interior joint jerks `j` and sample, in row-major
 order. VJP reverses these layouts. Check `diagnostics["reason"]` on failure.
 Sensitivities can be unavailable at a tied cap or with poor conditioning.
 
 For resident arrays use `cp.jerk.solve(spec, params)`. Leading axes batch
-independent paths. The last axis packs three length-d limit vectors, two
-endpoint speeds and three flattened (n, d) arrays of path derivatives of
+independent paths. Use `spec.pack(limits, start, end, (Q, R, S))` with matching
+`endpoint_kinds` and `velocity_layout` on the spec. Each of `fixed`, `box`,
+`lower` and `free` packs 1, 2, 1 and 0 speeds respectively. The last axis
+packs velocity limits, length-d acceleration and jerk vectors, both endpoint
+payloads and three flattened (n, d) arrays of path derivatives of
 orders 1 through 3. Supplying jets asserts C² regularity. The last packed
 output is the scalar path coordinate `sigma`. Evaluate the path there or
 pass a tensor-backed path to `retime_jerk` for automatic sample gradients.

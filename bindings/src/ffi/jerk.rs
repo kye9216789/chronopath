@@ -1,6 +1,6 @@
 use super::*;
 use crate::jerk::{diagnostics, options, prepare, prepare_auto};
-use chronopath::jerk::{AUTO_DIAGNOSTICS, Batch, Spec};
+use chronopath::jerk::{AUTO_DIAGNOSTICS, Batch, Layout as Bounds, Packing, Spec};
 
 pub(crate) unsafe extern "C" fn handler(frame: *const Frame) -> Ptr {
     unsafe { handle(frame, false, Target::Jerk) }
@@ -18,14 +18,13 @@ struct Layout {
     d: usize,
     options: chronopath::jerk::Options,
     ty: i32,
+    packing: Packing,
 }
 impl Layout {
     fn shapes(&self, cuda: bool) -> (Vec<(i32, usize, usize)>, usize) {
-        let Self {
-            mode, b, n, d, ty, ..
-        } = *self;
-        let p = 3 * d * (n + 1) + 2;
-        let y = 2 * n + 1 + (n - 2) * d;
+        let Self { mode, b, n, ty, .. } = *self;
+        let p = self.packing.param_len();
+        let y = self.packing.output_len();
         let state = if cuda { p + 7 * n + 1 } else { p };
         let mut slots = vec![(ty, b, if mode == 2 { y } else { p })];
         if matches!(mode, 0 | 4) {
@@ -85,6 +84,13 @@ pub(super) fn execute(f: &FramePrefix, cuda: bool) -> Result<Ptr, String> {
     if !cuda && attr.first() == Some(&-1.) {
         return continuous(f, attr);
     }
+    let (version, flags, attr) = match attr {
+        [-2., 2., flags, rest @ ..] if flags.fract() == 0. && (0. ..=31.).contains(flags) => {
+            (2, *flags as u32, rest)
+        }
+        [-2., ..] => return Err("invalid sampled jerk version or flags".into()),
+        _ => (1, 0, attr),
+    };
     let &[mode, n, d, model, mu, fraction, beta, ref extra @ ..] = attr else {
         return Err("invalid jerk config".into());
     };
@@ -106,7 +112,7 @@ pub(super) fn execute(f: &FramePrefix, cuda: bool) -> Result<Ptr, String> {
         || !(3..=1 << 24).contains(&n)
         || !(1..=1 << 24).contains(&d)
         || !matches!(mode, 0..=2 | 4)
-        || ((!cuda || mode == 4) && seed.dtype != F64)
+        || ((!cuda || mode == 4 || flags != 0) && seed.dtype != F64)
     {
         return Err("invalid jerk dimensions".into());
     }
@@ -118,6 +124,9 @@ pub(super) fn execute(f: &FramePrefix, cuda: bool) -> Result<Ptr, String> {
         d,
         options: options(model as usize, mu, fraction, beta)?,
         ty: seed.dtype,
+        packing: Bounds::from_flags(flags)
+            .and_then(|l| l.packing(n, d))
+            .map_err(|e| format!("{e:?}"))?,
     };
     let (shapes, args) = layout.shapes(cuda);
     if f.args.len != args as i64 || f.rets.len != (shapes.len() - args) as i64 {
@@ -146,7 +155,14 @@ pub(super) fn execute(f: &FramePrefix, cuda: bool) -> Result<Ptr, String> {
         return Err("missing jerk grid".into());
     }
     let stops = extra[n..].iter().map(|&v| v as usize).collect::<Vec<_>>();
-    let spec = Spec::new(&extra[..n], d, &stops, layout.options).map_err(|e| format!("{e:?}"))?;
+    let spec = Spec::with_layout(
+        &extra[..n],
+        layout.d,
+        &stops,
+        layout.options,
+        layout.packing.layout(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
     let params = f.slice(
         a[usize::from(matches!(mode, 1 | 2))] as *const f64,
         b * spec.param_len(),
@@ -172,11 +188,8 @@ pub(super) fn execute(f: &FramePrefix, cuda: bool) -> Result<Ptr, String> {
         }
         return Ok(null_mut());
     }
-    let key = attr[1..]
-        .iter()
-        .chain(params)
-        .map(|x| x.to_bits())
-        .collect::<Vec<_>>();
+    let mut key = vec![version, flags as u64, b as u64, stops.len() as u64];
+    key.extend(attr[1..].iter().chain(params).map(|x| x.to_bits()));
     let hit = if mode != 0 {
         BATCHES
             .lock()
@@ -242,7 +255,8 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 fn launch(l: &Layout, a: &[usize], stream: Ptr, ordinal: i32) -> Result<(), String> {
     use chronopath::cuda::{JerkCuda, JerkForward, JerkLayout, JerkMode, JerkProduct};
     let err = |e| format!("CUDA jerk: {e:?}");
-    let layout = JerkLayout::new(l.b, l.n, l.d, l.options).map_err(err)?;
+    let layout =
+        JerkLayout::with_layout(l.b, l.n, l.d, l.options, l.packing.layout()).map_err(err)?;
     let engine = unsafe { JerkCuda::for_stream(l.ty == F32, stream, ordinal) }.map_err(err)?;
     unsafe {
         if matches!(l.mode, 0 | 4) {
@@ -320,18 +334,20 @@ fn device(f: &FramePrefix, l: &Layout, a: &[usize]) -> Result<Ptr, String> {
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-#[pyfunction]
+#[pyfunction(signature = (dims, settings, fp32, tensors, flags=0))]
 pub fn jerk_cuda_launch(
     py: Python<'_>,
     dims: (usize, usize, usize),
     settings: (usize, usize, f64, f64, f64),
     fp32: bool,
     tensors: Vec<Bound<'_, PyAny>>,
+    flags: u32,
 ) -> PyResult<()> {
     let (mode, b, n) = dims;
     let (d, model, mu, fraction, beta) = settings;
     let options = options(model, mu, fraction, beta).map_err(PyValueError::new_err)?;
-    chronopath::cuda::JerkLayout::new(b, n, d, options)
+    let bounds = Bounds::from_flags(flags).map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+    chronopath::cuda::JerkLayout::with_layout(b, n, d, options, bounds)
         .map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
     let layout = Layout {
         mode,
@@ -339,10 +355,16 @@ pub fn jerk_cuda_launch(
         n,
         d,
         options,
+        packing: bounds
+            .packing(n, d)
+            .map_err(|e| PyValueError::new_err(format!("{e:?}")))?,
         ty: if fp32 { F32 } else { F64 },
     };
     let (shapes, _) = layout.shapes(true);
-    if !matches!(mode, 0..=2 | 4) || (mode == 4 && fp32) || tensors.len() != shapes.len() {
+    if !matches!(mode, 0..=2 | 4)
+        || ((mode == 4 || flags != 0) && fp32)
+        || tensors.len() != shapes.len()
+    {
         return Err(PyValueError::new_err("invalid jerk launch"));
     }
     let torch = py.import("torch")?;
@@ -350,7 +372,8 @@ pub fn jerk_cuda_launch(
     let cuda = torch.getattr("cuda")?;
     let ordinal = cuda.call_method0("current_device")?.extract::<i32>()?;
     let mut ptrs = Vec::new();
-    for (t, &(kind, rows, cols)) in tensors.iter().zip(&shapes) {
+    for (i, (t, &(kind, rows, cols))) in tensors.iter().zip(&shapes).enumerate() {
+        let vector = matches!(mode, 0 | 4) && matches!(i, 1 | 2);
         let dtype = match kind {
             F32 => "float32",
             F64 => "float64",
@@ -364,7 +387,8 @@ pub fn jerk_cuda_launch(
             || !ty.call_method1("is_contiguous", (t,))?.is_truthy()?
             || ty.call_method1("is_neg", (t,))?.is_truthy()?
             || ty.call_method1("is_conj", (t,))?.is_truthy()?
-            || ty.call_method1("numel", (t,))?.extract::<usize>()? != rows * cols
+            || t.getattr("shape")?.extract::<Vec<usize>>()?
+                != if vector { vec![cols] } else { vec![rows, cols] }
         {
             return Err(PyValueError::new_err(
                 "expected contiguous CUDA tensor with matching device, dtype and size",
