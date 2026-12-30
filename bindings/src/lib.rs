@@ -800,7 +800,7 @@ mod _native {
     #[pymodule_export]
     use super::ffi::jerk::jerk_cuda_launch;
     #[pymodule_export]
-    use super::jerk::{PreparedJerk, jerk_counts, jerk_prepare};
+    use super::jerk::{PreparedJerk, jerk_counts, jerk_prepare, jerk_prepare_auto};
     #[pyfunction]
     fn jerk_ffi_handler(py: Python<'_>, cuda: bool) -> PyResult<Bound<'_, PyAny>> {
         let handler = if cuda {

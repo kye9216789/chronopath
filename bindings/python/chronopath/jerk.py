@@ -2,10 +2,40 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import NamedTuple
 from enum import Enum
+from numbers import Real
 import numpy as np
 from . import _native
 from .paths import PiecewisePolynomial
 from .nurbs import DynamicNurbsPath
+
+
+_NO_AD = 'mu="auto" is inference only. Choose a positive fixed mu for derivatives.'
+_FP64 = 'mu="auto" requires float64 inputs'
+
+
+def _backward(mu, backward):
+    if isinstance(mu, str) and mu == "auto":
+        if backward:
+            raise ValueError(_NO_AD)
+        return False
+    if isinstance(mu, bool) or not isinstance(mu, Real) or not 0 < mu < np.inf:
+        raise ValueError('expected positive finite mu or "auto"')
+    return True if backward is None else backward
+
+
+def _guard(value):
+    if isinstance(value, (tuple, list)):
+        return type(value)(_guard(a) for a in value)
+    module = type(value).__module__.split(".")[0]
+    if module == "torch":
+        from ._jerk_torch import guard
+
+        guard(value)
+    elif module in ("jax", "jaxlib"):
+        from ._jerk_jax import guard
+
+        return guard(value)
+    return value
 
 
 class Status(str, Enum):
@@ -26,12 +56,7 @@ class JerkConstraint:
 @lru_cache(maxsize=64)
 def _validated_grid(data):
     grid = np.frombuffer(data, dtype=float)
-    if (
-        grid.size < 3
-        or grid[0] != 0
-        or grid[-1] != 1
-        or not np.all(np.diff(grid) > 0)
-    ):
+    if grid.size < 3 or grid[0] != 0 or grid[-1] != 1 or not np.all(np.diff(grid) > 0):
         raise ValueError("expected strictly increasing grid from 0 to 1")
     return tuple(grid.tolist())
 
@@ -42,13 +67,14 @@ class Spec:
     d: int
     stops: tuple = ()
     model: str = "A"
-    mu: float = 0.01
+    mu: float | str = 0.01
     fraction: float = 0.37
     backend: str = "cpu"
     beta: float = 0.05
     c2: bool = True
 
     def __post_init__(self):
+        _backward(self.mu, None)
         grid = np.asarray(self.gridpoints, float)
         if grid.ndim != 1:
             raise ValueError("expected strictly increasing grid from 0 to 1")
@@ -70,7 +96,6 @@ class Spec:
             or self.d < 1
             or self.model not in ("A", "B", "C->B")
             or not 0 <= self.fraction <= 1
-            or not 0 < self.mu < np.inf
             or not 0 < self.beta < np.inf
         ):
             raise ValueError("invalid jerk settings")
@@ -80,11 +105,23 @@ class Spec:
             raise ValueError("unsupported jerk backend")
 
     @property
+    def auto(self):
+        return self.mu == "auto"
+
+    @property
+    def mode(self):
+        return 4 if self.auto else 0
+
+    @property
+    def diagnostics_width(self):
+        return 24 if self.auto else 16
+
+    @property
     def settings(self):
         return (
             self.d,
             ("A", "B", "C->B").index(self.model),
-            self.mu,
+            0.01 if self.auto else self.mu,
             self.fraction,
             self.beta,
         )
@@ -153,6 +190,8 @@ def solve(spec, params):
 
 
 def _numpy(spec, params):
+    if spec.auto and params.dtype != np.float64:
+        raise ValueError(_FP64)
     if params.dtype not in (np.float32, np.float64):
         raise TypeError("expected floating-point jerk parameters")
     shape = params.shape[:-1]
@@ -160,13 +199,14 @@ def _numpy(spec, params):
     return (
         batch.y.astype(params.dtype).reshape(*shape, spec.y),
         batch.status.reshape(shape),
-        batch.diag.reshape(*shape, 16),
+        batch.diag.reshape(*shape, spec.diagnostics_width),
     )
 
 
 class _CPU:
     def __init__(self, spec, params, acc=(0.0, 0.0)):
-        self.native = _native.jerk_prepare(
+        prepare = _native.jerk_prepare_auto if spec.auto else _native.jerk_prepare
+        self.native = prepare(
             spec.gridpoints,
             spec.stops,
             spec.settings,
@@ -346,9 +386,11 @@ def _tensor_path(
         raw.u,
         raw.j,
         xp.where(valid[..., None], sample, 0.0),
-        raw.diagnostics,
+        xp.where(supported[..., None], raw.diagnostics, 0.0)
+        if spec.auto
+        else raw.diagnostics,
     )
-    if not backward:
+    if not backward and not spec.auto:
         return TensorPathResult(*(_stop_gradient(xp, a) for a in result))
     return result
 
@@ -487,8 +529,16 @@ class Sensitivities:
 _FIELDS = "iterations warm_iterations anchors inexact_anchors restoration_iterations shifts backtracks residual scaled_residual linear_residual min_slack min_pivot condition scaled_condition objective withheld".split()
 
 
+_AUTO_FIELDS = (
+    _FIELDS
+    + "mu_final continuation_steps attempts gap_ratio last_rel_dt min_physical_margin converged stop_code".split()
+)
+
+
 class PathBatch:
-    def __init__(self, spec, geometries, framework="numpy", backward=True):
+    def __init__(self, spec, geometries, framework="numpy", backward=None):
+        backward = _backward(spec.mu, backward)
+        self.spec = spec
         if not geometries or any(
             g.d != spec.d or g.c2 != spec.c2 or g.acc != geometries[0].acc
             for g in geometries
@@ -507,6 +557,8 @@ class PathBatch:
                 from ._jerk_jax import Products
             else:
                 raise ValueError("unsupported framework")
+            if spec.auto and (not spec.c2 or any(geometries[0].acc)):
+                params.fill(0)
             batch = Products(spec, params)
         self.batch = batch
         self.results = []
@@ -517,7 +569,7 @@ class PathBatch:
             status = list(Status)[code]
             reason = batch.info[i][1] if hasattr(batch, "info") else status.value
             info = dict(
-                zip(_FIELDS, diag, strict=True),
+                zip(_AUTO_FIELDS if spec.auto else _FIELDS, diag, strict=True),
                 reason=reason,
                 model=spec.model,
                 mu=spec.mu,
@@ -526,6 +578,8 @@ class PathBatch:
                 info["sensitivity_error"] = batch.info[i][3]
             if not g.c2 or any(g.acc):
                 status = Status.Unresolved
+                if spec.auto:
+                    info.update(dict.fromkeys(_AUTO_FIELDS, 0.0))
                 info["reason"] = (
                     "path is not C2" if not g.c2 else "endpoint acceleration"
                 )
@@ -540,13 +594,15 @@ class PathBatch:
                     y[n + 1 : 2 * n].copy(),
                     y[2 * n : -1].reshape(n - 2, g.d).copy(),
                     g.at(y[-1])[0],
-                    Sensitivities(batch, i, g) if backward and not diag[-1] else None,
+                    Sensitivities(batch, i, g) if backward and not diag[15] else None,
                 )
             else:
                 result = JerkResult(status, info)
             self.results.append(result)
 
     def reduce(self, weights):
+        if self.spec.auto:
+            raise ValueError(_NO_AD)
         g = self.geometry[0]
         if any(
             a.width != g.width
@@ -580,12 +636,27 @@ def retime_jerk(
     mu=0.01,
     fraction=0.37,
     backend="cpu",
-    backward=True,
+    backward=None,
 ):
     from .paths import _namespace
 
+    backward = _backward(mu, backward)
     if not isinstance(path, (PiecewisePolynomial, DynamicNurbsPath)):
         raise TypeError("expected PiecewisePolynomial or DynamicNurbsPath")
+    if mu == "auto":
+        if isinstance(path, PiecewisePolynomial):
+            path = PiecewisePolynomial(_guard(path.x), _guard(path.c), axis=path.axis)
+        else:
+            path = DynamicNurbsPath(
+                _guard(path.knots),
+                path.degree,
+                _guard(path.ctrlpts),
+                _guard(path.weights),
+            )
+        constraint = JerkConstraint(
+            *_guard((constraint.v_lim, constraint.a_lim, constraint.j_lim))
+        )
+        boundary = _guard(boundary)
     if (
         _namespace(path.c if isinstance(path, PiecewisePolynomial) else path.ctrlpts)
         is not np

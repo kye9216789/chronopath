@@ -1,4 +1,4 @@
-use chronopath::jerk::{Batch, Inputs, Model, Options, Spec};
+use chronopath::jerk::{AUTO_DIAGNOSTICS, AutoSolution, Batch, Inputs, Model, Options, Spec};
 use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::PyByteArray};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -31,16 +31,27 @@ pub(crate) fn options(
 }
 
 pub(crate) fn prepare(spec: &Spec, p: &[f64], c2: bool, acc: [f64; 2]) -> Result<Batch, String> {
-    let lanes = p
-        .chunks_exact(spec.param_len())
+    spec.prepare_batch(&inputs(spec, p, c2, acc))
+        .map_err(|e| format!("{e:?}"))
+}
+pub(crate) fn prepare_auto(
+    spec: &Spec,
+    p: &[f64],
+    c2: bool,
+    acc: [f64; 2],
+) -> Result<Vec<AutoSolution>, String> {
+    spec.prepare_auto_batch(&inputs(spec, p, c2, acc))
+        .map_err(|e| format!("{e:?}"))
+}
+fn inputs<'a>(spec: &Spec, p: &'a [f64], c2: bool, acc: [f64; 2]) -> Vec<Inputs<'a>> {
+    CPU.fetch_add(1, Relaxed);
+    p.chunks_exact(spec.param_len())
         .map(|params| Inputs {
             params,
             c2,
             accelerations: acc,
         })
-        .collect::<Vec<_>>();
-    CPU.fetch_add(1, Relaxed);
-    spec.prepare_batch(&lanes).map_err(|e| format!("{e:?}"))
+        .collect()
 }
 pub(crate) fn diagnostics(lane: &chronopath::jerk::Prepared) -> [f64; 16] {
     let d = &lane.result().diagnostics;
@@ -136,6 +147,29 @@ impl PreparedJerk {
     }
 }
 
+fn parse(
+    py: Python<'_>,
+    grid: Vec<f64>,
+    stops: Vec<usize>,
+    settings: (usize, usize, f64, f64, f64),
+    params: PyBuffer<f64>,
+) -> PyResult<(Spec, Vec<f64>)> {
+    let (d, model, mu, fraction, beta) = settings;
+    let spec = Spec::new(
+        &grid,
+        d,
+        &stops,
+        options(model, mu, fraction, beta).map_err(PyValueError::new_err)?,
+    )
+    .map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+    let p = spec.param_len();
+    if !matches!(params.shape(),[b,w] if *b>0 && *w==p) || !params.is_c_contiguous() {
+        return Err(PyValueError::new_err(
+            "expected contiguous packed jerk matrix",
+        ));
+    }
+    Ok((spec, params.to_vec(py)?))
+}
 #[pyfunction]
 pub fn jerk_prepare(
     py: Python<'_>,
@@ -146,23 +180,76 @@ pub fn jerk_prepare(
     c2: bool,
     acc: [f64; 2],
 ) -> PyResult<PreparedJerk> {
-    let (d, model, mu, fraction, beta) = settings;
-    let spec = Spec::new(
-        &grid,
-        d,
-        &stops,
-        options(model, mu, fraction, beta).map_err(PyValueError::new_err)?,
-    )
-    .map_err(|e| PyValueError::new_err(format!("{e:?}")))?;
+    let (spec, data) = parse(py, grid, stops, settings, params)?;
     let (p, y) = (spec.param_len(), spec.output_len());
-    if !matches!(params.shape(),[b,w] if *b>0 && *w==p) || !params.is_c_contiguous() {
-        return Err(PyValueError::new_err(
-            "expected contiguous packed jerk matrix",
-        ));
-    }
-    let data = params.to_vec(py)?;
     let batch = py
         .detach(|| prepare(&spec, &data, c2, acc))
         .map_err(PyValueError::new_err)?;
     Ok(PreparedJerk { batch, p, y })
+}
+
+#[pyclass(frozen)]
+pub struct ControlJerk {
+    lanes: Vec<AutoSolution>,
+    width: usize,
+}
+type AutoInfo = (
+    String,
+    String,
+    [f64; AUTO_DIAGNOSTICS],
+    Option<&'static str>,
+);
+#[pymethods]
+impl ControlJerk {
+    fn result<'a>(&self, py: Python<'a>) -> PyResult<(Bytes<'a>, Vec<AutoInfo>)> {
+        let mut out = vec![0.; self.width * self.lanes.len()];
+        let info = self
+            .lanes
+            .iter()
+            .zip(out.chunks_exact_mut(self.width))
+            .map(|(r, row)| {
+                if r.feasible() {
+                    row.copy_from_slice(&r.output)
+                }
+                (
+                    format!("{:?}", r.status),
+                    r.reason.to_string(),
+                    r.diagnostics,
+                    None,
+                )
+            })
+            .collect();
+        Ok((bytes(py, &out)?, info))
+    }
+    fn jvp(&self, _seed: &Bound<'_, PyAny>) -> PyResult<()> {
+        Err(no_products())
+    }
+    fn vjp(&self, _seed: &Bound<'_, PyAny>) -> PyResult<()> {
+        Err(no_products())
+    }
+    fn batch_reduce(&self, _seed: &Bound<'_, PyAny>) -> PyResult<()> {
+        Err(no_products())
+    }
+}
+fn no_products() -> PyErr {
+    PyValueError::new_err("auto is inference only; choose a positive fixed mu for derivatives")
+}
+#[pyfunction]
+pub fn jerk_prepare_auto(
+    py: Python<'_>,
+    grid: Vec<f64>,
+    stops: Vec<usize>,
+    settings: (usize, usize, f64, f64, f64),
+    params: PyBuffer<f64>,
+    c2: bool,
+    acc: [f64; 2],
+) -> PyResult<ControlJerk> {
+    let (spec, data) = parse(py, grid, stops, settings, params)?;
+    let lanes = py
+        .detach(|| prepare_auto(&spec, &data, c2, acc))
+        .map_err(PyValueError::new_err)?;
+    Ok(ControlJerk {
+        lanes,
+        width: spec.output_len(),
+    })
 }

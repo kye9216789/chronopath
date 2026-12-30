@@ -6,6 +6,19 @@ import jax.numpy as jnp
 from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 from . import _native
+from .jerk import _FP64, _NO_AD
+
+
+@jax.custom_jvp
+def guard(value):
+    if not jax.config.x64_enabled or value.dtype != jnp.float64:
+        raise ValueError(_FP64 + " and JAX_ENABLE_X64=1")
+    return value
+
+
+@guard.defjvp
+def _reject_ad(primals, tangents):
+    raise ValueError(_NO_AD)
 
 
 def _target(backend):
@@ -27,6 +40,8 @@ def _width(spec):
 
 
 def _call(seed, *state, spec, mode):
+    if spec.auto and mode != 4:
+        raise ValueError(_NO_AD)
     leading = seed.shape[:-1]
     b = prod(leading)
     cuda = spec.backend == "cuda"
@@ -49,7 +64,9 @@ def _call(seed, *state, spec, mode):
     outputs = [(width, ty)]
     if not product:
         outputs.append((_width(spec), jnp.float64))
-    outputs.extend(((1, jnp.int32), (1 if product else 16, jnp.float64)))
+    outputs.extend(
+        ((1, jnp.int32), (1 if product else spec.diagnostics_width, jnp.float64))
+    )
     if cuda:
         outputs.append((14 * spec.n + 2 * spec.p, jnp.float64))
     shapes = [jax.ShapeDtypeStruct((b, w), t) for w, t in outputs]
@@ -63,7 +80,7 @@ def _call(seed, *state, spec, mode):
         y.reshape(*leading, width),
         values[1].reshape(*leading, _width(spec)),
         values[2].reshape(leading),
-        values[3].reshape(*leading, 16),
+        values[3].reshape(*leading, spec.diagnostics_width),
     )
 
 
@@ -85,7 +102,7 @@ def _abstract(seed, *args, spec, mode):
         y,
         doubles(_width(spec)),
         seed.update(shape=shape, dtype=np.dtype("int32")),
-        doubles(16),
+        doubles(spec.diagnostics_width),
     )
 
 
@@ -94,7 +111,7 @@ def _lower(ctx, *args, spec, mode):
     if tuple(ctx.module_context.platforms) != (platform,):
         raise ValueError("jerk backend mismatch")
     return mlir.lower_fun(
-        partial(_call, spec=spec, mode=mode), multiple_results=mode in (0, 3)
+        partial(_call, spec=spec, mode=mode), multiple_results=mode in (0, 3, 4)
     )(ctx, *args)
 
 
@@ -111,6 +128,8 @@ def _higher(*args, **kwargs):
 
 
 def _jvp(primals, tangents, *, spec, mode):
+    if spec.auto:
+        raise ValueError(_NO_AD)
     if mode == 3:
         _higher()
     values = _forward.bind(*primals, spec=spec, mode=3)
@@ -159,6 +178,8 @@ ad.primitive_transposes[_product] = _transpose
 
 
 def apply(spec, params):
+    if spec.auto and (not jax.config.x64_enabled or params.dtype != jnp.float64):
+        raise ValueError(_FP64 + " and JAX_ENABLE_X64=1")
     if not jax.config.x64_enabled or params.dtype not in (jnp.float32, jnp.float64):
         raise ValueError("jerk requires JAX_ENABLE_X64=1 and float32 or float64 inputs")
     if spec.backend == "cuda":
@@ -166,7 +187,7 @@ def apply(spec, params):
 
         if not has_cuda():
             raise RuntimeError("jerk CUDA requires NVRTC")
-    y, _, status, diag = _forward.bind(params, spec=spec, mode=0)
+    y, _, status, diag = _forward.bind(params, spec=spec, mode=spec.mode)
     return y, status, diag
 
 
@@ -194,6 +215,8 @@ class Products:
         self.y, self.status, self.diag = map(np.asarray, _run(spec, self.params))
 
     def product(self, mode, seed):
+        if self.spec.auto:
+            raise ValueError(_NO_AD)
         out = np.asarray(
             _transform(
                 self.spec, mode, self.params, jax.device_put(seed, self.params.device)

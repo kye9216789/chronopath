@@ -1,6 +1,6 @@
 use super::*;
-use crate::jerk::{diagnostics, options, prepare};
-use chronopath::jerk::{Batch, Spec};
+use crate::jerk::{diagnostics, options, prepare, prepare_auto};
+use chronopath::jerk::{AUTO_DIAGNOSTICS, Batch, Spec};
 
 pub(crate) unsafe extern "C" fn handler(frame: *const Frame) -> Ptr {
     unsafe { handle(frame, false, true) }
@@ -28,7 +28,7 @@ impl Layout {
         let y = 2 * n + 1 + (n - 2) * d;
         let state = if cuda { p + 7 * n + 1 } else { p };
         let mut slots = vec![(ty, b, if mode == 2 { y } else { p })];
-        if mode == 0 {
+        if matches!(mode, 0 | 4) {
             if cuda {
                 slots.extend([(F64, 1, n), (I32, 1, n)])
             }
@@ -37,10 +37,21 @@ impl Layout {
         }
         let args = slots.len();
         slots.push((ty, b, if mode == 2 { p } else { y }));
-        if mode == 0 {
+        if matches!(mode, 0 | 4) {
             slots.push((F64, b, state))
         }
-        slots.extend([(I32, b, 1), (F64, b, if mode == 0 { 16 } else { 1 })]);
+        slots.extend([
+            (I32, b, 1),
+            (
+                F64,
+                b,
+                match mode {
+                    0 => 16,
+                    4 => AUTO_DIAGNOSTICS,
+                    _ => 1,
+                },
+            ),
+        ]);
         if cuda {
             slots.push((F64, b, 14 * n + 2 * p))
         }
@@ -91,8 +102,8 @@ pub(super) fn execute(f: &FramePrefix, cuda: bool) -> Result<Ptr, String> {
     if !(1..=65536).contains(&b)
         || !(3..=1 << 24).contains(&n)
         || !(1..=1 << 24).contains(&d)
-        || mode > 2
-        || (!cuda && seed.dtype != F64)
+        || !matches!(mode, 0..=2 | 4)
+        || ((!cuda || mode == 4) && seed.dtype != F64)
     {
         return Err("invalid jerk dimensions".into());
     }
@@ -134,9 +145,30 @@ pub(super) fn execute(f: &FramePrefix, cuda: bool) -> Result<Ptr, String> {
     let stops = extra[n..].iter().map(|&v| v as usize).collect::<Vec<_>>();
     let spec = Spec::new(&extra[..n], d, &stops, layout.options).map_err(|e| format!("{e:?}"))?;
     let params = f.slice(
-        a[usize::from(mode != 0)] as *const f64,
+        a[usize::from(matches!(mode, 1 | 2))] as *const f64,
         b * spec.param_len(),
     )?;
+    if mode == 4 {
+        let lanes = prepare_auto(&spec, params, true, [0.; 2])?;
+        unsafe {
+            std::ptr::write_bytes(a[2] as *mut f64, 0, params.len());
+            for (i, lane) in lanes.iter().enumerate() {
+                let y = (a[1] as *mut f64).add(i * spec.output_len());
+                if lane.feasible() {
+                    std::ptr::copy_nonoverlapping(lane.output.as_ptr(), y, spec.output_len())
+                } else {
+                    std::ptr::write_bytes(y, 0, spec.output_len())
+                }
+                (a[3] as *mut i32).add(i).write(lane.status as i32);
+                std::ptr::copy_nonoverlapping(
+                    lane.diagnostics.as_ptr(),
+                    (a[4] as *mut f64).add(i * AUTO_DIAGNOSTICS),
+                    AUTO_DIAGNOSTICS,
+                );
+            }
+        }
+        return Ok(null_mut());
+    }
     let key = attr[1..]
         .iter()
         .chain(params)
@@ -210,20 +242,22 @@ fn launch(l: &Layout, a: &[usize], stream: Ptr, ordinal: i32) -> Result<(), Stri
     let layout = JerkLayout::new(l.b, l.n, l.d, l.options).map_err(err)?;
     let engine = unsafe { JerkCuda::for_stream(l.ty == F32, stream, ordinal) }.map_err(err)?;
     unsafe {
-        if l.mode == 0 {
-            engine.forward(
-                layout,
-                JerkForward {
-                    grid: a[1] as _,
-                    fixed: a[2] as _,
-                    params: a[0] as _,
-                    output: a[3] as _,
-                    state: a[4] as _,
-                    status: a[5] as _,
-                    diagnostics: a[6] as _,
-                    scratch: a[7] as _,
-                },
-            )
+        if matches!(l.mode, 0 | 4) {
+            let buffers = JerkForward {
+                grid: a[1] as _,
+                fixed: a[2] as _,
+                params: a[0] as _,
+                output: a[3] as _,
+                state: a[4] as _,
+                status: a[5] as _,
+                diagnostics: a[6] as _,
+                scratch: a[7] as _,
+            };
+            if l.mode == 4 {
+                engine.forward_auto(layout, buffers)
+            } else {
+                engine.forward(layout, buffers)
+            }
         } else {
             engine.products(
                 layout,
@@ -305,7 +339,7 @@ pub fn jerk_cuda_launch(
         ty: if fp32 { F32 } else { F64 },
     };
     let (shapes, _) = layout.shapes(true);
-    if mode > 2 || tensors.len() != shapes.len() {
+    if !matches!(mode, 0..=2 | 4) || (mode == 4 && fp32) || tensors.len() != shapes.len() {
         return Err(PyValueError::new_err("invalid jerk launch"));
     }
     let torch = py.import("torch")?;
