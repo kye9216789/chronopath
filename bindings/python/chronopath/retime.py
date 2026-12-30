@@ -7,7 +7,7 @@ import numpy as np
 
 from . import _native, clock, trajectory
 from ._endpoints import Speed, parse_speed
-from ._margin import MarginError, tighten, validate_margin
+from ._margin import MarginError, preflight, tighten, validate_margin
 from .grid import _mesh, propose_gridpoints
 from .paths import PiecewisePolynomial, _namespace
 from .nurbs import DynamicNurbsPath
@@ -606,6 +606,11 @@ def retime(
     Endpoint path speeds are scalars, closed (lower, upper) pairs or "free".
     None as the upper bound means unbounded. The safety_margin option scales joint velocity
     and acceleration limits by 1 - safety_margin for the solve alone.
+    Linear and torque constraints reject positive margins unless their
+    margin_policy explicitly keeps them unchanged. For standalone xbound,
+    "speed_cap" multiplies the upper side by (1 - safety_margin)**2 and
+    preserves the lower side. Tensor caps require a matching FP64 path,
+    positive mu and an explicit host grid.
     Certification checks the original limits, including the last executed u.
 
     Positive mu uses the array backend of the path. Supply a fixed host
@@ -652,8 +657,10 @@ def retime(
     from .toppra.constraint.constraint import _is_conic
 
     ref = _path_reference(path, None) if mu > 0 else None
+    tensor_cap, cap_nodes = preflight(constraints, margin, ref, gridpoints)
     extended = mu > 0 and (
         margin
+        or tensor_cap
         or any(map(needs_smooth_bounds, (v_start, v_end)))
         or (_namespace(ref) is not np and any(map(_is_conic, constraints)))
     )
@@ -686,6 +693,7 @@ def retime(
             backend,
             return_data,
             margin,
+            cap_nodes,
         )
     except MarginError:
         raise
@@ -734,6 +742,7 @@ def _solve(
     backend,
     return_data,
     margin,
+    cap_nodes,
 ):
     from .toppra.parametrizer import _tracing
     from .toppra.constraint.constraint import _validate_constraints, _is_conic
@@ -743,6 +752,8 @@ def _solve(
     if margin:
         constraints = tighten(constraints, margin)
     grid = _grid(paths[0], gridpoints)
+    if cap_nodes is not None and cap_nodes != len(grid):
+        raise MarginError("expected one xbound row per gridpoint")
     for other in paths[1:]:
         _grid(other, grid)
     _validate_constraints(constraints)

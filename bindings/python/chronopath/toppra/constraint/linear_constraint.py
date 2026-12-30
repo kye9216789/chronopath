@@ -2,6 +2,7 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from ..._margin import MarginError, _pure_cap, _x_band, validate_policy
 from ...constraints import linear_rows
 from ...dynamics import torque_coefficients, torque_rows
 from ...paths import _namespace
@@ -120,7 +121,15 @@ class LinearConstraint(Constraint):
         ubound=None,
         xbound=None,
         discretization_scheme=DiscretizationType.Collocation,
+        *,
+        margin_policy="reject",
     ):
+        """With safety_margin, keep preserves all rows and speed_cap tightens
+        only the upper side of a standalone squared-speed bound. A raw
+        speed_cap callback must return six None fields followed by xbound.
+        The default rejects positive margins.
+        """
+        self.margin_policy = validate_policy(margin_policy)
         self.dof = None
         self.identical = F is not None and np.ndim(F) == 2
         self.params = a, b, c, F, g, ubound, xbound
@@ -145,7 +154,17 @@ class LinearConstraint(Constraint):
             )
 
     def blocks(self, path, grid, jets):
-        if _namespace(jets[0]) is not np:
+        xp = _namespace(jets[0])
+        margin = getattr(self, "_solve_margin", 0.0)
+        policy = getattr(self, "margin_policy", "reject")
+        if type(self) is LinearConstraint and (
+            (margin and (policy == "speed_cap" or _pure_cap(self.params)))
+            or (xp is not np and policy != "reject" and _pure_cap(self.params))
+        ):
+            params = self._raw_params(path, grid)
+            yield "node", _cap_rows(params[-1], len(grid), margin, policy, xp)
+            return
+        if xp is not np:
             raise NotImplementedError("canonical callbacks require host geometry")
         yield from _linear_blocks(
             self._raw_params(path, grid), grid, self.discretization_type
@@ -164,6 +183,50 @@ def _require_host(value):
     elif isinstance(value, np.ndarray) and value.dtype.hasobject:
         for item in value.flat:
             _require_host(item)
+
+
+def _check_host_cap(value):
+    if callable(value) or isinstance(value, (bool, np.ma.MaskedArray)):
+        raise MarginError("expected real host xbound")
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for item in value:
+            _check_host_cap(item)
+    elif isinstance(value, (np.ndarray, np.generic)):
+        if value.dtype.kind not in "iuf":
+            raise MarginError("expected real host xbound")
+    elif not isinstance(value, (float, int)):
+        raise MarginError("expected real host xbound")
+
+
+def _cap_sides(bounds, xp):
+    if xp is np:
+        _check_host_cap(bounds)
+        try:
+            sides = np.asarray(bounds, dtype=float)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise MarginError("expected real host xbound") from error
+    else:
+        if _namespace(bounds) is not xp or bounds.dtype != xp.float64:
+            raise MarginError("expected matching FP64 tensor xbound")
+        sides = bounds
+    if sides.ndim not in (1, 2) or sides.shape[-1] != 2:
+        raise MarginError("expected xbound shape (2,) or (K, 2)")
+    return sides
+
+
+def _cap_rows(bounds, n, margin, policy, xp):
+    sides = _cap_sides(bounds, xp)
+    if sides.ndim == 2 and sides.shape[0] != n:
+        raise MarginError("expected xbound shape (2,) or (K, 2)")
+    sides = xp.broadcast_to(sides, (n, 2))
+    lo, hi = sides[:, 0], sides[:, 1]
+    if xp is np and (not np.isfinite(sides).all() or (lo > hi).any()):
+        raise MarginError("expected finite ordered xbound")
+    lo, upper, valid = _x_band(lo, hi, margin, policy, xp=xp)
+    zero, one = xp.zeros_like(lo), xp.ones_like(lo)
+    rows = xp.stack((zero, one, lo, upper), -1)
+    impossible = xp.stack((zero, zero, one, one + one), -1)
+    return xp.where(valid[:, None], rows, impossible)[:, None, :]
 
 
 def _node_values(value, n, width):
@@ -462,7 +525,13 @@ class JointTorqueConstraint(SecondOrderConstraint):
         tau_lim,
         fs_coef=0.0,
         discretization_scheme=DiscretizationType.Collocation,
+        *,
+        margin_policy="reject",
     ):
+        """Use margin_policy="keep" to retain all torque limits, bias and
+        friction unchanged. The default rejects positive safety margins.
+        """
+        policy = validate_policy(margin_policy, torque=True)
         self._fp64_inputs = _fp64_inputs(tau_lim)
         self.tau_lim = _limits(tau_lim)
         self.fs_coef = np.asarray(fs_coef)
@@ -478,6 +547,7 @@ class JointTorqueConstraint(SecondOrderConstraint):
             discretization_scheme,
         )
 
+        self.margin_policy = policy
         self.identical = True
 
     def _raw_params(self, path, gridpoints):
