@@ -85,8 +85,9 @@ class Spec:
 
     def __post_init__(self):
         _backward(self.mu, None)
+        self._guard_auto_options()
         if self.auto:
-            _guard((self.fraction, self.gridpoints), static=True)
+            _guard(self.gridpoints, static=True)
         grid = np.asarray(self.gridpoints, float)
         if grid.ndim != 1:
             raise ValueError("expected strictly increasing grid from 0 to 1")
@@ -128,8 +129,13 @@ class Spec:
     def diagnostics_width(self):
         return 24 if self.auto else 16
 
+    def _guard_auto_options(self):
+        if self.auto:
+            _guard((self.fraction, self.beta), static=True)
+
     @property
     def settings(self):
+        self._guard_auto_options()
         return (
             self.d,
             ("A", "B", "C->B").index(self.model),
@@ -171,6 +177,7 @@ class TensorResult(NamedTuple):
 
 
 def solve(spec, params):
+    spec._guard_auto_options()
     if (
         params.ndim < 1
         or params.shape[-1] != spec.p

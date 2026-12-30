@@ -348,12 +348,20 @@ def leaf_cases(array):
     return leaves, run
 
 
-@pytest.mark.parametrize("api", ["spec", "host"])
-@pytest.mark.parametrize("option", ["fraction", "gridpoints"])
+@pytest.mark.parametrize(
+    "api,option",
+    [
+        ("spec", "fraction"),
+        ("spec", "beta"),
+        ("spec", "gridpoints"),
+        ("host", "fraction"),
+        ("host", "gridpoints"),
+    ],
+)
 @pytest.mark.parametrize("framework", FRAMEWORKS)
 def test_static_guards(api, option, framework):
     grid = line().s
-    value = 0.37 if option == "fraction" else grid
+    value = grid if option == "gridpoints" else 0.37
 
     def run(x):
         kwargs = dict(gridpoints=grid, mu="auto", backend=DEVICE)
@@ -387,6 +395,31 @@ def test_static_guards(api, option, framework):
 
 
 if "torch" in FRAMEWORKS:
+
+    @pytest.mark.parametrize("option", ["fraction", "beta"])
+    @pytest.mark.parametrize("mode", ["reverse", "forward"])
+    def test_torch_reused_auto_spec(option, mode):
+        import torch
+        from torch.autograd import forward_ad
+
+        spec, row = packed(line(), "A")
+        params = torch.tensor(row, device=DEVICE)
+        value = params.new_tensor(getattr(spec, option))
+        z = torch.nn.Parameter(value.clone(), requires_grad=False)
+        spec = replace(spec, backend=DEVICE, **{option: z})
+        z.fill_(0.4)
+        assert getattr(spec, option) is z
+        assert jerk.solve(spec, params).feasible
+
+        with forward_ad.dual_level():
+            if mode == "reverse":
+                z.requires_grad_()
+            else:
+                z.copy_(forward_ad.make_dual(value, torch.ones_like(value)))
+            with pytest.raises(ValueError, match="positive fixed mu"):
+                _ = spec.settings
+            with pytest.raises(ValueError, match="positive fixed mu"):
+                jerk.solve(spec, params)
 
     def test_torch_vmap_guards():
         import torch
