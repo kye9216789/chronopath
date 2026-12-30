@@ -225,6 +225,49 @@ def test_bad_fields():
     assert np.isfinite(p).all()
 
 
+def check_integer_scalars(xp, backend, q):
+    def check(fields, value, reference, valid):
+        spec, _, _ = compile_constraints(
+            GRID, xp=xp, backend=backend, check_terminal=True, mu=0.004, **fields(1.0)
+        )
+        actual = cp.pack_constraints(spec, **fields(value))
+        expected = cp.pack_constraints(spec, **fields(reference))
+        assert bool(actual.terminal) == bool(expected.terminal) == valid
+        assert xp.isfinite(actual.params).all()
+        params = actual.params
+        baseline = expected.params
+        if xp.__name__ == "torch":
+            params, baseline = params.cpu(), baseline.cpu()
+        assert np.asarray(params).tobytes() == np.asarray(baseline).tobytes()
+
+    cap = xp.stack((q[:, 0] * 0, q[:, 0] * 4), -1)
+    for fields in (
+        lambda x: dict(acceleration=(q, 0.0, -1.0, x)),
+        lambda x: dict(velocity=(q, -x, x)),
+        lambda x: dict(linear=(q, x, -x, -x, x)),
+    ):
+        check(fields, 2**64, float(2**64), True)
+        check(fields, 10**400, np.inf, False)
+    for fields in (
+        lambda x: dict(acceleration=(q, x, -1.0, 1.0)),
+        lambda x: dict(linear=(q, 0.0, x, -1.0, 1.0)),
+    ):
+        check(fields, -(2**64), -float(2**64), True)
+        check(fields, -(10**400), -np.inf, False)
+    for fields in (
+        lambda x: dict(xbound=cap, start=x),
+        lambda x: dict(xbound=cap, end=x),
+    ):
+        check(fields, 2**64, float(2**64), q.dtype == xp.float64)
+        check(fields, -(2**64), -float(2**64), False)
+        check(fields, 10**400, np.inf, False)
+        check(fields, -(10**400), -np.inf, False)
+
+
+def test_numpy_integer_scalars():
+    check_integer_scalars(np, "cpu", Q)
+
+
 def dynamic(z, xp):
     q = z[..., None, None]
     q = xp.broadcast_to(q, (*z.shape, 3, 1))
@@ -249,6 +292,12 @@ def check_products(run, z, push, grad, single):
 
 if find_spec("torch"):
     import torch
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    def test_torch_integer_scalars(dtype):
+        device = "cuda" if cp.has_cuda() and torch.cuda.is_available() else "cpu"
+        q = torch.ones((3, 1), device=device, dtype=dtype)
+        check_integer_scalars(torch, device, q)
 
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
     def test_torch(dtype):
@@ -315,6 +364,12 @@ if find_spec("torch"):
 if find_spec("jax"):
     import jax
     import jax.numpy as jnp
+
+    @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+    def test_jax_integer_scalars(dtype):
+        with jax.enable_x64():
+            backend = "cuda" if jax.default_backend() == "gpu" else "cpu"
+            check_integer_scalars(jnp, backend, jnp.ones((3, 1), dtype=dtype))
 
     @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
     def test_jax(dtype):

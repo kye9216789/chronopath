@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from math import inf, isinf
 from numbers import Real
 from typing import Any, NamedTuple
 
@@ -217,8 +218,6 @@ def _validate_arrays(ref, families, cap, speeds, backend, xp):
     def check(value, scalar=False):
         nonlocal device
         if scalar and type(value) in (int, float):
-            if not -xp.finfo(ref.dtype).max <= value <= xp.finfo(ref.dtype).max:
-                raise ValueError("expected a finite representable scalar")
             return
         if _namespace(value) is not xp or value.dtype != ref.dtype:
             raise TypeError("expected matching framework and dtype")
@@ -294,10 +293,22 @@ def _checked_fields(
         raise MarginError("xbound requires xbound_margin='keep' or 'speed_cap'")
     zero = xp.zeros_like(ref[..., 0] if ref.ndim == 1 else ref[..., 0, 0])
     valid = xp.ones_like(zero, dtype=xp.bool if xp.__name__ == "torch" else bool)
+
+    def normalize_scalar(value):
+        if type(value) is int:
+            try:
+                value = float(value)
+            except OverflowError:
+                return -inf if value < 0 else inf
+        if type(value) is float and not isinf(value):
+            if not abs(value) <= float(xp.finfo(ref.dtype).max):
+                raise ValueError("expected a representable scalar")
+        return value
+
     endpoints = []
     for speed in speeds:
         try:
-            kind, value = _endpoint(speed, zero, xp)
+            kind, value = _endpoint(normalize_scalar(speed), zero, xp)
         except RuntimeError as exc:
             raise ValueError("speed cannot broadcast to batch shape") from exc
         if kind == "fixed":
@@ -315,7 +326,7 @@ def _checked_fields(
     def fields(family, joint):
         nonlocal valid
         a = family[0]
-        values = tuple(_broadcast(v, a, xp) for v in family)
+        values = tuple(_broadcast(normalize_scalar(v), a, xp) for v in family)
         for v in values:
             valid = valid & xp.isfinite(v).all(-1).all(-1)
         *coefficients, lo, hi = map(clean, values)
@@ -410,7 +421,9 @@ def pack_constraints(
 
     Supply velocity=(q_s, lo, hi), acceleration=(q_s, q_ss, lo, hi),
     linear=(a, b, c, lo, hi) and/or xbound=(..., nodes, 2). Coefficients
-    have shape (..., nodes, rows). Always pass both outputs to resident.solve.
+    have shape (..., nodes, rows). Python integer fields use float conversion.
+    Infinities, including integer conversion overflow, invalidate the lane.
+    Always pass both outputs to resident.solve.
     """
     if not isinstance(spec, Problem):
         raise TypeError("expected a Problem")
