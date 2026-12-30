@@ -349,3 +349,120 @@ def test_subnormal_projection():
                     verify(row)
         finally:
             torch.set_flush_denormal(False)
+
+
+class Corner:
+    dof = 1
+
+    def __init__(self, start, knot, end):
+        self.path_interval = (start, end)
+        self.knot = knot
+
+    def __call__(self, s, order):
+        r = s - self.knot
+        return (abs(r), np.where(r < 0, -1.0, 1.0), np.zeros_like(s))[order][..., None]
+
+    def enclosed(self):
+        start, end = self.path_interval
+        return view(
+            lambda a, b: (np.array([[-1.0, 1.0]]), np.zeros((1, 2))),
+            [(True, False)],
+            (start, self.knot, end),
+            self,
+        )
+
+
+@pytest.mark.parametrize("origin", [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 100.0, 1024.0])
+@pytest.mark.parametrize("size", [2, 3])
+def test_moving_clock_at_corner(origin, size):
+    from chronopath import clock
+
+    grid = origin + np.arange(3) * 0.5
+    path = Corner(*grid).enclosed()
+    grid = grid[:size]
+    speeds = np.array([1.0, 0.0, 1.0])[:size]
+    curve = ta.ParametrizeConstAccel(path, grid, speeds)
+    state = clock.evaluate(grid, curve.packed, np.float64(1.0 - 2.0**-27))
+    assert state.s == grid[1] and state.w > 0
+    for row in (
+        c.JointAccelerationConstraint([2.0]),
+        c.LinearConstraint(ubound=[-2.0, 2.0]),
+    ):
+        assert verify(row, path=path, profile=curve).verdict == "sampled"
+        assert verify(row, path=path, profile=(grid, speeds**2)).verdict == "proven"
+
+
+@pytest.mark.parametrize("size", [4, 5])
+def test_isolated_clock_stop(size):
+    from chronopath import clock
+
+    grid = np.arange(size) * 0.5
+    speeds = np.array([2.0**-49, 0.0, 1.0, 0.0, 1.0])[:size]
+    path = Corner(0.0, 1.5, 2.0).enclosed()
+    curve = ta.ParametrizeConstAccel(path, grid, speeds)
+    t = curve.times[3]
+    times = np.array([np.nextafter(t, 0.0), t, np.nextafter(t, np.inf)])[: size - 2]
+    state = clock.evaluate(grid, curve.packed, times)
+    assert state.s[1] == 1.5 and state.w[1] == 0.0 and np.all(np.diff(state.s) > 0)
+    assert verify(A, path=path, profile=curve).verdict == "proven"
+
+
+def test_immutable_taylor_domain_and_order():
+    with pytest.raises(ValueError, match="order"):
+        view()(0.5, True)
+    a, b = np.array(0.0), np.array(1.0)
+    error = np.zeros((1, 2))
+    bounds = taylor_bounds(a, b, np.ones((1, 1)), error, error)
+    a[()], b[()] = 0.25, 0.75
+    np.testing.assert_array_equal(bounds(0.0, 1.0)[0], np.ones((1, 2)))
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_cancellation_witness(wrapped):
+    bias = np.array([2.0**54, -1.0, -(2.0**54)])
+    assert sum(map(Fraction, bias)) == -1
+    for rhs, expected in ((-0.5, "sampled"), (-1.0, "sampled"), (-1.5, "violated")):
+        row = c.LinearConstraint(np.zeros(3), np.zeros(3), bias, np.ones((1, 3)), [rhs])
+        if wrapped:
+            row = c.RobustLinearConstraint(row, np.zeros(3))
+        stage = verify(row, depth=0).stages[0]
+        assert stage.verdict == expected
+        assert (stage.witness is None) == (expected == "sampled")
+
+
+def test_cone_cancellation_witness():
+    class Cancel(Cone):
+        def compute_constraint_params(self, path, s):
+            a, b, c, matrix, ub, xb = super().compute_constraint_params(path, s)
+            return a - 2.0**54, b - 1.0, c + 2.0**54, matrix, ub, xb
+
+    profile = PAIR[0], np.array([1.0, 3.0])
+    assert verify(Cancel(0.0, 0.5), profile=profile, depth=0).verdict == "sampled"
+    assert verify(Cancel(0.0, 1.5), profile=profile, depth=0).verdict == "violated"
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("dtype", [np.bool_, np.float16, np.float32, np.float64])
+def test_torque_rest_precision(wrapped, dtype):
+    def inv_dyn(q, v, a):
+        return a if v.any() or a.any() else np.zeros(1, dtype)
+
+    torque = c.JointTorqueConstraint(inv_dyn, np.array([2.0]))
+    torque.continuous_bounds = lambda p, a, b: fixed(
+        (
+            np.ones(1),
+            np.zeros(1),
+            np.zeros(1),
+            np.array([[1.0], [-1.0]]),
+            np.full(2, 2.0),
+            None,
+            None,
+        )
+    )
+    row = c.RobustLinearConstraint(torque, np.zeros(3)) if wrapped else torque
+    if dtype is np.float64:
+        assert verify(row).verdict == "proven"
+    else:
+        with pytest.raises(ValueError, match="float64 inv_dyn"):
+            verify(row)
+    assert torque.inv_dyn is inv_dyn

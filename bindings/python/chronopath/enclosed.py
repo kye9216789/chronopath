@@ -95,6 +95,8 @@ class EnclosedPath(AbstractGeometricPath):
         d = self.path.dof
         if isinstance(d, (bool, np.bool_)) or index(d) <= 0:
             raise ValueError("expected positive path dimension")
+        if type(self.frame) is not str:
+            raise ValueError("expected a plain string frame")
         if getattr(self.path, "frame", self.frame) != self.frame:
             raise ValueError("path and certificate frames must agree")
         if self.frame == "joint":
@@ -146,7 +148,8 @@ class EnclosedPath(AbstractGeometricPath):
     def __call__(self, s, order=0):
         query = _finite(s, "path query")
         if (
-            order not in (0, 1, 2)
+            isinstance(order, (bool, np.bool_))
+            or order not in (0, 1, 2)
             or np.any(query < self.breaks[0])
             or np.any(query > self.breaks[-1])
         ):
@@ -172,7 +175,7 @@ def taylor_bounds(a, b, coefficients, tangent_error, curvature_error):
     """
     from ._enclosure import add, mul, point, reciprocal
 
-    _finite((a, b), "Taylor domain", (2,))
+    a, b = map(float, _finite((a, b), "Taylor domain", (2,)))
     p = _finite(coefficients, "coefficients").copy()
     if not a < b or p.ndim != 2 or not p.size:
         raise ValueError("expected nonempty Taylor polynomial and increasing domain")

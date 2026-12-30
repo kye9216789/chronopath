@@ -628,6 +628,16 @@ def retime(
     margin = validate_margin(safety_margin, mu)
     constraints = tuple(constraints)
 
+    from .enclosed import EnclosedPath
+    from .toppra.constraint import JointTorqueConstraint, RobustLinearConstraint
+
+    if any(isinstance(p, EnclosedPath) and p.frame != "joint" for p in paths):
+        for constraint in constraints:
+            if isinstance(constraint, RobustLinearConstraint):
+                constraint = constraint.base_constraint
+            if isinstance(constraint, JointTorqueConstraint):
+                raise ValueError("joint torque requires a joint frame")
+
     def invalid(error):
         result = RetimeResult(
             RetimeStatus.InvalidInput,

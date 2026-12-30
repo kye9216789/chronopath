@@ -198,3 +198,29 @@ def test_frame_contract():
             cp.EnclosedPath(
                 Body(), breaks=PAIR[0], joins=(), bounds=body_bounds, **kwargs
             )
+
+
+@pytest.mark.parametrize("frame", [np.array("body", dtype="U7"), np.str_("body")])
+def test_plain_frame(frame):
+    with pytest.raises(ValueError, match="frame"):
+        cp.EnclosedPath(
+            Body(),
+            breaks=PAIR[0],
+            joins=(),
+            bounds=body_bounds,
+            frame=frame,
+            pose=Body.pose,
+        )
+
+
+@pytest.mark.parametrize("certify", [None, "sample", "enclose"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_retime_rejects_lie_torque_before_dynamics(certify, wrapped):
+    def inv_dyn(q, v, a):
+        pytest.fail("inv_dyn called on Lie coordinates")
+
+    row = c.JointTorqueConstraint(inv_dyn, np.ones(6))
+    if wrapped:
+        row = c.RobustLinearConstraint(row, np.zeros(3))
+    with pytest.raises(ValueError, match="joint torque"):
+        cp.retime(body(), limits() + [row], gridpoints=PAIR[0], certify=certify)

@@ -651,7 +651,7 @@ def _join_checks(pieces, s, x, limits):
 
 
 def _physical_constraints(values, *, strict=False):
-    from ._continuous import UNSUPPORTED, Checker, checker
+    from ._continuous import UNSUPPORTED, Checker, checker, strict_params
     from .toppra.constraint.constraint import _validate_constraints
 
     from .toppra.constraint import (
@@ -688,7 +688,7 @@ def _physical_constraints(values, *, strict=False):
         rows.append(
             Checker(
                 "joint torque",
-                torque._raw_params,
+                strict_params(torque),
                 getattr(torque, "continuous_bounds", None),
                 False,
                 False,
@@ -790,6 +790,14 @@ def _segment_jets(coeff, t):
     tangent = a + t * (2 * b + t * (3 * c + t * 4 * d))
     curvature = 2 * b + t * (6 * c + t * 12 * d)
     return tangent, curvature
+
+
+def _exact_state(s, x, u, stage, point):
+    left, right = map(Fraction, s[stage : stage + 2])
+    start, end = map(Fraction, x[stage : stage + 2])
+    ratio = (Fraction(point) - left) / (right - left)
+    rate = Fraction(u[stage]) if u is not None else (end - start) / (2 * (right - left))
+    return rate, start + ratio * (end - start)
 
 
 def _sample(path, poly, s, x, u, limits, samples):
@@ -918,7 +926,7 @@ def _sample(path, poly, s, x, u, limits, samples):
                 varying,
                 band,
                 [
-                    (f"varying velocity joint {j} (joint units/s)", v)
+                    (f"varying velocity joint {j} (joint units/s)", v, None)
                     for j, v in enumerate(gaps.T)
                 ],
             )
@@ -1068,7 +1076,34 @@ def _enclosed_inputs(path, value, constraints):
     return value
 
 
-def _enclosed_joins(path, s, x, second_order, evidence):
+def _isolated_stop(s, node, rates, clock):
+    speeds, times, single = clock
+    if single or speeds[node] != 0:
+        return False
+    knot = s[node]
+    t = times[node]
+    elapsed = Fraction(nextafter(t, -inf) - times[node - 1])
+    origin = Fraction(s[node - 1])
+    start = Fraction(speeds[node - 1])
+    rate = Fraction(rates[node - 1])
+    try:
+        errors = _clock_errors(origin, start, rate, elapsed, np.float64)
+        if errors is None or start + rate * elapsed <= errors[2]:
+            return False
+        if origin + errors[0] >= _rounding_interval(knot, np.float64)[0]:
+            return False
+    except OverflowError:
+        return False
+    if node == len(s) - 1:
+        return True
+    first = nextafter(t, inf)
+    if first == times[node + 1] and node + 1 == len(s) - 1:
+        return True
+    offset = first - t
+    return rates[node] > 0 and knot + (0.5 * rates[node] * offset) * offset > knot
+
+
+def _enclosed_joins(path, s, x, second_order, evidence, rates, clock):
     for knot, (position, tangent) in zip(path.breaks[1:-1], path.joins):
         if not s[0] < knot <= s[-1]:
             continue
@@ -1076,6 +1111,16 @@ def _enclosed_joins(path, s, x, second_order, evidence):
         stage = min(s.searchsorted(knot, side="right") - 1, len(s) - 2)
         moving = s[node] != knot or x[node] != 0
         required = (position, tangent) if second_order and moving else (position,)
+        if (
+            second_order
+            and not moving
+            and tangent is not True
+            and clock is not None
+            and not _isolated_stop(s, node, rates, clock)
+        ):
+            evidence[stage].append(("sampled", None))
+            if stage != node - 1:
+                evidence[node - 1].append(("sampled", None))
         if False in required:
             evidence[stage].append(("violated", Fraction(knot)))
         elif None in required:
@@ -1210,7 +1255,7 @@ def verify_between_nodes(
     evidence = [[] for _ in s[:-1]]
     if enclosed:
         second_order = any(k in limits for k in ("alim", "tau_lim", "rows"))
-        _enclosed_joins(path, s, x, second_order, evidence)
+        _enclosed_joins(path, s, x, second_order, evidence, rates, clock)
     elif pieces is None:
         if model is not None and _is_polynomial_path(path):
             model = None
@@ -1293,12 +1338,22 @@ def verify_between_nodes(
                 )
                 if reason:
                     reasons.append(f"{row.name}: {reason}")
-            for name, values in gaps:
+            for name, values, component in gaps:
                 local = values[selection]
                 if np.isnan(local).any() or np.isneginf(local).any():
                     reasons.append(f"{name}: nonfinite evaluation")
                 valid = np.where(np.isnan(local), np.inf, local)
                 k = valid.argmin()
+                if worst >= 0 and valid[k] < 0 and row.strict:
+                    from ._continuous import violates
+
+                    for candidate in np.flatnonzero(valid < 0):
+                        state = _exact_state(s, x, u, i, z[i, candidate])
+                        if not violates(
+                            row, fields, selection.start + candidate, component, *state
+                        ):
+                            valid[candidate] = 0.0
+                    k = valid.argmin()
                 if worst >= 0 and valid[k] < worst:
                     worst, j, label = float(valid[k]), k, name
         witness = None
