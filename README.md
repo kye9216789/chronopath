@@ -448,6 +448,60 @@ so their cotangent is zero. The single-lane `ok.item()` synchronizes on CUDA.
 Use `resident.solve` for extra batch axes or terminal masks. In JAX, enable
 x64 and close over `spec` inside a `jax.jit` function.
 
+### Reuse a Problem with changing constraints
+
+Compile once with static stops or positive endpoint speeds. This CPU example
+changes joint velocity and acceleration limits and a squared path-speed cap.
+The illustrative torque coefficients define `lo <= a*u + b*x + c <= hi`.
+Use `rnea.torque_coefficients` with your friction model for a real robot.
+`linear_margin="keep"` leaves all torque terms unchanged. The margin scales
+joint bands containing zero by 0.97 and the cap's upper side by 0.97².
+
+```python
+import torch
+import chronopath as cp
+from chronopath.constraints import compile_constraints
+
+nodes = tuple(i / 16 for i in range(17))
+qs = torch.ones((8, 17, 2), dtype=torch.float64)
+qss = torch.zeros_like(qs)
+
+def fields(scale):
+    v, a = 1.5 * scale, 2.0 * scale
+    cap = torch.stack((qss[..., 0], 2.0 * scale * qs[..., 0]), -1)
+    torque = (1.2 * qs, 0.1 * qs, 0.3 * qs, -3., 3.)
+    return dict(velocity=(qs, -v, v), acceleration=(qs, qss, -a, a),
+                linear=torque, linear_margin="keep", xbound=cap,
+                xbound_margin="speed_cap", safety_margin=.03)
+
+spec, _, _ = compile_constraints(nodes, xp=torch, backend="cpu", mu=.004,
+                                 check_terminal=True, **fields(1.0))
+for scale in (1.0, .9):
+    result = cp.resident.solve(spec, *cp.pack_constraints(spec, **fields(scale)))
+    assert result.feasible.all()
+    print(result.duration)
+```
+
+Supply matching floating-point arrays on one device. Each first coefficient
+has shape `(*batch, nodes, rows)`. Other fields broadcast to it. Give
+`xbound` as a pair array, a node table, or a batched node table. Keep endpoint
+kinds, row order and discretization fixed. Layout checks cannot detect changes
+in physical units. For collocation, prescribe the end speed so all final
+affine rows can be tested against one common acceleration.
+
+Always consume both packed outputs. For NumPy CPU FP64, unpack `params, terminal`,
+call `r = spec.solve(params.reshape(-1, spec.inputs))` and use
+`terminal & np.isin(r.status, ("Converged", "Ok")).reshape(terminal.shape)`.
+This mask does not certify motion between nodes. Keep callbacks, bounded
+endpoints and conic constraints on `cp.retime`.
+
+For Torch CUDA graphs, warm up the layout and derivative modes, retain input
+buffers and refresh their contents in place before replay. For JAX, enable
+x64 for CPU or FP64, close over the Problem and policies, and pass arrays
+on the selected device at the JIT boundary. The packer creates tensor
+temporaries. The warmed driver allocation check in
+`validation/bench_pack_constraints.py` covers graph replay and compiled scans.
+
 ### Differentiate a moving sample time
 
 Use PyTorch on CPU, CUDA or Metal, or JAX in a separate environment (CUDA or CPU).
