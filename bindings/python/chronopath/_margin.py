@@ -2,6 +2,8 @@ from numbers import Real
 
 import numpy as np
 
+from .paths import _order_key
+
 
 class MarginError(ValueError):
     pass
@@ -29,19 +31,25 @@ def validate_policy(policy, *, torque=False):
 
 
 def _joint_band(lo, hi, m, *, xp):
-    valid = xp.isfinite(lo) & xp.isfinite(hi) & (lo <= 0) & (hi >= 0)
+    valid = (
+        xp.isfinite(lo)
+        & xp.isfinite(hi)
+        & (_order_key(lo, xp) <= 0)
+        & (_order_key(hi, xp) >= 0)
+    )
     return lo * (1 - m), hi * (1 - m), valid
 
 
 def _x_band(lo, hi, m, policy, *, xp):
     """Use working precision. Tiny margins may round away, lost caps fail closed."""
-    upper = hi * ((1 - m) ** 2) if policy == "speed_cap" else hi
+    upper = hi * ((1 - m) ** 2) if policy == "speed_cap" and m else hi
+    original, scaled = _order_key(hi, xp), _order_key(upper, xp)
     valid = (
         xp.isfinite(lo)
         & xp.isfinite(hi)
-        & (upper >= 0)
-        & (lo <= upper)
-        & ((hi <= 0) | (upper > 0))
+        & (original >= 0)
+        & (_order_key(lo, xp) <= scaled)
+        & ((original == 0) | (scaled > 0))
     )
     return lo, upper, valid
 

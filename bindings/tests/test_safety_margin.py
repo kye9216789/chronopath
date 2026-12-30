@@ -285,10 +285,12 @@ def test_closed_and_empty_caps(mu):
     for sides in ([np.nextafter(2.25, 3), 4], [-2, -1]):
         result = cp.retime(LINE, [cap([sides, [0, 4]])], v_start=1.5, **args)
         assert result.status == "Infeasible"
-    tiny = cap([[0, np.nextafter(0.0, 1.0)], [0, 9]])
-    assert (
-        cp.retime(LINE, [tiny], **{**args, "safety_margin": 0.5}).status == "Infeasible"
-    )
+    for high in (np.nextafter(0.0, 1.0), np.nextafter(0.0, -1.0)):
+        tiny = cap([[min(0.0, high), high], [0, 9]])
+        assert (
+            cp.retime(LINE, [tiny], **{**args, "safety_margin": 0.5}).status
+            == "Infeasible"
+        )
     result = cp.retime(LINE, [cap([[0, 0], [2.25, 4]])], **args)
     assert result.status == "Ok"
     np.testing.assert_array_equal(result.profile.x, [0, 2.25])
@@ -444,6 +446,10 @@ def manual_time(upper, end=0.5):
 
 
 def check_tensor_caps(array, xp):
+    small = np.nextafter(0.0, 1.0)
+    lo, hi = array([0.0, -1.0, 0.0, small]), array([small, -small, 0.0, 0.0])
+    _, _, valid = _x_band(lo, hi, 0.5, "speed_cap", xp=xp)
+    assert valid.tolist() == [False, False, True, False]
     path = DynamicNurbsPath(array([0.0, 0.0, 1.0, 1.0]), 1, array([[0.0], [1.0]]))
     for margin, policy, upper in (
         (0.0, "speed_cap", 4.0),
