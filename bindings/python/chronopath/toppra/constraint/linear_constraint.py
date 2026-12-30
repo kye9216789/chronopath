@@ -185,23 +185,38 @@ def _require_host(value):
             _require_host(item)
 
 
-def _cap_rows(bounds, n, margin, policy, xp):
+def _check_host_cap(value):
+    if callable(value) or isinstance(value, (bool, np.ma.MaskedArray)):
+        raise MarginError("expected real host xbound")
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for item in value:
+            _check_host_cap(item)
+    elif isinstance(value, (np.ndarray, np.generic)):
+        if value.dtype.kind not in "iuf":
+            raise MarginError("expected real host xbound")
+    elif not isinstance(value, (float, int)):
+        raise MarginError("expected real host xbound")
+
+
+def _cap_sides(bounds, xp):
     if xp is np:
+        _check_host_cap(bounds)
         try:
-            _require_host(bounds)
-            sides = np.asarray(bounds)
-            if sides.dtype.kind not in "iuf" or any(
-                isinstance(v, (bool, np.bool_)) for v in _leaves(bounds)
-            ):
-                raise MarginError("expected real xbound")
-            sides = sides.astype(float, copy=False)
-        except (NotImplementedError, TypeError, ValueError, OverflowError) as error:
+            sides = np.asarray(bounds, dtype=float)
+        except (TypeError, ValueError, OverflowError) as error:
             raise MarginError("expected real host xbound") from error
     else:
         if _namespace(bounds) is not xp or bounds.dtype != xp.float64:
             raise MarginError("expected matching FP64 tensor xbound")
         sides = bounds
-    if sides.shape not in ((2,), (n, 2)):
+    if sides.ndim not in (1, 2) or sides.shape[-1] != 2:
+        raise MarginError("expected xbound shape (2,) or (K, 2)")
+    return sides
+
+
+def _cap_rows(bounds, n, margin, policy, xp):
+    sides = _cap_sides(bounds, xp)
+    if sides.ndim == 2 and sides.shape[0] != n:
         raise MarginError("expected xbound shape (2,) or (K, 2)")
     sides = xp.broadcast_to(sides, (n, 2))
     lo, hi = sides[:, 0], sides[:, 1]

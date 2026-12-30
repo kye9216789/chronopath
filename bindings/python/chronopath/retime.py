@@ -657,7 +657,7 @@ def retime(
     from .toppra.constraint.constraint import _is_conic
 
     ref = _path_reference(path, None) if mu > 0 else None
-    tensor_cap = preflight(constraints, margin, ref, gridpoints)
+    tensor_cap, cap_nodes = preflight(constraints, margin, ref, gridpoints)
     extended = mu > 0 and (
         margin
         or tensor_cap
@@ -693,6 +693,7 @@ def retime(
             backend,
             return_data,
             margin,
+            cap_nodes,
         )
     except MarginError:
         raise
@@ -741,6 +742,7 @@ def _solve(
     backend,
     return_data,
     margin,
+    cap_nodes,
 ):
     from .toppra.parametrizer import _tracing
     from .toppra.constraint.constraint import _validate_constraints, _is_conic
@@ -750,6 +752,8 @@ def _solve(
     if margin:
         constraints = tighten(constraints, margin)
     grid = _grid(paths[0], gridpoints)
+    if cap_nodes is not None and cap_nodes != len(grid):
+        raise MarginError("expected one xbound row per gridpoint")
     for other in paths[1:]:
         _grid(other, grid)
     _validate_constraints(constraints)

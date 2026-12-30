@@ -280,6 +280,94 @@ def test_cap_domain(sides, policy):
 
 
 @pytest.mark.parametrize("mu", [0, 0.01])
+@pytest.mark.parametrize("hook", ["_sample_limit", "_limit_transform"])
+def test_varying_hook_shadow_precedes_callbacks(mu, hook):
+    calls = []
+
+    def raw(path, grid):
+        calls.append("raw")
+        return (None,) * 6 + ([0.0, 9.0],)
+
+    varying = c.JointVelocityConstraintVarying(lambda s: calls.append(s) or [2.0])
+    setattr(varying, hook, lambda value: calls.append(hook) or [2.0])
+    first = c.LinearConstraint(raw, margin_policy="speed_cap")
+    with pytest.raises(MarginError):
+        cp.retime(
+            LINE, [first, varying], gridpoints=[0, 0.5, 1], safety_margin=0.25, mu=mu
+        )
+    assert calls == []
+
+
+@pytest.mark.parametrize("mu", [0, 0.01])
+@pytest.mark.parametrize("policy", ["keep", "speed_cap"])
+@pytest.mark.parametrize(
+    "sides",
+    [
+        [0.0, np.array(True)],
+        [[0.0, 4.0], np.array([False, True]), [0.0, 4.0]],
+        np.ma.array([0.0, 4.0], mask=[False, True]),
+        [0.0, np.ma.array(4.0, mask=False)],
+        [0.0, np.array(4.0, dtype=object)],
+        [0.0, np.array(4j)],
+        [0.0, np.array("4")],
+    ],
+)
+def test_cap_leaves_before_coercion(mu, policy, sides):
+    calls = []
+
+    def raw(path, grid):
+        calls.append(path)
+        return (None,) * 6 + (sides,)
+
+    args = dict(gridpoints=[0, 0.5, 1], safety_margin=0.25, mu=mu)
+    with pytest.raises(MarginError):
+        cp.retime(LINE, [cap(sides, policy)], **args)
+    with pytest.raises(MarginError):
+        cp.retime(LINE, [c.LinearConstraint(raw, margin_policy=policy)], **args)
+    assert calls == ([LINE] if policy == "speed_cap" else [])
+
+
+@pytest.mark.parametrize("mu", [0, 0.01])
+@pytest.mark.parametrize("policy", ["keep", "speed_cap"])
+@pytest.mark.parametrize(
+    "sides",
+    [
+        [0.0, 4.0, 5.0],
+        lambda z: [0.0, 4.0],
+        [[0.0, 4.0]] * 2,
+        4.0,
+        np.zeros((3, 1, 2)),
+        [0.0, np.array(True)],
+        np.ma.array([0.0, 4.0], mask=[False, True]),
+    ],
+)
+def test_static_cap_precedes_raw_callback(mu, policy, sides):
+    calls = []
+
+    def raw(path, grid):
+        calls.append(path)
+        return (None,) * 6 + ([0.0, 9.0],)
+
+    first = c.LinearConstraint(raw, margin_policy="speed_cap")
+    with pytest.raises(MarginError):
+        cp.retime(
+            LINE,
+            [first, cap(sides, policy)],
+            gridpoints=[0, 0.5, 1],
+            safety_margin=0.25,
+            mu=mu,
+        )
+    assert calls == []
+
+
+@pytest.mark.parametrize("mu", [0, 0.01])
+def test_generated_grid_cap_count_precedes_sampling(mu):
+    varying = c.JointVelocityConstraintVarying(lambda s: pytest.fail("sampled"))
+    with pytest.raises(MarginError, match="gridpoint"):
+        cp.retime(LINE, [varying, cap([[0.0, 4.0]])], safety_margin=0.25, mu=mu)
+
+
+@pytest.mark.parametrize("mu", [0, 0.01])
 def test_closed_and_empty_caps(mu):
     args = dict(gridpoints=[0, 1], safety_margin=0.25, v_end=1.5, mu=mu)
     for sides in ([np.nextafter(2.25, 3), 4], [-2, -1]):

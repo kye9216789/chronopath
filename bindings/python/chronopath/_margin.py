@@ -72,7 +72,11 @@ def preflight(constraints, margin, ref, gridpoints):
         JointVelocityConstraintVarying,
         LinearConstraint,
     )
-    from .toppra.constraint.linear_constraint import _canonical_override, _require_host
+    from .toppra.constraint.linear_constraint import (
+        _canonical_override,
+        _cap_sides,
+        _require_host,
+    )
 
     joints = (
         JointVelocityConstraint,
@@ -82,12 +86,15 @@ def preflight(constraints, margin, ref, gridpoints):
     methods = (
         "blocks",
         "_raw_params",
+        "_sample_limit",
+        "_limit_transform",
         "limits",
         "compute_constraint_params",
         "get_no_extra_vars",
         "get_constraint_type",
     )
     tensor_cap = False
+    cap_nodes = None
     for c in constraints:
         kind = type(c)
         if margin and (
@@ -113,7 +120,14 @@ def preflight(constraints, margin, ref, gridpoints):
                 raise MarginError("kept torque requires host geometry and limits")
             continue
         params = c.params
-        if _pure_cap(params) and _namespace(params[-1]) is not np:
+        is_tensor_cap = _pure_cap(params) and _namespace(params[-1]) is not np
+        if params[-1] is not None and (margin or is_tensor_cap):
+            sides = _cap_sides(params[-1], _namespace(ref))
+            if sides.ndim == 2:
+                if cap_nodes is not None and cap_nodes != sides.shape[0]:
+                    raise MarginError("expected matching xbound node counts")
+                cap_nodes = sides.shape[0]
+        if is_tensor_cap:
             if (
                 _namespace(ref) is np
                 or gridpoints is None
@@ -144,7 +158,7 @@ def preflight(constraints, margin, ref, gridpoints):
             _require_host(params)
         except NotImplementedError as error:
             raise MarginError("expected host linear parameters") from error
-    return tensor_cap
+    return tensor_cap, cap_nodes
 
 
 def tighten(constraints, margin):
@@ -156,7 +170,7 @@ def tighten(constraints, margin):
         JointVelocityConstraint,
         JointVelocityConstraintVarying,
     )
-    from .toppra.constraint.linear_constraint import _limits
+    from .toppra.constraint.linear_constraint import _check_host_cap, _limits
 
     def scaled(values):
         try:
@@ -188,6 +202,7 @@ def tighten(constraints, margin):
                         raise MarginError(
                             "speed_cap requires a seven-tuple with only xbound"
                         )
+                    _check_host_cap(fields[-1])
                     return fields
 
                 result.params = (raw, *c.params[1:])
