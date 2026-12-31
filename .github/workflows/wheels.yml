@@ -131,7 +131,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir "$RUNNER_TEMP/wheels"
-          docker run --rm -i -v "$PWD:/work" -v "$RUNNER_TEMP/wheels:/out" -w /work -e ARCH -e VERIFY "$IMAGE" bash -euo pipefail 2>&1 <<'BUILD' | tee native.log
+          docker run --rm -i -v "$PWD:/work" -v "$RUNNER_TEMP/wheels:/out" -w /work -e ARCH -e VERIFY -e RUSTUP_TOOLCHAIN "$IMAGE" bash -euo pipefail 2>&1 <<'BUILD' | tee native.log
           test "$(uname -m)" = "$ARCH"
           unset CUDA_HOME CUDA_PATH
           if command -v nvcc || ldconfig -p | grep -E 'lib(cuda|cudart|nvrtc)'; then exit 1; fi
