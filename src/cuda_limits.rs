@@ -1,4 +1,4 @@
-pub const STAGE_LIMIT: usize = 64;
+pub const STAGE_LIMIT: usize = 128;
 pub const BUDGET: usize = 1 << 28;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

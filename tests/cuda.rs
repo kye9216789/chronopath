@@ -707,8 +707,14 @@ fn phase_one_f64_constants_and_limits() {
             Err(Unresolved)
         ]
     );
-    for _ in 2..65 {
+    for rows in 3..=129 {
         add(&mut g, 0., 1., 0., 2.);
+        if matches!(rows, 63 | 64 | 65 | 127 | 128) {
+            assert_eq!(
+                gpu.phase_one(std::slice::from_ref(&g)).unwrap(),
+                [Err(Unresolved)]
+            );
+        }
     }
     assert_eq!(gpu.phase_one(&[g]), Err(Error::Shape));
     assert_eq!(gpu.phase_one(&[]), Err(Error::Shape));
@@ -2012,6 +2018,39 @@ fn fp64_coupled_minimum_time_retry() {
         for ((x, span), width) in y.x.windows(2).zip(nodes.windows(2)).zip(widths) {
             let u = (x[1] - x[0]) / (2. * (span[1] - span[0]));
             assert!((2. * h * u).abs() < width);
+        }
+    }
+}
+
+#[test]
+fn fp64_row_and_workspace_edges() {
+    for n in [17, 33, 65] {
+        let rows = 128 * (n - 1);
+        for m in [rows - 1, rows] {
+            let batch = (1 << 25) / (3 + 21 * n + 15 * m);
+            assert!(ParamsF64::products(batch, n, m).is_ok());
+            assert_eq!(ParamsF64::products(batch + 1, n, m), Err(Error::Allocation));
+        }
+        assert_eq!(ParamsF64::forward(1, n, rows + 1), Err(Error::Shape));
+    }
+    assert_eq!(
+        ParamsF64::products(1, usize::MAX, usize::MAX),
+        Err(Error::Shape)
+    );
+    let gpu = CudaF64::new().unwrap();
+    let mut g = graded_f64(65, 126);
+    for rows in 8191..=8193 {
+        g.add(
+            (rows - 8191) / 2,
+            Left,
+            Row::new(1., 0., Bounds::new(-1., 1.).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let result = gpu.phase_one(std::slice::from_ref(&g));
+        if rows <= 8192 {
+            assert!(result.unwrap()[0].is_ok());
+        } else {
+            assert_eq!(result, Err(Error::Shape));
         }
     }
 }
