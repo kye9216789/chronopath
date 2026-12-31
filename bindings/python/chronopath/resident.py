@@ -1,5 +1,6 @@
 """First-order tensor retiming on a static grid with arbitrary batch axes."""
 
+import sys
 from typing import Any, NamedTuple
 
 from . import clock, trajectory
@@ -128,6 +129,24 @@ class CudaLimits(NamedTuple):
     faces: int | None = None
 
 
+def _cuda_dtype(dtype):
+    import numpy as np
+
+    if dtype is float:
+        return np.dtype(np.float64)
+    for scalar, alias in ((np.float32, "f32"), (np.float64, "f64")):
+        name = scalar.__name__
+        if dtype is scalar or (type(dtype) is str and dtype in (name, alias)):
+            return np.dtype(scalar)
+        if isinstance(dtype, np.dtype) and dtype == np.dtype(scalar):
+            return dtype
+        for module in ("torch", "jax.numpy"):
+            framework = sys.modules.get(module)
+            if framework is not None and dtype is getattr(framework, name, scalar):
+                return np.dtype(scalar)
+    raise TypeError("dtype must be float32 or float64")
+
+
 def cuda_limits(spec, *, dtype, batch=1, mode="forward", route="tensor"):
     """Query CUDA layout limits without probing a device or checking lane values.
 
@@ -135,14 +154,14 @@ def cuda_limits(spec, *, dtype, batch=1, mode="forward", route="tensor"):
     batch. Scratch includes state and mode IO, excluding snapshots and outputs.
     The static budget can reserve product space or exclude host FP64 cost
     extensions. Row capacity holds span scratch fixed and assumes rows can be
-    redistributed. Host batch counts valid lanes. No free memory is checked.
+    redistributed. Host batch counts valid lanes. Oversized Problem batches
+    retain their requested byte counts and are reported as unsupported.
+    No free memory is checked.
 
     Smooth rows count descriptors. Face-dependent native scratch queries
     require a CUDA build. Hardware availability is independent of support.
     """
     from numbers import Integral
-
-    import numpy as np
 
     from . import Problem, _native
     from ._smooth_v2 import Spec
@@ -157,11 +176,7 @@ def cuda_limits(spec, *, dtype, batch=1, mode="forward", route="tensor"):
     if mode not in modes:
         raise ValueError("expected forward, jvp, vjp or phase_one")
     code = modes.index(mode)
-    if str(dtype) in ("torch.float32", "torch.float64"):
-        dtype = str(dtype)[6:]
-    dtype = np.dtype(dtype)
-    if dtype not in (np.dtype("float64"), np.dtype("float32")):
-        raise TypeError("expected float32 or float64")
+    dtype = _cuda_dtype(dtype)
     double = dtype.itemsize == 8
     if not isinstance(spec, (Problem, Spec)):
         raise TypeError("expected Problem or smooth endpoint Spec")
@@ -189,7 +204,8 @@ def cuda_limits(spec, *, dtype, batch=1, mode="forward", route="tensor"):
                           limiting_checks=tuple(checks), supported=not checks)
     if code == 3 and (not double or route != "host" or spec.quadratic):
         raise ValueError("phase_one requires a host float64 Problem without costs")
-    result = cuda_dimensions(spec, double, batch, code, route == "tensor").copy()
+    native_batch = min(batch, sys.maxsize)
+    result = cuda_dimensions(spec, double, native_batch, code, route == "tensor").copy()
     result.pop("error", None)
     checks = tuple(result.pop("limiting_checks"))
     width = result["io_words"]

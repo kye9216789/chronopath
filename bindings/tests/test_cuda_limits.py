@@ -98,6 +98,90 @@ def test_structural(n, limit, delta):
         ) as exc:
             _torch_layout.cuda_workspace(spec, True, 1, 0)
         assert "split" not in str(exc.value)
+        assert "rule=min(8192,128*(N-1)) " in str(exc.value)
+
+
+def test_route_row_cap():
+    spec = problem(129, 8193)
+    for tensor, mode, limit in [(True, 0, 8192), (False, 3, 8192), (False, 0, 16384)]:
+        result = resident.cuda_limits(
+            spec,
+            dtype=float,
+            route="tensor" if tensor else "host",
+            mode="phase_one" if mode == 3 else "forward",
+        )
+        assert (result.max_supported_rows, result.stage_peak_rows) == (limit, 65)
+        assert result.supported == (limit == 16384)
+        layout = _torch_layout.cuda_dimensions(spec, True, 65537, mode, tensor)
+        rule = "128*(N-1)" if limit == 16384 else "min(8192,128*(N-1))"
+        assert f"rule={rule} " in layout["error"]
+
+
+@pytest.mark.parametrize("batch", [2**64 - 1, 2**64, 2**100])
+def test_oversized_batch(batch):
+    result = resident.cuda_limits(problem(3, 2), dtype=float, batch=batch)
+    assert not result.supported and result.limiting_checks == ("batch", "workspace")
+    assert result.batch == batch and result.max_rows_for_batch == 0
+    assert result.scratch_bytes == batch * (result.stride + result.io_words) * 8
+
+
+def test_dtype_tokens():
+    spec = problem(3, 2)
+    for scalar, alias in [(np.float32, "f32"), (np.float64, "f64")]:
+        for token in (scalar, np.dtype(scalar), scalar.__name__, alias):
+            assert resident.cuda_limits(spec, dtype=token).dtype == scalar.__name__
+
+    class Array:
+        shape = (1,)
+        dtype = np.dtype(float)
+
+        def __str__(self):
+            pytest.fail("formatted an array")
+
+        def __array__(self, *args, **kwargs):
+            pytest.fail("coerced an array")
+
+    for invalid in (Array(), np.ones(1), np.float32(1), None, "torch.float32"):
+        with pytest.raises(TypeError, match="^dtype must be float32 or float64$"):
+            resident.cuda_limits(spec, dtype=invalid)
+
+
+def check_framework_dtype(framework, array):
+    spec = problem(3, 2)
+    for token in (framework.float32, framework.float64):
+        assert resident.cuda_limits(spec, dtype=token).supported
+    with pytest.raises(TypeError, match="^dtype must be float32 or float64$"):
+        resident.cuda_limits(spec, dtype=array)
+
+
+if find_spec("torch"):
+
+    def test_torch_dtype_guard():
+        import torch
+
+        check_framework_dtype(torch, torch.ones(1))
+        if CUDA:
+            array = torch.ones(1, device="cuda")
+            previous = torch.cuda.get_sync_debug_mode()
+            try:
+                torch.cuda.set_sync_debug_mode("error")
+                check_framework_dtype(torch, array)
+            finally:
+                torch.cuda.set_sync_debug_mode(previous)
+
+
+if find_spec("jax"):
+
+    def test_jax_dtype_guard():
+        import jax
+        from jax import numpy as jnp
+
+        for platform in ("cpu", "gpu") if CUDA else ("cpu",):
+            with jax.default_device(jax.devices(platform)[0]):
+                array = jnp.arange(10, dtype=jnp.float32).block_until_ready()
+            assert array.device.platform == platform
+            with jax.transfer_guard_device_to_host("disallow"):
+                check_framework_dtype(jnp, array)
 
 
 @pytest.mark.parametrize("h", [63, 64, 65, 127, 128, 129, 2500])
@@ -347,16 +431,17 @@ if CUDA:
         ):
             np.testing.assert_allclose(actual, expected, atol=2e-8, rtol=2e-8)
 
-    def test_tensor_dispatch_diagnostic():
-        spec = problem(33, 4097)
+    @pytest.mark.parametrize(
+        "n,m,limit,h", [(33, 4097, 4096, 129), (129, 8193, 8192, 65)]
+    )
+    def test_tensor_dispatch_diagnostic(n, m, limit, h):
+        spec = problem(n, m)
+        message = f"actual_rows={m} max_supported_rows={limit} H={h}"
         if find_spec("torch"):
             import torch
 
             p = torch.zeros(spec.inputs, device="cuda", dtype=torch.float64)
-            with pytest.raises(
-                ValueError,
-                match="actual_rows=4097 max_supported_rows=4096 H=129 stage=0",
-            ):
+            with pytest.raises(ValueError, match=f"{message} stage=0") as exc:
                 resident.solve(spec, p)
         else:
             import jax
@@ -367,14 +452,12 @@ if CUDA:
                 jax.ShapeDtypeStruct((1,), np.bool_)
             ]
             call = jax.ffi.ffi_call(cj._CUDA_TARGET, shapes)
-            with pytest.raises(
-                jax.errors.JaxRuntimeError,
-                match="actual_rows=4097 max_supported_rows=4096",
-            ):
+            with pytest.raises(jax.errors.JaxRuntimeError, match=message) as exc:
                 jax.block_until_ready(
                     call(
                         jnp.zeros((1, 1), jnp.float64),
                         jnp.zeros((1,), jnp.float64),
-                        settings=np.array([0, 33, 4097, 0, 129], np.uint32),
+                        settings=np.array([0, n, m, 0, h], np.uint32),
                     )
                 )
+        assert "rule=min(8192,128*(N-1)) " in str(exc.value)

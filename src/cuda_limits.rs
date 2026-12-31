@@ -1,5 +1,6 @@
 pub const STAGE_LIMIT: usize = 128;
 pub const BUDGET: usize = 1 << 28;
+const ROW_CAP: usize = 8192;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -51,12 +52,16 @@ impl Shape {
         (self.double && !self.tensor).then_some(STAGE_LIMIT)
     }
 
+    fn has_row_cap(self) -> bool {
+        self.tensor || self.mode == Mode::PhaseOne
+    }
+
     pub fn ceiling(self) -> usize {
         let total = self.nodes.saturating_sub(1).saturating_mul(STAGE_LIMIT);
         if !self.double {
-            8192
-        } else if self.tensor || self.mode == Mode::PhaseOne {
-            total.min(8192)
+            ROW_CAP
+        } else if self.has_row_cap() {
+            total.min(ROW_CAP)
         } else {
             total
         }
@@ -215,10 +220,12 @@ impl Shape {
             Mode::PhaseOne => "phase_one",
         };
         let show = |v: Option<usize>| v.map_or_else(|| "None".into(), |x| x.to_string());
-        let rule = if self.double {
-            format!("{STAGE_LIMIT}*(N-1)")
+        let rule = if !self.double {
+            ROW_CAP.to_string()
+        } else if self.has_row_cap() {
+            format!("min({ROW_CAP},{STAGE_LIMIT}*(N-1))")
         } else {
-            "8192".into()
+            format!("{STAGE_LIMIT}*(N-1)")
         };
         let advice = if checks == ["workspace"] && self.max_batch() > 0 {
             "; split the batch"
@@ -237,5 +244,54 @@ impl Shape {
             self.max_batch(),
             checks.join(",")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_matches_route_ceiling() {
+        let host = Shape {
+            peak: 65,
+            ..Shape::host(1, 129, 8193, Mode::Forward)
+        };
+        let tensor = Shape {
+            tensor: true,
+            ..host
+        };
+        let phase = Shape {
+            mode: Mode::PhaseOne,
+            ..host
+        };
+        for (shape, ceiling, rule) in [
+            (host, 16384, "128*(N-1)"),
+            (tensor, 8192, "min(8192,128*(N-1))"),
+            (phase, 8192, "min(8192,128*(N-1))"),
+            (
+                Shape {
+                    double: false,
+                    ..host
+                },
+                8192,
+                "8192",
+            ),
+            (
+                Shape {
+                    double: false,
+                    ..tensor
+                },
+                8192,
+                "8192",
+            ),
+        ] {
+            assert_eq!(shape.ceiling(), ceiling);
+            let checks = shape.checks();
+            assert_eq!(checks.contains(&"rows"), ceiling < shape.rows);
+            let message = shape.diagnostic(&checks);
+            assert!(message.contains(&format!("max_supported_rows={ceiling} ")));
+            assert!(message.contains(&format!("rule={rule} ")));
+        }
     }
 }
