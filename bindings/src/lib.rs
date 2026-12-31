@@ -4,6 +4,7 @@ mod jerk;
 mod jerk_continuous;
 mod validation;
 
+use chronopath::cuda_limits::{BUDGET, Mode, Shape};
 use chronopath::{
     barrier::{
         Options,
@@ -500,6 +501,12 @@ impl DeviceBatch {
             return Ok(out);
         };
         let valid = &self.valid;
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        l.check_host(
+            matches!(batch, Retained::Double(_)),
+            valid.len(),
+            if mode == 1 { Mode::Jvp } else { Mode::Vjp },
+        )?;
         GPU_PRODUCTS.fetch_add(1, Relaxed);
         let products = if mode == 1 {
             let d = valid
@@ -604,6 +611,8 @@ fn device(
         return Ok((out, State::Device(Box::new(state))));
     }
     let inputs: Vec<_> = grids.into_iter().flatten().collect();
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    l.check_host(double, valid.len(), Mode::Forward)?;
     GPU_SOLVES.fetch_add(1, Relaxed);
     let mus = if let Some(t) = target.filter(|_| scale_mu) {
         inputs
@@ -683,42 +692,75 @@ fn device(
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 const QUADRATIC_LAYOUT: u32 = 1 << 16;
 
+fn cuda_mode(mode: u32) -> Result<Mode, &'static str> {
+    match mode {
+        0 => Ok(Mode::Forward),
+        1 => Ok(Mode::Jvp),
+        2 => Ok(Mode::Vjp),
+        3 => Ok(Mode::PhaseOne),
+        _ => Err("invalid CUDA mode"),
+    }
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl Layout {
+    fn check_host(&self, double: bool, batch: usize, mode: Mode) -> Result<(), String> {
+        let mut shape = Shape {
+            double,
+            quadratic: self.quadratic,
+            ..Shape::host(batch, self.nodes.len(), self.rows.len(), mode)
+        };
+        let mut count = 0;
+        for (j, &(i, _)) in self.rows.iter().enumerate() {
+            if j == 0 || self.rows[j - 1].0 != i {
+                count = 0;
+            }
+            count += 1;
+            if count > shape.peak {
+                shape.peak = count;
+                shape.stage = Some(i);
+            }
+            if !double && mode == Mode::Jvp {
+                let span = 2. * (self.nodes[i + 1] - self.nodes[i]);
+                if span != f64::from(span as f32) {
+                    shape.span_scratch = 2 * (j + 1);
+                }
+            }
+        }
+        let checks = shape.checks();
+        if checks.is_empty() {
+            Ok(())
+        } else {
+            Err(shape.diagnostic(&checks))
+        }
+    }
+}
+
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 fn cuda_sizes(
     double: bool,
     mode: u32,
-    batch: u32,
-    n: u32,
-    m: u32,
-    k: u32,
+    [batch, n, m, fixed, k]: [usize; 5],
     quadratic: bool,
 ) -> Result<[u32; 3], String> {
-    let stride = if double {
-        gpu::ParamsF64::products(batch as usize, n as usize, m as usize)
-            .map_err(device_error)?
-            .stride
-    } else {
-        2 + 12 * n + 8 * m
+    let shape = Shape {
+        double,
+        tensor: true,
+        fixed,
+        peak: k,
+        quadratic,
+        ..Shape::host(batch, n, m, cuda_mode(mode)?)
     };
-    let width = match mode {
-        0 => k.max(n + 4),
-        1 if !double => 1 + 3 * n + 6 * m,
-        _ => 1 + 3 * n + 4 * m,
-    };
-    let stride = stride
-        + if quadratic {
-            1 + n * if double { 11 } else { 8 }
-        } else {
-            0
-        };
-    let costs = if quadratic { 1 + 5 * (n - 1) } else { 0 };
-    let width = width + if mode == 0 { 0 } else { costs };
-    let limit = if double { 1 << 25 } else { 1 << 26 };
-    if u64::from(batch) * u64::from(stride + width.max(1 + 3 * n + 4 * m + costs)) > limit {
-        return Err("CUDA allocation limit exceeded".into());
+    let checks = shape.checks();
+    if !checks.is_empty() {
+        return Err(shape.diagnostic(&checks));
     }
-    let node_width = if double { 3 } else { 5 };
-    Ok([stride, width, 3 + node_width * n + m])
+    let w = shape.workspace();
+    Ok([
+        w.stride as u32,
+        w.width as u32,
+        (3 + if double { 3 * n } else { 5 * n } + m) as u32,
+    ])
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -797,6 +839,46 @@ fn launch_device(
 
 #[pymodule]
 mod _native {
+    #[pyfunction]
+    fn cuda_limits(
+        py: Python<'_>,
+        double: bool,
+        tensor: bool,
+        mode: u32,
+        dims: [usize; 6],
+        quadratic: bool,
+        stage: Option<usize>,
+    ) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
+        let [batch, n, m, fixed, peak, span_scratch] = dims;
+        let mode = cuda_mode(mode).map_err(PyValueError::new_err)?;
+        let shape = Shape {
+            double,
+            tensor,
+            fixed,
+            peak,
+            quadratic,
+            stage,
+            span_scratch,
+            ..Shape::host(batch, n, m, mode)
+        };
+        let w = shape.workspace();
+        let checks = shape.checks();
+        let result = pyo3::types::PyDict::new(py);
+        result.set_item("max_supported_rows", shape.ceiling())?;
+        result.set_item("max_rows_for_batch", shape.max_rows_for_batch())?;
+        result.set_item("max_batch", shape.max_batch())?;
+        result.set_item("stage_cap", shape.stage_cap())?;
+        result.set_item("stride", w.stride)?;
+        result.set_item("io_words", w.width)?;
+        result.set_item("budget_bytes", BUDGET)?;
+        result.set_item("budget_words", w.budget_words)?;
+        result.set_item("limiting_checks", &checks)?;
+        if !checks.is_empty() {
+            result.set_item("error", shape.diagnostic(&checks))?;
+        }
+        Ok(result)
+    }
+
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[pymodule_export]
     use super::ffi::jerk::jerk_cuda_launch;
@@ -903,16 +985,6 @@ mod _native {
         let (batch, n, m, fixed, k) = dims;
         let quadratic = k & QUADRATIC_LAYOUT != 0;
         let k = k & !QUADRATIC_LAYOUT;
-        if !(1..=65536).contains(&batch)
-            || !(2..=1024).contains(&n)
-            || m > 8192
-            || fixed > n
-            || k > m
-            || k * (n - 1) < m
-            || fixed + 4 * m == 0
-        {
-            return Err(PyValueError::new_err("invalid CUDA dimensions"));
-        }
         let torch = py.import(pyo3::intern!(py, "torch"))?;
         let tensor_type = torch.getattr(pyo3::intern!(py, "Tensor"))?;
         let tensors = [state, io, p, y, mask, layout];
@@ -947,8 +1019,13 @@ mod _native {
         } else {
             0
         };
-        let [stride, width, layout_size] =
-            cuda_sizes(double, mode, batch, n, m, k, quadratic).map_err(PyValueError::new_err)?;
+        let [stride, width, layout_size] = cuda_sizes(
+            double,
+            mode,
+            [batch, n, m, fixed, k].map(|x| x as usize),
+            quadratic,
+        )
+        .map_err(PyValueError::new_err)?;
         let lanes = |size: u32| u64::from(batch) * u64::from(size);
         let sizes = [
             lanes(stride),

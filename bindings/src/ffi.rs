@@ -377,12 +377,6 @@ impl FramePrefix {
         let double = dtype == F64;
         let packed = double && mode == 1;
         if mode > 2
-            || !(2..=1024).contains(&n)
-            || m > 8192
-            || fixed > n
-            || fixed + 4 * m == 0
-            || k > m
-            || k * (n - 1) < m
             || self.args.len != if mode == 0 { 2 } else { 4 }
             || self.rets.len
                 != if mode == 0 {
@@ -399,11 +393,18 @@ impl FramePrefix {
         let &[batch, _] = dims else {
             return Err("expected a CUDA matrix".into());
         };
-        if !(1..=65536).contains(&batch) {
-            return Err("invalid CUDA batch".into());
-        }
-        let [stride, width, layout_size] =
-            super::cuda_sizes(double, mode, batch as u32, n, m, k, quadratic)?;
+        let [stride, width, layout_size] = super::cuda_sizes(
+            double,
+            mode,
+            [
+                usize::try_from(batch).map_err(|_| "invalid CUDA batch")?,
+                n as usize,
+                m as usize,
+                fixed as usize,
+                k as usize,
+            ],
+            quadratic,
+        )?;
         let ptr = |list: &Buffers, i, dtype, shape: &[i64]| -> Checked<usize> {
             let (b, dims) = self.buffer(list, i, dtype)?;
             if dims != shape

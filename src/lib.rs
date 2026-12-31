@@ -18,6 +18,7 @@ pub mod budget;
 pub mod cone;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod cuda_limits;
 pub mod duration;
 pub mod dynamics;
 pub mod grid;
