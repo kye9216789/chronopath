@@ -1,5 +1,6 @@
 """World-coordinate tensor dynamics. Warm static geometry before CUDA capture."""
 
+from collections.abc import Sequence
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from functools import lru_cache
@@ -21,7 +22,8 @@ from .nurbs import _compatible
 def _torch_constant(data, shape, dtype, device):
     import torch
 
-    return torch.tensor(data, dtype=dtype, device=device).reshape(shape)
+    with torch.inference_mode(False), torch.no_grad():
+        return torch.tensor(data, dtype=dtype, device=device).reshape(shape)
 
 
 def _constant(value, q, xp):
@@ -242,9 +244,19 @@ def torque_rows(
     return xp.where(good[..., None], rows, _constant_rows(good, xp.zeros_like(q), xp))
 
 
+def _configuration(robot, q):
+    xp = _compatible(q)
+    if q.dtype not in (xp.float32, xp.float64):
+        raise TypeError("expected float32 or float64 configurations")
+    if not robot.dof or q.shape[-1:] != (robot.dof,):
+        raise ValueError("expected (..., dof) configurations")
+    valid = xp.isfinite(q).all(-1)
+    return xp, valid, xp.where(valid[..., None], q, 0.0)
+
+
 def forward_kinematics(robot, q, frame):
     """Return world rotation and position of a named link origin."""
-    xp, valid, (q,) = _states(robot, q)
+    xp, valid, q = _configuration(robot, q)
     poses, _, _ = _kinematics(robot, q, xp)
     if frame not in poses:
         raise ValueError("unknown link frame")
@@ -255,18 +267,23 @@ def forward_kinematics(robot, q, frame):
     )
 
 
-def _frame(robot, q, frame, p_local, xp):
-    poses, steps, zero = _kinematics(robot, q, xp)
-    if frame not in poses:
-        raise ValueError("unknown link frame")
+def _local_point(p_local, q, xp):
+    if p_local is None:
+        return None
+    raw = np.asarray(p_local)
+    if raw.dtype.kind not in "iuf":
+        raise TypeError("expected real integer or floating-point local coordinates")
+    point = np.asarray(raw, dtype=np.float64)
+    if point.shape != (3,) or not np.isfinite(point).all():
+        raise ValueError("expected a finite local 3-vector")
+    return _constant(point, q, xp)
+
+
+def _point_jacobian(frame, point, poses, steps, zero, n, xp):
     arm = zero
-    if p_local is not None:
-        point = np.asarray(p_local, dtype=float)
-        if point.shape != (3,) or not np.isfinite(point).all():
-            raise ValueError("expected a finite local 3-vector")
-        point = _constant(point, q, xp)
+    if point is not None:
         arm = arm + _rotate(poses[frame][0], point)
-    linear, angular = [zero] * robot.dof, [zero] * robot.dof
+    linear, angular = [zero] * n, [zero] * n
     for joint, link, i, axis, offset, pivot in reversed(steps):
         if link.name != frame:
             continue
@@ -282,9 +299,62 @@ def _frame(robot, q, frame, p_local, xp):
 
 def frame_jacobian(robot, q, frame, *, p_local=None):
     """World-aligned (..., 6, dof) Jacobian, linear then angular."""
-    xp, valid, (q,) = _states(robot, q)
-    J = _frame(robot, q, frame, p_local, xp)
+    xp, valid, q = _configuration(robot, q)
+    poses, steps, zero = _kinematics(robot, q, xp)
+    if frame not in poses:
+        raise ValueError("unknown link frame")
+    point = _local_point(p_local, q, xp)
+    J = _point_jacobian(frame, point, poses, steps, zero, q.shape[-1], xp)
     return xp.where(valid[..., None, None], J, float("nan"))
+
+
+jacobian = frame_jacobian
+
+
+def kinematics_and_jacobian(robot, q, frames=None, *, p_local=None):
+    """Return ((R, t), J) in world coordinates from one outward traversal.
+
+    For float32/64 NumPy, Torch or JAX q of shape (*B, n) and a link name,
+    the trailing shapes are (3, 3), (3,) and (6, n) (linear then angular).
+    A nonempty sequence adds a frame axis after *B in order, including
+    duplicates. None selects all model links, root first. The finite local
+    3-vector shifts only J. Poses stay at link origins. Nonfinite lanes
+    return NaNs. Keep robot, frames and p_local static under JIT.
+    """
+    xp, valid, q = _configuration(robot, q)
+    single = isinstance(frames, str)
+    if single:
+        names = (frames,)
+    elif frames is None:
+        names = tuple(link.name for link in robot.links)
+    elif isinstance(frames, Sequence) and not isinstance(frames, bytes):
+        names = tuple(frames)
+    else:
+        raise TypeError("expected a link name or sequence of names")
+    if not names or not all(isinstance(name, str) for name in names):
+        raise ValueError("expected a nonempty sequence of link names")
+    point = _local_point(p_local, q, xp)
+    poses, steps, zero = _kinematics(robot, q, xp)
+    if any(name not in poses for name in names):
+        raise ValueError("unknown link frame")
+    jacobians = [
+        _point_jacobian(name, point, poses, steps, zero, q.shape[-1], xp)
+        for name in names
+    ]
+    if single:
+        R, t = poses[names[0]]
+        J = jacobians[0]
+    else:
+        shape = q.shape[:-1] + (3, 3)
+        R = xp.stack([xp.broadcast_to(poses[name][0], shape) for name in names], -3)
+        t = xp.stack([poses[name][1] for name in names], -2)
+        J = xp.stack(jacobians, -3)
+        valid = valid[..., None]
+    mask = valid[..., None, None]
+    return (
+        xp.where(mask, R, float("nan")),
+        xp.where(valid[..., None], t, float("nan")),
+    ), xp.where(mask, J, float("nan"))
 
 
 def _metric_factor(S, n, dtype):
