@@ -22,7 +22,8 @@ from .nurbs import _compatible
 def _torch_constant(data, shape, dtype, device):
     import torch
 
-    return torch.tensor(data, dtype=dtype, device=device).reshape(shape)
+    with torch.inference_mode(False), torch.no_grad():
+        return torch.tensor(data, dtype=dtype, device=device).reshape(shape)
 
 
 def _constant(value, q, xp):
@@ -269,7 +270,10 @@ def forward_kinematics(robot, q, frame):
 def _local_point(p_local, q, xp):
     if p_local is None:
         return None
-    point = np.asarray(p_local, dtype=float)
+    raw = np.asarray(p_local)
+    if raw.dtype.kind not in "iuf":
+        raise TypeError("expected real integer or floating-point local coordinates")
+    point = np.asarray(raw, dtype=np.float64)
     if point.shape != (3,) or not np.isfinite(point).all():
         raise ValueError("expected a finite local 3-vector")
     return _constant(point, q, xp)

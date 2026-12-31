@@ -163,6 +163,24 @@ def test_bad_point(point):
         rnea.kinematics_and_jacobian(ROBOT, np.zeros(3), p_local=point)
 
 
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    "point",
+    [
+        np.array([complex(1, np.inf), 0, 0]),
+        np.array([complex(1, np.nan), 0, 0]),
+        np.array([complex(1, 2), 0, 0]),
+        (True, False, True),
+        ("1", "2", "3"),
+        np.array([1, 2, 3], dtype=object),
+    ],
+)
+def test_nonreal_point(point):
+    for fn in (rnea.kinematics_and_jacobian, rnea.frame_jacobian, rnea.jacobian):
+        with pytest.raises(TypeError):
+            fn(ROBOT, np.zeros(3), "tool", p_local=point)
+
+
 @pytest.mark.parametrize(
     "q",
     [
@@ -208,6 +226,29 @@ if find_spec("torch") is not None:
                 torch.cuda.set_sync_debug_mode(previous)
         if dtype == np.float32 and torch.backends.mps.is_available():
             check_parity(lambda x: torch.as_tensor(x, device="mps"), dtype)
+
+    @pytest.mark.parametrize(
+        "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    )
+    @pytest.mark.parametrize("point", [None, POINT])
+    def test_autograd_after_inference(device, point):
+        q = torch.tensor([0.2, -0.3, 0.4], device=device, dtype=torch.float64)
+
+        def evaluate():
+            (R, t), J = rnea.kinematics_and_jacobian(ROBOT, q, p_local=point)
+            return R.sum() + t.sum() + J.sum()
+
+        rnea._torch_constant.cache_clear()
+        if point is not None:
+            rnea.kinematics_and_jacobian(ROBOT, q)
+        with torch.inference_mode():
+            evaluate()
+        q.requires_grad_()
+        evaluate().backward()
+        assert torch.isfinite(q.grad).all()
+        rnea._torch_constant.cache_clear()
+        (expected,) = torch.autograd.grad(evaluate(), q)
+        torch.testing.assert_close(q.grad, expected, rtol=0, atol=0)
 
     def test_gradcheck():
         q = torch.tensor([0.2, -0.3, 0.4], dtype=torch.float64, requires_grad=True)
