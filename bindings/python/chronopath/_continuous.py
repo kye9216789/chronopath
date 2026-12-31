@@ -57,6 +57,13 @@ class Checker:
     axes: object = None
     strict: bool = False
     acceleration: bool = False
+    index: int = 0
+
+    @property
+    def missing_contract(self):
+        if not self.constant and not self.acceleration and self.bounds is None:
+            return "vlim_interval" if self.conic is None else "continuous_bounds"
+        return None
 
 
 def strict_params(constraint):
@@ -158,6 +165,7 @@ def checker(c, index, *, strict=False):
         axes,
         strict,
         acceleration,
+        index,
     )
 
 

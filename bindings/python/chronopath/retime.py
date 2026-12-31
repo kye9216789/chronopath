@@ -13,6 +13,14 @@ from .paths import PiecewisePolynomial, _namespace
 from .nurbs import DynamicNurbsPath
 
 
+def __getattr__(name):
+    if name == "EnclosureError":
+        from .validation import EnclosureError
+
+        return EnclosureError
+    raise AttributeError(name)
+
+
 class RetimeStatus(str, Enum):
     Ok = "Ok"
     InvalidInput = "InvalidInput"
@@ -599,6 +607,7 @@ def retime(
     backend="cpu",
     return_data=False,
     certify: str | None = None,
+    strict_enclose: bool = False,
     safety_margin: float = 0.0,
 ):
     """Solve a path or a list of exact paths sharing one grid and constraints.
@@ -612,6 +621,9 @@ def retime(
     preserves the lower side. Tensor caps require a matching FP64 path,
     positive mu and an explicit host grid.
     Certification checks the original limits, including the last executed u.
+    With certify="enclose", strict_enclose raises EnclosureError after all
+    available trajectories are checked. Inspect error.result for original
+    statuses. Solver failures without a trajectory have no report.
 
     Positive mu uses the array backend of the path. Supply a fixed host
     grid for AD. During JAX tracing inspect diagnostics.converged at runtime.
@@ -620,6 +632,9 @@ def retime(
     bounds. The added redundant sides also contribute to the barrier.
     A successful nonmonotone greedy profile need not minimize time.
     """
+    from .validation import _validate_strict, _require_proof
+
+    _validate_strict(strict_enclose, certify, "certify")
     batch = isinstance(path, (list, tuple))
     paths = [_geometry(p) for p in path] if batch else [_geometry(path)]
     if batch and not paths:
@@ -678,7 +693,7 @@ def retime(
 
         if certify not in ("sample", "enclose") or parametrizer != "const_accel":
             raise ValueError("expected sample or enclose with constant acceleration")
-        _physical_constraints(constraints)
+        _physical_constraints(constraints, enclose=certify == "enclose")
 
     try:
         result = _solve(
@@ -721,11 +736,14 @@ def retime(
             )
             return replace(r, diagnostics=replace(r.diagnostics, internode=report))
 
-        return (
+        result = (
             [checked(r) for r in result]
             if isinstance(result, list)
             else checked(result)
         )
+        if strict_enclose:
+            lanes = result if batch else (result,)
+            _require_proof(tuple(r.diagnostics.internode for r in lanes), result)
 
     return result
 
