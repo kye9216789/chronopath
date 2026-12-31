@@ -693,7 +693,7 @@ def retime(
 
         if certify not in ("sample", "enclose") or parametrizer != "const_accel":
             raise ValueError("expected sample or enclose with constant acceleration")
-        _physical_constraints(constraints)
+        _physical_constraints(constraints, enclose=certify == "enclose")
 
     try:
         result = _solve(

@@ -1,3 +1,4 @@
+import pickle
 import runpy
 import subprocess
 import sys
@@ -145,6 +146,81 @@ def test_clock_escape():
     issue = caught.value.unproven_constraints[0]
     assert (issue.index, issue.kind, issue.code) == (None, "clock", "clock_uncertain")
     assert "outside profile" in issue.detail
+
+
+def test_missing_bounds_preserve_clock_blocker():
+    curve = ta.ParametrizeConstAccel(path, np.array([0.0, 0.21]), np.array([1.0, 0.0]))
+    rows = [*constraints(False, effort=4.0), velocity]
+    with pytest.raises(EnclosureError) as caught:
+        cp.verify_between_nodes(path, curve, rows, strict_enclose=True)
+    stage = caught.value.report.stages[0]
+    assert stage.verdict == "sampled" and stage.reasons == (
+        "missing continuous_bounds",
+    )
+    assert {(i.index, i.kind, i.code) for i in caught.value.unproven_constraints} == {
+        (None, "clock", "clock_uncertain"),
+        (0, "constraint", "missing_continuous_bounds"),
+        (1, "constraint", "missing_continuous_bounds"),
+        (2, "constraint", "unassessed"),
+    }
+
+
+def test_missing_bounds_preserve_path_blocker():
+    _, cone = constraints(False)
+    with pytest.raises(EnclosureError) as caught:
+        cp.verify_between_nodes(tray["Slide"](), profile, [cone], strict_enclose=True)
+    stage = caught.value.report.stages[0]
+    assert stage.reasons == ("TrayCone[0]: missing continuous_bounds",)
+    assert {(i.index, i.kind, i.code) for i in caught.value.unproven_constraints} == {
+        (None, "path", "missing_path_coverage"),
+        (0, "constraint", "missing_continuous_bounds"),
+    }
+
+
+def test_uncertified_domain_skips_box_providers():
+    plain = tray["Slide"]()
+    curve = ta.ParametrizeConstAccel(plain, np.array([0.0, 0.21]), np.array([1.0, 0.0]))
+    _, cone = constraints(False, effort=4.0)
+    varying = c.JointVelocityConstraintVarying(
+        lambda s: [3.0], vlim_interval=lambda a, b: pytest.fail("outside coverage")
+    )
+    report = cp.verify_between_nodes(plain, curve, [cone, varying])
+    assert {(i.index, i.code) for i in report.unproven_constraints} == {
+        (None, "clock_uncertain"),
+        (None, "missing_path_coverage"),
+        (0, "missing_continuous_bounds"),
+        (1, "unassessed"),
+    }
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    "name", ["continuous_bounds", "continuous_params", "vlim_interval"]
+)
+def test_noncallable_provider_with_missing_bounds(strict, name):
+    torque, cone = constraints(False, effort=4.0)
+    rows = [torque, cone]
+    if name == "vlim_interval":
+        rows.append(c.JointVelocityConstraintVarying(lambda s: [3.0]))
+    setattr(torque if name == "continuous_bounds" else rows[-1], name, 42)
+    with pytest.raises(TypeError, match=name):
+        solve(path, rows, strict_enclose=strict)
+    with pytest.raises(TypeError, match=name):
+        cp.verify_between_nodes(path, profile, rows, strict_enclose=strict)
+
+
+@pytest.mark.parametrize("curve", [path, ta.PolynomialPath([0.0, 1.0], 0.0, 1.5)])
+def test_exact_violation_and_error_pickle(curve):
+    row = c.LinearConstraint(xbound=np.array([0.0, 0.5]))
+    with pytest.raises(EnclosureError) as caught:
+        cp.verify_between_nodes(curve, profile, [row], strict_enclose=True)
+    error = caught.value
+    assert [(i.code, i.row) for i in error.unproven_constraints] == [
+        ("violated", (1, 1))
+    ]
+    restored = pickle.loads(pickle.dumps(error))
+    assert type(restored) is EnclosureError and str(restored) == str(error)
+    assert vars(restored) == vars(error)
 
 
 def test_batch_preserves_missing_evidence_and_checks_later_lanes():

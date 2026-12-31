@@ -118,6 +118,9 @@ class EnclosureError(RuntimeError):
         ]
         super().__init__("Enclosure failed: " + ", ".join(descriptions))
 
+    def __reduce__(self):
+        return type(self), (self.reports, self.result)
+
 
 def _validate_strict(strict, mode, option):
     if not isinstance(strict, bool):
@@ -726,7 +729,18 @@ def _join_checks(pieces, s, x, limits):
                     yield stage, ("sampled", None)
 
 
-def _physical_constraints(values, *, strict=False):
+def _validate_providers(constraint):
+    from .toppra.constraint import RobustLinearConstraint
+
+    for name in ("continuous_bounds", "continuous_params", "vlim_interval"):
+        provider = getattr(constraint, name, None)
+        if provider is not None and not callable(provider):
+            raise TypeError(f"{name} must be callable")
+    if isinstance(constraint, RobustLinearConstraint):
+        _validate_providers(constraint.base_constraint)
+
+
+def _physical_constraints(values, *, strict=False, enclose=False):
     from ._continuous import UNSUPPORTED, Checker, checker, strict_params
     from .toppra.constraint.constraint import _validate_constraints
 
@@ -744,6 +758,8 @@ def _physical_constraints(values, *, strict=False):
     indices = {}
     rows = []
     for index, c in enumerate(values):
+        if enclose:
+            _validate_providers(c)
         kind = {
             JointAccelerationConstraint: "alim",
             JointVelocityConstraint: "vlim",
@@ -782,8 +798,8 @@ def _physical_constraints(values, *, strict=False):
     return limits, indices
 
 
-def _constraints(values, *, strict=False, with_indices=False):
-    limits, indices = _physical_constraints(values, strict=strict)
+def _constraints(values, *, strict=False, with_indices=False, enclose=False):
+    limits, indices = _physical_constraints(values, strict=strict, enclose=enclose)
     physical = {
         kind: c if kind in ("tau_lim", "varying", "rows") else _host(getattr(c, kind))
         for kind, c in limits.items()
@@ -1096,38 +1112,35 @@ def _clock_range(s, i, rate, clock):
     return right, execution, None
 
 
-def _coverage(path, poly, pieces, limits, s, x, clock, i, rate, z, row, fields, depth):
-    from ._enclosure import prove
-
-    if row.missing_contract:
-        return f"missing {row.missing_contract}"
+def _row_domain(poly, pieces, limits, s, clock, i, rate, issue):
     grid = s[i : i + 2]
     right = grid[1]
     execution = None
+    coverage = None
     if poly is None or grid[0] < poly[0][0] or right > poly[0][-1]:
-        return "missing certified path coverage"
+        coverage = "missing certified path coverage"
+        issue("path", "missing_path_coverage", coverage)
     if clock is not None:
         dtype = np.float32 if clock[2] else np.float64
-        if any(
+        if poly is not None and any(
             0 < abs(k) < np.finfo(dtype).tiny
             for knots in (grid, poly[0])
             for k in knots
         ):
-            return "uncertain clock precision"
-        right, execution, reason = _clock_range(s, i, rate, clock)
+            reason = "uncertain clock precision"
+        else:
+            right, execution, reason = _clock_range(s, i, rate, clock)
+        if not reason and not coverage:
+            if right > poly[0][-1]:
+                reason = "clock outside path domain"
+            elif right > grid[1] and any(
+                _join_checks(pieces, (grid[1], right), None, limits)
+            ):
+                reason = "uncertain clock join"
         if reason:
-            return reason
-        if right > poly[0][-1]:
-            return "clock outside path domain"
-        if right > grid[1] and any(
-            _join_checks(pieces, (grid[1], right), None, limits)
-        ):
-            return "uncertain clock join"
-    if not prove(
-        path, poly, grid, x[i : i + 2], rate, execution, right, z, fields, row, depth
-    ):
-        return "inconclusive enclosure"
-    return None
+            issue("clock", "clock_uncertain", reason)
+            coverage = coverage or reason
+    return right, execution, coverage
 
 
 def _enclosed_inputs(path, value, constraints):
@@ -1211,6 +1224,18 @@ class _StageIssues:
             issue = StageIssue(source, name, "constraint", code, detail, row)
         self.items[issue] = None
 
+    def summary(self):
+        violated = {
+            item.index
+            for item in self.items
+            if item.code == "violated" and item.index is not None
+        }
+        return tuple(
+            item
+            for item in self.items
+            if item.code != "loose_bounds" or item.index not in violated
+        )
+
     def join(self, verdict):
         code = "violated" if verdict == "violated" else "path_join_unknown"
         self("path", code, "path join")
@@ -1263,6 +1288,7 @@ def _enclosed_stage(
     second_order,
     issue,
     indices,
+    missing,
 ):
     from ._enclosure import prove_enclosed
 
@@ -1281,6 +1307,8 @@ def _enclosed_stage(
                     not position or second_order and not tangent
                 ):
                     return "uncertain clock join"
+    if missing:
+        return f"missing {missing[0][1]}"
     failed = prove_enclosed(
         path,
         grid,
@@ -1371,7 +1399,9 @@ def verify_between_nodes(
             mismatch |= not np.array_equal(value.sd, np.sqrt(x)) or not np.array_equal(
                 value.sdd, u
             )
-    limits, indices = _constraints(constraints, strict=enclosed, with_indices=True)
+    limits, indices = _constraints(
+        constraints, strict=enclosed, with_indices=True, enclose=method == "enclose"
+    )
     pieces = _pieces(path)
     poly = _polynomial(pieces)
     if "varying" in limits or "rows" in limits:
@@ -1455,8 +1485,6 @@ def verify_between_nodes(
         if enclosed and method == "enclose":
             if mismatch:
                 reason = "inconsistent profile speeds or controls"
-            elif missing:
-                reason = f"missing {missing[0][1]}"
             else:
                 reason = _enclosed_stage(
                     path,
@@ -1473,42 +1501,46 @@ def verify_between_nodes(
                     second_order,
                     issue,
                     indices,
+                    missing,
                 )
             if reason:
-                reasons.append(reason)
                 if mismatch or "clock" in reason:
                     issue("clock", "clock_uncertain", reason)
+                if missing and not mismatch:
+                    reason = f"missing {missing[0][1]}"
+                reasons.append(reason)
             else:
                 checks.append(("proven", None))
+        if extended and not enclosed and method == "enclose":
+            from ._enclosure import prove
+
+            right, execution, coverage = _row_domain(
+                poly, pieces, limits, s, clock, i, rates[i], issue
+            )
         label = labels[i, j]
         for row, fields, gaps in extended:
             selection = slice(i * z.shape[1], (i + 1) * z.shape[1])
             if not enclosed and method == "enclose":
-                reason = _coverage(
+                if row.missing_contract:
+                    reasons.append(f"{row.name}: missing {row.missing_contract}")
+                elif coverage:
+                    reasons.append(f"{row.name}: {coverage}")
+                    issue(row.index, "unassessed", coverage)
+                elif not prove(
                     path,
                     poly,
-                    pieces,
-                    limits,
-                    s,
-                    x,
-                    clock,
-                    i,
+                    s[i : i + 2],
+                    x[i : i + 2],
                     rates[i],
+                    execution,
+                    right,
                     z.ravel(),
-                    row,
                     fields,
+                    row,
                     depth,
-                )
-                if reason:
-                    reasons.append(f"{row.name}: {reason}")
-                    if "clock" in reason:
-                        issue("clock", "clock_uncertain", reason)
-                        issue(row.index, "unassessed", reason)
-                    elif reason == "missing certified path coverage":
-                        issue("path", "missing_path_coverage", reason)
-                        issue(row.index, "unassessed", reason)
-                    elif not row.missing_contract:
-                        issue(row.index, "loose_bounds", reason)
+                ):
+                    reasons.append(f"{row.name}: inconclusive enclosure")
+                    issue(row.index, "loose_bounds", "inconclusive enclosure")
             for name, values, component in gaps:
                 local = values[selection]
                 if np.isnan(local).any() or np.isneginf(local).any():
@@ -1565,7 +1597,7 @@ def verify_between_nodes(
                 exact,
                 tuple(reasons),
                 label if verdict == "violated" else None,
-                tuple(issue.items),
+                issue.summary(),
             )
         )
     report = InterNodeReport(tuple(stages))
