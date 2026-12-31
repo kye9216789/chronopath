@@ -1,4 +1,4 @@
-"""CP-28 raw FP32 products, including seeds on opposite ends of the range."""
+"""Raw FP32 products, including seeds on opposite ends of the range."""
 
 from dataclasses import replace
 

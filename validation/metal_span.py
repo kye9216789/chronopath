@@ -1,4 +1,4 @@
-"""CP-28 / CP-39. Re-solve the two-free-node stationarity equations.
+"""Re-solve the two-free-node stationarity equations.
 
 Run with the installed wheel using python -I validation/metal_span.py.
 The CPU product is diagnostic. Only its primal initializes Decimal Newton.

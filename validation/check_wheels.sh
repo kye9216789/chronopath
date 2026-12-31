@@ -51,6 +51,10 @@ case $(uname -sm) in
         export CARGO_PROFILE_RELEASE_STRIP=none
         ;;
     "Linux x86_64") accelerator=cuda ;;
+    "Linux aarch64")
+        $qualify_only || { echo "Linux aarch64 supports qualification only" >&2; exit 2; }
+        accelerator=cpu
+        ;;
     *) echo "Unsupported wheel platform" >&2; exit 2 ;;
 esac
 d=$(mktemp -d "${TMPDIR:-/tmp}/chronopath.XXXXXXXX")
@@ -62,8 +66,10 @@ check_linkage() {
             END {if (NR < 2) exit 1}'
         return
     fi
-    ldd "$1" | awk >&2 '{print; sub(/^.*\//,"",$1)}
-        $1 !~ /^(linux-vdso\.so\.1|libgcc_s\.so\.1|libm\.so\.6|libc\.so\.6|ld-linux-x86-64\.so\.2)$/ || /not found/ {exit 1}
+    local loader=ld-linux-x86-64.so.2
+    if [[ $(uname -m) == aarch64 ]]; then loader=ld-linux-aarch64.so.1; fi
+    ldd "$1" | awk -v loader="$loader" >&2 '{print; sub(/^.*\//,"",$1)}
+        $1 != loader && $1 !~ /^(linux-vdso\.so\.1|libgcc_s\.so\.1|libm\.so\.6|libc\.so\.6|libdl\.so\.2|libpthread\.so\.0|librt\.so\.1)$/ || /not found/ {exit 1}
         END {if (!NR) exit 1}'
 }
 single_wheel() {
@@ -257,7 +263,7 @@ for filename, name in zip(sys.argv[1:], ("chronopath", "chronopath-toppra-compat
         extras = {r.name: r.specifier for r in requirements if r.marker and r.marker.evaluate({"extra": "jax"})}
         assert extras == {"jax": SpecifierSet(">=0.12.0"), "jaxlib": SpecifierSet(">=0.12.0,<=0.12.2"),
                           "scipy": SpecifierSet(">=1.13")}, extras
-        policy = "macosx_15_0_arm64" if platform.system() == "Darwin" else r"manylinux_2_\d+_x86_64"
+        policy = "macosx_15_0_arm64" if platform.system() == "Darwin" else rf"manylinux_2_\d+_{platform.machine()}"
         assert all(re.fullmatch(policy, t.platform) for t in tags), tags
     else:
         assert required == {f"chronopath=={core}", "scipy>=1.13"}, required

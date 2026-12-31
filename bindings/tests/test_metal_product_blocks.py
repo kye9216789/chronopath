@@ -1,4 +1,4 @@
-"""CP-28 componentwise checks for weak rows and independent solves."""
+"""Componentwise checks for weak rows and independent solves."""
 
 from dataclasses import replace
 from decimal import Decimal as D, localcontext

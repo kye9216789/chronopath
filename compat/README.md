@@ -1,9 +1,31 @@
 ChronoPath compatibility for toppra
 ===================================
 
+In a fresh CPython 3.12 environment without upstream `toppra`, install the
+downloaded wheels for your platform. For Linux x86-64, run
+
+```sh
+python3.12 -m pip install ./chronopath-0.2.0-cp312-cp312-manylinux_2_28_x86_64.whl ./chronopath_toppra_compat-0.2.0-py3-none-any.whl
+```
+
+Both Linux wheels require glibc 2.28 or later. For CPU-only Linux Arm64,
+use `chronopath-0.2.0-cp312-cp312-manylinux_2_28_aarch64.whl`. On Apple
+Silicon with macOS 15 or later, use
+`chronopath-0.2.0-cp312-cp312-macosx_15_0_arm64.whl` for CPU and Metal.
+Linux x86-64 supports CPU and CUDA. CUDA requires an NVIDIA driver and
+NVRTC at runtime. Keep PyTorch cu132 and JAX CUDA 12 in separate environments.
+
+After publication, install from PyPI with the first command. Add the second
+for the optional drop-in API and SciPy spline support.
+
+```sh
+python3.12 -m pip install chronopath==0.2.0
+python3.12 -m pip install chronopath-toppra-compat==0.2.0
+```
+
 Install `chronopath-toppra-compat` in a fresh CPython 3.12 environment without upstream
 `toppra` because both packages write to the same namespace. Installation
-requires `chronopath==0.1.0` and pulls in SciPy 1.13 or later for spline interpolation.
+requires `chronopath==0.2.0` and pulls in SciPy 1.13 or later for spline interpolation.
 The core wheel alone requires only NumPy 1.26 or later and exposes `chronopath.toppra`.
 Its torch and jax extras are optional.
 

@@ -193,7 +193,7 @@ def torque_rows(
     reversal="tighten",
     stops=None,
 ):
-    """Finite torque intervals with CP-65 endpoint and reversal semantics."""
+    """Finite torque intervals with endpoint and reversal semantics."""
     if reversal not in ("tighten", "zero"):
         raise ValueError("expected tighten or zero")
     xp, valid, (q, v, h) = _states(robot, q, q_s, q_ss)

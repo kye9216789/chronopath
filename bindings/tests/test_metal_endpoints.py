@@ -1,4 +1,4 @@
-"""CP-28 endpoint rows with disparate states and correlated directions."""
+"""Endpoint rows with disparate states and correlated directions."""
 
 import numpy as np
 import pytest
@@ -83,8 +83,6 @@ def test_rounded_reciprocal_seed():
     )
 
 
-# Decimal(210), original binary64 grid and represented FP32 rows. The CPU
-# JVP loses the residual in the last case (CP-39).
 @pytest.mark.parametrize("right", [False, True])
 @pytest.mark.parametrize(
     "e,h,joint,axis",

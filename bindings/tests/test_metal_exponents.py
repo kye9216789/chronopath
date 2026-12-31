@@ -1,4 +1,4 @@
-"""CP-28 mixed derivative range tests on identical binary32 inputs."""
+"""Mixed derivative range tests on identical binary32 inputs."""
 
 from dataclasses import replace
 
