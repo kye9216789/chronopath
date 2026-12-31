@@ -27,7 +27,8 @@ def solve(spec, params, terminal=None):
     internally (enable JAX x64), Metal uses FP32 and CUDA accepts either.
     Warm the static layout before CUDA graph capture.
     """
-    from ._smooth_v2 import Spec, solve as smooth
+    from ._smooth_v2 import Spec
+    from ._smooth_v2 import solve as smooth
 
     if isinstance(spec, Spec):
         y, code = smooth(spec, params)
@@ -38,6 +39,12 @@ def solve(spec, params, terminal=None):
     if params.dtype not in (xp.float32, xp.float64):
         raise TypeError("expected float32 or float64 parameters")
     batch = params.shape[:-1]
+    if spec.backend == "cuda" and params.ndim > 2 and xp.__name__ == "torch" and not params.is_contiguous():
+        from math import prod
+
+        from ._torch_layout import cuda_workspace
+
+        cuda_workspace(spec, params.dtype == xp.float64, prod(batch), 0)
     flat = params.reshape((-1, spec.inputs))
     promote = spec.backend == "cpu" and params.dtype == xp.float32
     if promote:
@@ -94,3 +101,99 @@ def retime(
             **options,
         )
     )
+
+
+class CudaLimits(NamedTuple):
+    route: str
+    dtype: str
+    mode: str
+    nodes: int
+    batch: int
+    inputs: int
+    actual_rows: int
+    limiting_checks: tuple[str, ...]
+    supported: bool
+    max_supported_rows: int | None = None
+    max_rows_for_batch: int | None = None
+    max_batch: int | None = None
+    stage_peak_rows: int | None = None
+    stage_peak_index: int | None = None
+    stage_cap: int | None = None
+    stride: int | None = None
+    io_words: int | None = None
+    io_bytes: int | None = None
+    scratch_bytes: int | None = None
+    budget_words: int | None = None
+    budget_bytes: int | None = None
+    faces: int | None = None
+
+
+def cuda_limits(spec, *, dtype, batch=1, mode="forward", route="tensor"):
+    """Query CUDA layout limits without probing a device or checking lane values.
+
+    Problem stride, IO and budget words are per lane. Byte counts cover the
+    batch. Scratch includes state and mode IO, excluding snapshots and outputs.
+    The static budget can reserve product space or exclude host FP64 cost
+    extensions. Row capacity holds span scratch fixed and assumes rows can be
+    redistributed. Host batch counts valid lanes. No free memory is checked.
+
+    Smooth rows count descriptors. Face-dependent native scratch queries
+    require a CUDA build. Hardware availability is independent of support.
+    """
+    from numbers import Integral
+
+    import numpy as np
+
+    from . import Problem, _native
+    from ._smooth_v2 import Spec
+    from ._torch_layout import cuda_dimensions
+
+    if isinstance(batch, bool) or not isinstance(batch, Integral) or batch < 1:
+        raise ValueError("batch must be a positive integer")
+    batch = int(batch)
+    if route not in ("tensor", "host"):
+        raise ValueError("expected tensor or host route")
+    modes = ("forward", "jvp", "vjp", "phase_one")
+    if mode not in modes:
+        raise ValueError("expected forward, jvp, vjp or phase_one")
+    code = modes.index(mode)
+    if str(dtype) in ("torch.float32", "torch.float64"):
+        dtype = str(dtype)[6:]
+    dtype = np.dtype(dtype)
+    if dtype not in (np.dtype("float64"), np.dtype("float32")):
+        raise TypeError("expected float32 or float64")
+    double = dtype.itemsize == 8
+    if not isinstance(spec, (Problem, Spec)):
+        raise TypeError("expected Problem or smooth endpoint Spec")
+    common = {"route": route, "dtype": dtype.name, "mode": mode, "batch": batch,
+                  "inputs": spec.inputs, "actual_rows": len(spec.rows)}
+    if isinstance(spec, Spec):
+        from itertools import takewhile
+
+        terminal = sum(1 for _ in takewhile(lambda r: r[1] == 3, reversed(spec.rows[:spec.m])))
+        cones = len(spec.rows) - spec.m
+        projected = 2 if cones and spec.rows[-1][1] == 3 else terminal * (terminal + 2)
+        faces = 2 * spec.m + cones + projected
+        checks = []
+        scratch = None
+        if not double or route != "tensor" or code == 3:
+            checks.append("smooth_requires_fp64_tensor_products_or_forward")
+        elif not hasattr(_native, "smooth_v2_forward_scratch_bytes"):
+            checks.append("native_scratch_unavailable")
+        else:
+            try:
+                scratch = spec.scratch(code, batch)
+            except (ValueError, OverflowError):
+                checks.append("smooth_dimensions_or_descriptors")
+        return CudaLimits(**common, nodes=spec.n, faces=faces, scratch_bytes=scratch,
+                          limiting_checks=tuple(checks), supported=not checks)
+    if code == 3 and (not double or route != "host" or spec.quadratic):
+        raise ValueError("phase_one requires a host float64 Problem without costs")
+    result = cuda_dimensions(spec, double, batch, code, route == "tensor").copy()
+    result.pop("error", None)
+    checks = tuple(result.pop("limiting_checks"))
+    width = result["io_words"]
+    return CudaLimits(**common, **result, nodes=len(spec.nodes),
+                      limiting_checks=checks, supported=not checks,
+                      io_bytes=batch * width * dtype.itemsize,
+                      scratch_bytes=batch * (result["stride"] + width) * dtype.itemsize)

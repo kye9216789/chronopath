@@ -7,14 +7,15 @@ solver from CPU FFI. JAX arrays remain on CPU and require no Metal plugin.
 from functools import partial
 from math import prod
 from types import SimpleNamespace
-import numpy as np
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.extend import core
 from jax.interpreters import ad, batching, mlir
 
 from . import Problem, _native, has_cuda
-from ._torch_layout import cuda_row_settings, cuda_stride, layout_data
+from ._torch_layout import cuda_row_settings, cuda_workspace, layout_data
 
 _TARGET = "chronopath_solve_v1"
 jax.ffi.register_ffi_target(
@@ -37,17 +38,17 @@ _prepared = SimpleNamespace(cache_clear=_native.clear_jax_cache)
 
 
 def _attributes(spec, mode, dtype=None):
-    return dict(
-        nodes=np.asarray(spec.nodes, dtype=np.float64),
-        kinds=np.asarray(
+    return {
+        "nodes": np.asarray(spec.nodes, dtype=np.float64),
+        "kinds": np.asarray(
             [("free", "stop", "fixed").index(k) for k in spec.kinds], dtype=np.uint8
         ),
-        rows=np.asarray(spec.rows, dtype=np.int64).ravel(),
-        options=np.asarray([spec.mu, spec.tolerance], dtype=np.float64),
-        settings=np.asarray(
+        "rows": np.asarray(spec.rows, dtype=np.int64).ravel(),
+        "options": np.asarray([spec.mu, spec.tolerance], dtype=np.float64),
+        "settings": np.asarray(
             [mode, (2 + int(dtype == np.float32)) if spec.quadratic else spec.backend == "metal", spec.iterations], dtype=np.uint64
         ),
-    )
+    }
 
 
 def _call(*args, spec, mode):
@@ -119,19 +120,8 @@ def _device_call(seed, *residual, spec, mode):
     n, m = len(spec.nodes), len(spec.rows)
     batch = prod(seed.shape[:-1])
     double = seed.dtype == np.float64
-    stride = cuda_stride(spec, double)
-    if not spec.inputs or n > 1024 or m > 8192 or not 1 <= batch <= 65536:
-        raise ValueError("invalid CUDA problem dimensions")
+    stride, width = cuda_workspace(spec, double, batch, mode)
     data, k = layout_data(spec, double)
-    width = (
-        max(n + 4, k)
-        if not mode
-        else 1 + 3 * n + (6 if mode == 1 and not double else 4) * m
-    )
-    if mode:
-        width += spec.cost_inputs
-    if batch * (stride + max(width, 1 + 3 * n + 4 * m + spec.cost_inputs)) > 1 << (25 if double else 26):
-        raise ValueError("CUDA allocation limit exceeded")
     result = spec.inputs if mode == 2 else spec.outputs
     shapes = [
         jax.ShapeDtypeStruct((batch, size), seed.dtype)
@@ -186,7 +176,7 @@ def _cuda_abstract(seed, *args, spec, mode):
     y = _abstract(seed, spec=spec, mode=mode)
     if mode in (1, 2):
         return y
-    stride = cuda_stride(spec, seed.dtype == np.float64)
+    stride, _ = cuda_workspace(spec, seed.dtype == np.float64, prod(seed.shape[:-1]), 0)
     return (
         y,
         seed.update(shape=seed.shape[:-1] + (stride,)),

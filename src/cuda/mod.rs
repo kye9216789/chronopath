@@ -38,33 +38,33 @@ pub struct ParamsF64 {
     pub width: u32,
 }
 
+use crate::cuda_limits::{Mode, Shape, Workspace};
+
+fn checked_workspace(shape: Shape) -> Result<Workspace, Error> {
+    match shape.checks().as_slice() {
+        [] => Ok(shape.workspace()),
+        ["workspace"] => Err(Error::Allocation),
+        _ => Err(Error::Shape),
+    }
+}
+
 impl ParamsF64 {
-    pub fn forward(batch: usize, nodes: usize, rows: usize) -> Result<Self, Error> {
-        if !(1..=65536).contains(&batch) || !(2..=1024).contains(&nodes) || rows > 64 * (nodes - 1)
-        {
-            return Err(Error::Shape);
-        }
-        let stride = 2 + 18 * nodes + 11 * rows;
-        let width = 4 + nodes;
-        if batch > (1 << 25) / (stride + width) {
-            return Err(Error::Allocation);
-        }
+    fn sized(shape: Shape) -> Result<Self, Error> {
+        let w = checked_workspace(shape)?;
         Ok(Self {
-            batch: batch as u32,
-            nodes: nodes as u32,
-            stride: stride as u32,
-            width: width as u32,
+            batch: shape.batch as u32,
+            nodes: shape.nodes as u32,
+            stride: w.stride as u32,
+            width: w.width as u32,
         })
     }
 
+    pub fn forward(batch: usize, nodes: usize, rows: usize) -> Result<Self, Error> {
+        Self::sized(Shape::host(batch, nodes, rows, Mode::Forward))
+    }
+
     pub fn products(batch: usize, nodes: usize, rows: usize) -> Result<Self, Error> {
-        let mut dims = Self::forward(batch, nodes, rows)?;
-        let width = 1 + 3 * nodes + 4 * rows;
-        if batch > (1 << 25) / (dims.stride as usize + width) {
-            return Err(Error::Allocation);
-        }
-        dims.width = width as u32;
-        Ok(dims)
+        Self::sized(Shape::host(batch, nodes, rows, Mode::Vjp))
     }
 
     pub fn dimensions(self) -> [u32; 4] {

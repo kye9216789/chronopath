@@ -1,4 +1,5 @@
 use super::{Error, ParamsF64};
+use super::{Mode, Shape, checked_workspace};
 use crate::{
     barrier::{QuadraticCost, replay_cuda},
     budget::Budget,
@@ -513,18 +514,19 @@ impl Cuda {
             .map(|g| g.stages.iter().map(Vec::len).sum::<usize>())
             .max()
             .unwrap();
-        if rows > 8192 {
-            return Err(Error::Shape);
-        }
         if cost.is_some_and(|c| c.len() != batch) {
             return Err(Error::Shape);
         }
-        let base = 2 + 12 * n + 8 * rows;
-        let stride = base + if cost.is_some() { 1 + 8 * n } else { 0 };
-        let width = 4 + n;
-        if batch * (stride + width) > 1 << 26 {
-            return Err(Error::Allocation);
-        }
+        let shape = Shape {
+            double: false,
+            ..Shape::host(batch, n, rows, Mode::Forward)
+        };
+        let base = shape.workspace().stride;
+        let w = checked_workspace(Shape {
+            quadratic: cost.is_some(),
+            ..shape
+        })?;
+        let (stride, width) = (w.stride, w.width);
         let mut input = vec![0.; batch * stride];
         let mut inexact = vec![Vec::new(); batch];
         for (((g, &mu), s), meta) in grids
@@ -652,11 +654,13 @@ impl OwnedBatch {
             return Err(Error::Shape);
         }
         let n = self.n;
-        let width =
-            self.cost_width + 1 + n + scratch.max(2 * n) + 4 * self.counts.iter().max().unwrap();
-        if count * (width + self.stride) > 1 << 26 {
-            return Err(Error::Allocation);
-        }
+        let width = checked_workspace(Shape {
+            double: false,
+            quadratic: self.cost_width != 0,
+            span_scratch: scratch,
+            ..Shape::host(count, n, *self.counts.iter().max().unwrap(), Mode::Jvp)
+        })?
+        .width;
         let mut io = vec![0.; count * width];
         let mut errors = Vec::new();
         for (i, lane) in io.chunks_exact_mut(width).enumerate() {
@@ -935,15 +939,11 @@ impl CudaF64 {
 
     fn prepare(&self, grids: &[Grid], fill: f64) -> Result<PhaseBatch, Error> {
         let (batch, n, rows) = dimensions(grids)?;
-        if rows > 8192 {
-            return Err(Error::Shape);
-        }
-        let stride = 5 * n + 11 * rows;
-        let words = batch.checked_mul(stride + n + 1).ok_or(Error::Allocation)?;
-        let bytes = words
-            .checked_mul(size_of::<f64>())
-            .ok_or(Error::Allocation)?;
-        if bytes > 1 << 28 || bytes as u64 > self.limit {
+        let w = checked_workspace(Shape::host(batch, n, rows, Mode::PhaseOne))?;
+        let stride = w.stride;
+        let words = batch * w.budget_words;
+        let bytes = words * size_of::<f64>();
+        if bytes as u64 > self.limit {
             return Err(Error::Allocation);
         }
         let mut input = vec![fill; words];
@@ -976,7 +976,7 @@ fn dimensions(grids: &[Grid]) -> Result<(usize, usize, usize), Error> {
     for grid in grids {
         let mut count = 0;
         for stage in &grid.stages {
-            if stage.len() > 64 {
+            if stage.len() > crate::cuda_limits::STAGE_LIMIT {
                 return Err(Error::Shape);
             }
             count += stage.len();
@@ -1072,14 +1072,15 @@ impl CudaF64 {
         if mus.len() != batch {
             return Err(Error::Shape);
         }
-        let mut dims = ParamsF64::forward(batch, n, rows)?;
-        let base = dims.stride as usize;
-        if let Some(c) = cost {
-            if c.len() != batch {
-                return Err(Error::Shape);
-            }
-            dims.stride += 1 + 11 * n as u32;
+        if cost.is_some_and(|c| c.len() != batch) {
+            return Err(Error::Shape);
         }
+        let shape = Shape::host(batch, n, rows, Mode::Forward);
+        let base = shape.workspace().stride;
+        let dims = ParamsF64::sized(Shape {
+            quadratic: cost.is_some(),
+            ..shape
+        })?;
         let stride = dims.stride as usize;
         let width = dims.width as usize;
         let bytes = batch * (stride + width) * 8;
@@ -1187,9 +1188,10 @@ impl OwnedBatchF64 {
             return Err(Error::Shape);
         }
         let n = self.n;
-        let mut dims = ParamsF64::products(count, n, *self.counts.iter().max().unwrap())?;
-        dims.stride = self.stride as u32;
-        dims.width += self.cost_width as u32;
+        let dims = ParamsF64::sized(Shape {
+            quadratic: self.cost_width != 0,
+            ..Shape::host(count, n, *self.counts.iter().max().unwrap(), Mode::Vjp)
+        })?;
         let width = dims.width as usize;
         let buffer_bytes = count * (self.stride + width) * 8;
         if buffer_bytes as u64 > self.engine.limit {
