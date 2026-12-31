@@ -7,7 +7,7 @@ import pytest
 import chronopath as cp
 from chronopath.enclosed import EnclosedPath
 from chronopath.grid import refine_velocity_grid
-from chronopath.toppra import PiecewisePolynomialPath, PolynomialPath
+from chronopath.toppra import PiecewisePolynomialPath, PolynomialPath, UnivariateSpline
 from chronopath.toppra.constraint import JointVelocityConstraintVarying as Varying
 
 LINE = PolynomialPath([0, 1])
@@ -97,6 +97,45 @@ def test_events_knots_and_budget():
     np.testing.assert_array_equal(result.grid, np.linspace(0, 1, 5))
 
 
+@pytest.mark.parametrize("mode", ["sample", "interval"])
+def test_fitted_knots_are_mandatory(mode):
+    pytest.importorskip("scipy.interpolate")
+    x = np.linspace(0, 1, 5)
+    path = UnivariateSpline(x, [0, 1, 0, 1, 0], k=2, s=0)
+    row = constant([[-2, 2]])
+    options = dict(gridpoints=x, mode=mode, max_rounds=12)
+    result = refine(row, path, max_points=7, **options)
+    np.testing.assert_array_equal(result.grid, np.union1d(x, [0.375, 0.625]))
+    with pytest.raises(ValueError, match="mandatory"):
+        refine(row, path, max_points=5, **options)
+
+
+def test_enclosed_component_knots_inside_domain():
+    pytest.importorskip("scipy.interpolate")
+
+    class RestrictedPath:
+        path_interval = (0.25, 0.75)
+        dof = 2
+        splines = [
+            UnivariateSpline([0, knot, 1], [0, knot, 1], k=1, s=0).splines[0]
+            for knot in (0.375, 0.625)
+        ]
+
+        def __call__(self, s, order):
+            if order == 2:
+                return np.zeros(s.shape + (self.dof,))
+            return np.stack([f(s, nu=order) for f in self.splines], axis=-1)
+
+    path = EnclosedPath(
+        RestrictedPath(),
+        breaks=(0.25, 0.5, 0.75),
+        joins=((True, True),),
+        bounds=lambda a, b: (np.ones((2, 2)), np.zeros((2, 2))),
+    )
+    result = refine(constant([[-1, 1], [-1, 1]]), path, max_points=5)
+    np.testing.assert_array_equal(result.grid, np.linspace(0.25, 0.75, 5))
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -140,6 +179,10 @@ def test_invalid_providers():
 @pytest.mark.parametrize(
     "bad",
     [
+        None,
+        ([[-2, 1]],),
+        ([-2, 1], [-1, 2]),
+        ([[-2, 1]], [[-1, 1.5]]),
         ([[-2, 1]], [[-3, 2]]),
         ([[-2, 1]], [[-1, 2], [-1, 2]]),
         ([[-2, 2]], [[-2, 2]]),
@@ -152,6 +195,36 @@ def test_dishonest_or_invalid_box(bad):
             Varying(lambda s: [1 if s == 0.5 else 2], vlim_interval=lambda a, b: bad),
             mode="interval",
         )
+
+
+def test_reversed_physical_sample_inside_loose_box():
+    row = Varying(
+        lambda s: [[1, -1]] if s == 0.5 else [[-1, 1]],
+        vlim_interval=lambda a, b: ([[-2, -2]], [[2, 2]]),
+    )
+    with pytest.raises(ValueError, match="invalid joint limits"):
+        refine(row, mode="interval")
+
+
+@pytest.mark.parametrize("caps", [False, True])
+def test_loose_column_box_recovers_after_subdivision(caps):
+    def bounds(a, b):
+        radius = 3 * (b - a)
+        return [[-1, 1 - radius]], [[-1, 1 + radius]]
+
+    row = Varying(lambda s: [[-1, 1]], vlim_interval=bounds)
+    options = dict(mode="interval", caps=caps, atol=1)
+    coarse = refine(row, max_points=2, **options)
+    assert coarse.status == "unresolved" and coarse.stop_reason == "max_points"
+    assert coarse.history[-1].unresolved == 1 and coarse.xbound is None
+    with pytest.raises(ValueError, match="no resolved caps"):
+        coarse.cap_constraint(v_start=0, v_end=0)
+    result = refine(row, max_points=9, **options)
+    assert result.status == "interval" and result.stop_reason == "tolerance"
+    assert result.history[-1].max_score == 0.75
+    np.testing.assert_array_equal(result.grid, np.linspace(0, 1, 9))
+    if caps:
+        np.testing.assert_array_equal(result.xbound[:, 1], np.full(9, 0.625**2))
 
 
 def test_ancestor_box_contradicted_later():

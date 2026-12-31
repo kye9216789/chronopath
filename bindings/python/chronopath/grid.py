@@ -214,11 +214,13 @@ def _velocity_caps(path, grid, bands):
 
 def _velocity_mesh(path, gridpoints, events, max_points):
     from ._continuous import array
+    from .enclosed import EnclosedPath
 
     grid = _mesh(array(gridpoints))
     domain = array(path.path_interval)
     if not np.array_equal(grid[[0, -1]], domain):
         raise ValueError("gridpoints must span the path interval")
+    mandatory = [grid]
     for values in (
         events,
         getattr(path, "breaks", ()),
@@ -228,7 +230,16 @@ def _velocity_mesh(path, gridpoints, events, max_points):
         extra = array(values)
         if extra.ndim != 1 or not np.all((extra >= domain[0]) & (extra <= domain[1])):
             raise ValueError("expected finite events and knots inside path interval")
-        grid = np.union1d(grid, extra)
+        mandatory.append(extra)
+    source = path.path if isinstance(path, EnclosedPath) else path
+    for spline in getattr(source, "splines", ()):
+        get_knots = getattr(spline, "get_knots", None)
+        if callable(get_knots):
+            knots = array(get_knots())
+            if knots.ndim != 1 or not np.isfinite(knots).all():
+                raise ValueError("expected finite fitted knots")
+            mandatory.append(knots[(knots >= domain[0]) & (knots <= domain[1])])
+    grid = np.unique(np.concatenate(mandatory))
     if len(grid) > max_points:
         raise ValueError("mandatory grid exceeds max_points")
     dof = getattr(path, "dof", None)
@@ -238,16 +249,31 @@ def _velocity_mesh(path, gridpoints, events, max_points):
 
 
 def _velocity_box(provider, a, b, samples, parent, caps):
-    from ._continuous import checked_box
+    from ._continuous import array
 
-    observed = np.stack(samples)
-    low, high = checked_box(provider(a, b), observed, bound=True)
+    pair = provider(a, b)
+    if (
+        not isinstance(pair, (tuple, list, np.ndarray))
+        or (isinstance(pair, np.ndarray) and pair.ndim == 0)
+        or len(pair) != 2
+    ):
+        raise ValueError("expected lower and upper envelope")
+    low, high = map(array, pair)
+    if (
+        low.shape != samples[0].shape
+        or high.shape != low.shape
+        or not np.all(low <= high)
+    ):
+        raise ValueError("invalid envelope shape or order")
     if caps and not np.isfinite([low, high]).all():
         raise ValueError("caps require finite envelopes")
-    if parent is None:
-        return low.copy(), high.copy()
-    checked_box(parent, observed, bound=True)
-    return np.maximum(low, parent[0]), np.minimum(high, parent[1])
+    if parent is not None:
+        low = np.maximum(low, parent[0])
+        high = np.minimum(high, parent[1])
+    observed = np.stack(samples)
+    if not np.all((low <= observed) & (observed <= high)):
+        raise ValueError("envelope inconsistent with point samples")
+    return (low.copy(), high.copy()) if parent is None else (low, high)
 
 
 def refine_velocity_grid(
