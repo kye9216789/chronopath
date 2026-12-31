@@ -168,6 +168,8 @@ def prove(path, poly, grid, values, rate, execution, right, z, fields, row, dept
 def prove_enclosed(
     path, grid, values, rate, execution, right, z, jets, limits, extended, depth
 ):
+    """Return the first unresolved leaf’s sources, () on proof or None on arithmetic failure."""
+
     def visit(left, right, remaining):
         selection = slice(z.searchsorted(left), z.searchsorted(right, side="right"))
         d, c = path._boxes(left, right, (jet[selection] for jet in jets))
@@ -179,34 +181,35 @@ def prove_enclosed(
         velocity = mul(d, w)
         du = mul(d, u)
         accelerations = add(mul(c, x), du), add(mul(mul(c, w), w), du)
-        safe = True
-        if "vlim" in limits:
-            safe &= inside(velocity, point(limits["vlim"]))
-        if "alim" in limits:
-            safe &= all(inside(y, point(limits["alim"])) for y in accelerations)
+        failed = []
+        if "vlim" in limits and not inside(velocity, point(limits["vlim"])):
+            failed.append("vlim")
+        if "alim" in limits and not all(
+            inside(y, point(limits["alim"])) for y in accelerations
+        ):
+            failed.append("alim")
         for row, fields, _ in extended:
             if row.conic is None:
                 band = checked_box(
                     row.bounds(left, right), fields[selection], bound=True, strict=True
                 )
-                safe &= inside(velocity, band)
+                safe = inside(velocity, band)
             elif row.acceleration:
                 matrix, rhs = point(fields[3][0]), point(fields[4][0])
-                safe &= all(
+                safe = all(
                     linear(y, matrix, rhs, u, x, row.axes) for y in accelerations
                 )
             else:
                 raw = boxes(row, path, left, right, fields, selection)
-                safe &= canonical(raw, u, x, row.conic, row.axes)
-        if safe:
-            return True
+                safe = canonical(raw, u, x, row.conic, row.axes)
+            if not safe:
+                failed.append(row.index)
+        if not failed:
+            return ()
         mid = left + (right - left) / 2
-        return (
-            remaining > 0
-            and left < mid < right
-            and visit(left, mid, remaining - 1)
-            and visit(mid, right, remaining - 1)
-        )
+        if remaining > 0 and left < mid < right:
+            return visit(left, mid, remaining - 1) or visit(mid, right, remaining - 1)
+        return tuple(failed)
 
     with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
         try:
@@ -219,10 +222,13 @@ def prove_enclosed(
             elif rate != 0:
                 u = min(0.0, rate), max(0.0, rate)
             if not np.isfinite(u).all():
-                return False
+                return None
             first = bisect_right(path.breaks, grid[0])
             last = bisect_left(path.breaks, right)
             knots = [grid[0], *path.breaks[first:last], right]
-            return all(visit(a, b, depth) for a, b in zip(knots, knots[1:]))
+            for a, b in zip(knots, knots[1:]):
+                if failed := visit(a, b, depth):
+                    return failed
+            return ()
         except (FloatingPointError, OverflowError):
-            return False
+            return None

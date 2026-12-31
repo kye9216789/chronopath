@@ -15,6 +15,27 @@ from .retime import Profile, _host, _path_reference
 
 
 @dataclass(frozen=True)
+class StageIssue:
+    """Original zero-based constraint identity or a shared path, clock or native blocker.
+
+    Row identifies a joint or canonical inequality. For a side bound it is
+    (field, side), with u/x and lower/upper each numbered from zero.
+    """
+
+    index: int | None
+    constraint_type: str | None
+    kind: str
+    code: str
+    detail: str
+    row: int | tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class UnprovenConstraint(StageIssue):
+    stages: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
 class StageReport:
     stage: int
     verdict: str
@@ -23,6 +44,7 @@ class StageReport:
     exact_witness: Fraction | None
     reasons: tuple[str, ...] = ()
     witness_row: str | None = None
+    issues: tuple[StageIssue, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -53,6 +75,60 @@ class InterNodeReport:
     proven_stages = property(lambda self: self._count("proven"))
     sampled_stages = property(lambda self: self._count("sampled"))
     violated_stages = property(lambda self: self._count("violated"))
+    proven_count = proven_stages
+    sampled_count = sampled_stages
+    violated_count = violated_stages
+
+    @property
+    def unproven_constraints(self) -> tuple[UnprovenConstraint, ...]:
+        """Group identical issues across stages. Absence alone does not imply proof."""
+        groups = {}
+        for stage in self.stages:
+            for issue in stage.issues:
+                groups.setdefault(issue, []).append(stage.stage)
+        return tuple(
+            UnprovenConstraint(**vars(issue), stages=tuple(indices))
+            for issue, indices in groups.items()
+        )
+
+
+class EnclosureError(RuntimeError):
+    """Proof failed on available reports. Batch reports retain None for failed solves."""
+
+    def __init__(self, reports, result=None):
+        self.result = result
+        self.reports = reports
+        batch = isinstance(result, list)
+        self.report = None if batch else reports[0]
+        failures = {
+            i: report
+            for i, report in enumerate(reports)
+            if report is not None and report.verdict != "proven"
+        }
+        self.failing_indices = tuple(failures) if batch else ()
+        self.unproven_constraints = tuple(
+            issue
+            for report in failures.values()
+            for issue in report.unproven_constraints
+        )
+        descriptions = [
+            (f"lane {i} " if batch else "")
+            + ("violated" if report.verdict == "violated" else "sampled (unresolved)")
+            for i, report in failures.items()
+        ]
+        super().__init__("Enclosure failed: " + ", ".join(descriptions))
+
+
+def _validate_strict(strict, mode, option):
+    if not isinstance(strict, bool):
+        raise TypeError("strict_enclose must be a bool")
+    if strict and mode != "enclose":
+        raise ValueError(f"strict_enclose requires {option}='enclose'")
+
+
+def _require_proof(reports, result=None):
+    if any(r is not None and r.verdict != "proven" for r in reports):
+        raise EnclosureError(reports, result)
 
 
 @dataclass(frozen=True)
@@ -665,6 +741,7 @@ def _physical_constraints(values, *, strict=False):
     values = tuple(values)
     _validate_constraints(values)
     limits = {}
+    indices = {}
     rows = []
     for index, c in enumerate(values):
         kind = {
@@ -683,6 +760,7 @@ def _physical_constraints(values, *, strict=False):
         ):
             raise ValueError(UNSUPPORTED)
         limits[kind] = c
+        indices[kind] = index
     if strict and "tau_lim" in limits:
         torque = limits.pop("tau_lim")
         rows.append(
@@ -694,20 +772,23 @@ def _physical_constraints(values, *, strict=False):
                 False,
                 second_order=True,
                 strict=True,
+                index=indices.pop("tau_lim"),
             )
         )
     if rows:
         limits["rows"] = rows
     if not limits:
         raise ValueError("expected physical constraints")
-    return limits
+    return limits, indices
 
 
-def _constraints(values, *, strict=False):
-    return {
+def _constraints(values, *, strict=False, with_indices=False):
+    limits, indices = _physical_constraints(values, strict=strict)
+    physical = {
         kind: c if kind in ("tau_lim", "varying", "rows") else _host(getattr(c, kind))
-        for kind, c in _physical_constraints(values, strict=strict).items()
+        for kind, c in limits.items()
     }
+    return (physical, indices) if with_indices else physical
 
 
 def _model(poly, s, limits, dof, rem):
@@ -800,7 +881,7 @@ def _exact_state(s, x, u, stage, point):
     return rate, start + ratio * (end - start)
 
 
-def _sample(path, poly, s, x, u, limits, samples):
+def _sample(path, poly, s, x, u, limits, samples, indices):
     from ._continuous import Checker, sample_rows
     from .toppra.constraint import _like
 
@@ -853,6 +934,7 @@ def _sample(path, poly, s, x, u, limits, samples):
 
     extended = []
     labels = np.full(len(grid), None, dtype=object)
+    violations = [[] for _ in s[:-1]]
 
     def compare(y, b, *, velocity=False, acceleration=False, varying=False):
         if b.shape[-2:] != (tangent.shape[1], 2):
@@ -900,9 +982,14 @@ def _sample(path, poly, s, x, u, limits, samples):
         if varying:
             return gaps
         label = "velocity" if velocity else "acceleration" if acceleration else "torque"
-        indices = gaps.argmin(axis=1)
+        kind = "vlim" if velocity else "alim" if acceleration else "tau_lim"
+        for stage, joint in zip(
+            *np.nonzero((gaps < 0).reshape(*z.shape, -1).any(axis=1))
+        ):
+            violations[stage].append((indices[kind], int(joint), label))
+        joints = gaps.argmin(axis=1)
         for i in np.flatnonzero(gaps.min(axis=1) < margin):
-            labels[i] = f"joint {indices[i]} {label} ({label} units)"
+            labels[i] = f"joint {joints[i]} {label} ({label} units)"
         margin[:] = np.minimum(margin, gaps.min(axis=1))
 
     if "vlim" in limits:
@@ -925,14 +1012,19 @@ def _sample(path, poly, s, x, u, limits, samples):
         band = np.stack([lo, hi], -1)
         gaps = compare(tangent * speed, band, velocity=True, varying=True)
         varying = Checker(
-            "varying velocity", None, limits["varying"].vlim_interval, False, None
+            "varying velocity",
+            None,
+            limits["varying"].vlim_interval,
+            False,
+            None,
+            index=indices["varying"],
         )
         extended.append(
             (
                 varying,
                 band,
                 [
-                    (f"varying velocity joint {j} (joint units/s)", v, None)
+                    (f"varying velocity joint {j} (joint units/s)", v, j)
                     for j, v in enumerate(gaps.T)
                 ],
             )
@@ -974,6 +1066,7 @@ def _sample(path, poly, s, x, u, limits, samples):
         extended,
         accel.reshape(z.shape)[:, 0],
         (tangent, curvature) if enclosed else None,
+        violations,
     )
 
 
@@ -1006,12 +1099,8 @@ def _clock_range(s, i, rate, clock):
 def _coverage(path, poly, pieces, limits, s, x, clock, i, rate, z, row, fields, depth):
     from ._enclosure import prove
 
-    if row.bounds is None and not row.constant:
-        return (
-            "missing vlim_interval"
-            if row.conic is None
-            else "missing continuous_bounds"
-        )
+    if row.missing_contract:
+        return f"missing {row.missing_contract}"
     grid = s[i : i + 2]
     right = grid[1]
     execution = None
@@ -1109,7 +1198,31 @@ def _isolated_stop(s, node, rates, clock):
     return rates[node] > 0 and knot + (0.5 * rates[node] * offset) * offset > knot
 
 
-def _enclosed_joins(path, s, x, second_order, evidence, rates, clock):
+class _StageIssues:
+    def __init__(self, constraints):
+        self.constraints = constraints
+        self.items = {}
+
+    def __call__(self, source, code, detail, row=None):
+        if isinstance(source, str):
+            issue = StageIssue(None, None, source, code, detail, row)
+        else:
+            name = type(self.constraints[source]).__name__
+            issue = StageIssue(source, name, "constraint", code, detail, row)
+        self.items[issue] = None
+
+    def join(self, verdict):
+        code = "violated" if verdict == "violated" else "path_join_unknown"
+        self("path", code, "path join")
+
+    def blocked(self, indices, detail):
+        known = {issue.index for issue in self.items}
+        for index in indices:
+            if index not in known:
+                self(index, "unassessed", detail)
+
+
+def _enclosed_joins(path, s, x, second_order, evidence, rates, clock, issues):
     for knot, (position, tangent) in zip(path.breaks[1:-1], path.joins):
         if not s[0] < knot <= s[-1]:
             continue
@@ -1124,27 +1237,35 @@ def _enclosed_joins(path, s, x, second_order, evidence, rates, clock):
             and clock is not None
             and not _isolated_stop(s, node, rates, clock)
         ):
-            evidence[stage].append(("sampled", None))
-            if stage != node - 1:
-                evidence[node - 1].append(("sampled", None))
+            for i in {stage, node - 1}:
+                evidence[i].append(("sampled", None))
+                issues[i]("clock", "clock_uncertain", "uncertain stop at path join")
         if False in required:
             evidence[stage].append(("violated", Fraction(knot)))
+            issues[stage].join("violated")
         elif None in required:
+            issues[stage].join("sampled")
             evidence[stage].append(("sampled", None))
 
 
 def _enclosed_stage(
-    path, s, x, rate, clock, i, z, jets, limits, extended, depth, second_order
+    path,
+    s,
+    x,
+    rate,
+    clock,
+    i,
+    z,
+    jets,
+    limits,
+    extended,
+    depth,
+    second_order,
+    issue,
+    indices,
 ):
     from ._enclosure import prove_enclosed
 
-    for row, _, _ in extended:
-        if not row.constant and not row.acceleration and row.bounds is None:
-            return (
-                "missing vlim_interval"
-                if row.conic is None
-                else "missing continuous_bounds"
-            )
     grid = s[i : i + 2]
     right = grid[1]
     execution = None
@@ -1160,7 +1281,7 @@ def _enclosed_stage(
                     not position or second_order and not tangent
                 ):
                     return "uncertain clock join"
-    if not prove_enclosed(
+    failed = prove_enclosed(
         path,
         grid,
         x[i : i + 2],
@@ -1172,9 +1293,15 @@ def _enclosed_stage(
         limits,
         extended,
         depth,
-    ):
-        return "inconclusive path enclosure"
-    return None
+    )
+    if failed == ():
+        return None
+    if failed is None:
+        issue("path", "arithmetic_uncertain", "inconclusive path enclosure")
+    else:
+        for key in failed:
+            issue(indices.get(key, key), "loose_bounds", "inconclusive path enclosure")
+    return "inconclusive path enclosure"
 
 
 def verify_between_nodes(
@@ -1186,6 +1313,7 @@ def verify_between_nodes(
     remainders=None,
     method="enclose",
     depth=6,
+    strict_enclose: bool = False,
 ):
     """Check a trajectory, Profile or (s,x) pair, with samples interior points per stage.
 
@@ -1211,7 +1339,10 @@ def verify_between_nodes(
     caller guarantees coverage of the original rows including both limits
     throughout each closed interval. Witness margins use the named row's
     units and are not distances across families.
+    With strict_enclose=True, raise EnclosureError carrying the completed
+    report for a violation or an unresolved enclosure.
     """
+    _validate_strict(strict_enclose, method, "method")
     if (
         method not in ("sample", "enclose")
         or isinstance(samples, bool)
@@ -1222,13 +1353,13 @@ def verify_between_nodes(
         or not 0 <= depth <= 12
     ):
         raise ValueError("expected sample or enclose, positive samples and depth 0..12")
+    constraints = tuple(constraints)
     enclosed = isinstance(path, EnclosedPath)
     mismatch = False
     if enclosed:
         _require_binary64()
         if remainders is not None:
             raise ValueError("cannot combine EnclosedPath with remainders")
-        constraints = tuple(constraints)
         value = _enclosed_inputs(path, traj_or_profile, constraints)
     s, x, u, clock = _profile(traj_or_profile)
     if enclosed:
@@ -1240,7 +1371,7 @@ def verify_between_nodes(
             mismatch |= not np.array_equal(value.sd, np.sqrt(x)) or not np.array_equal(
                 value.sdd, u
             )
-    limits = _constraints(constraints, strict=enclosed)
+    limits, indices = _constraints(constraints, strict=enclosed, with_indices=True)
     pieces = _pieces(path)
     poly = _polynomial(pieces)
     if "varying" in limits or "rows" in limits:
@@ -1249,8 +1380,8 @@ def verify_between_nodes(
         )
         if domain is not None and (s[0] < domain[0] or s[-1] > domain[-1]):
             raise ValueError("continuous checks require gridpoints inside path domain")
-    z, margin, dof, labels, extended, rates, jets = _sample(
-        path, poly, s, x, u, limits, samples
+    z, margin, dof, labels, extended, rates, jets, violations = _sample(
+        path, poly, s, x, u, limits, samples, indices
     )
     native = not enclosed and any(k in limits for k in ("vlim", "alim", "tau_lim"))
     model = (
@@ -1259,9 +1390,16 @@ def verify_between_nodes(
         else None
     )
     evidence = [[] for _ in s[:-1]]
+    issues = [_StageIssues(constraints) for _ in evidence]
+    native_indices = [idx for key, idx in indices.items() if key != "varying"]
+    missing = [
+        (row.index, row.missing_contract)
+        for row, _, _ in extended
+        if method == "enclose" and row.missing_contract
+    ]
     if enclosed:
         second_order = any(k in limits for k in ("alim", "tau_lim", "rows"))
-        _enclosed_joins(path, s, x, second_order, evidence, rates, clock)
+        _enclosed_joins(path, s, x, second_order, evidence, rates, clock, issues)
     elif pieces is None:
         if model is not None and _is_polynomial_path(path):
             model = None
@@ -1270,11 +1408,18 @@ def verify_between_nodes(
             model = None
         for stage, check in _join_checks(pieces, s, x, limits):
             evidence[stage].append(check)
+            issues[stage].join(check[0])
     if model is not None:
         for i, v, w in _native.check_stages(
             model, s.tolist(), x.tolist(), None if u is None else u.tolist(), depth
         ):
             evidence[i].append((v, w))
+            if v != "proven":
+                issues[i](
+                    "native",
+                    "violated" if v == "violated" else "loose_bounds",
+                    "joint native enclosure",
+                )
     if model is not None and clock is not None:
         with np.errstate(over="ignore", invalid="ignore", under="ignore"):
             safe = _clock_proof(
@@ -1290,21 +1435,30 @@ def verify_between_nodes(
             )
         for i in np.flatnonzero(~safe):
             evidence[i].append(("sampled", None))
+            issues[i]("clock", "clock_uncertain", "native clock enclosure")
     stages = []
     for i, checks in enumerate(evidence):
+        issue = issues[i]
+        for index, joint, family in violations[i]:
+            issue(index, "violated", f"joint {joint} {family}", joint)
         j = margin[i].argmin()
         worst = float(margin[i, j])
         exact = next((Fraction(w) for _, w in checks if w is not None), None)
         reasons = []
         if native and (model is None or not checks) and method == "enclose":
             reasons.append("missing native enclosure")
+            issue("native", "missing_native_enclosure", reasons[-1])
         if any(v != "proven" and w is None for v, w in checks):
             reasons.append("uncertain join, native enclosure or clock")
+        for index, contract in missing:
+            issue(index, f"missing_{contract}", f"missing {contract}")
         if enclosed and method == "enclose":
-            reason = (
-                "inconsistent profile speeds or controls"
-                if mismatch
-                else _enclosed_stage(
+            if mismatch:
+                reason = "inconsistent profile speeds or controls"
+            elif missing:
+                reason = f"missing {missing[0][1]}"
+            else:
+                reason = _enclosed_stage(
                     path,
                     s,
                     x,
@@ -1317,10 +1471,13 @@ def verify_between_nodes(
                     extended,
                     depth,
                     second_order,
+                    issue,
+                    indices,
                 )
-            )
             if reason:
                 reasons.append(reason)
+                if mismatch or "clock" in reason:
+                    issue("clock", "clock_uncertain", reason)
             else:
                 checks.append(("proven", None))
         label = labels[i, j]
@@ -1344,13 +1501,22 @@ def verify_between_nodes(
                 )
                 if reason:
                     reasons.append(f"{row.name}: {reason}")
+                    if "clock" in reason:
+                        issue("clock", "clock_uncertain", reason)
+                        issue(row.index, "unassessed", reason)
+                    elif reason == "missing certified path coverage":
+                        issue("path", "missing_path_coverage", reason)
+                        issue(row.index, "unassessed", reason)
+                    elif not row.missing_contract:
+                        issue(row.index, "loose_bounds", reason)
             for name, values, component in gaps:
                 local = values[selection]
                 if np.isnan(local).any() or np.isneginf(local).any():
                     reasons.append(f"{name}: nonfinite evaluation")
+                    issue(row.index, "nonfinite", name, component)
                 valid = np.where(np.isnan(local), np.inf, local)
                 k = valid.argmin()
-                if worst >= 0 and valid[k] < 0 and row.strict:
+                if valid[k] < 0 and row.strict:
                     from ._continuous import violates
 
                     for candidate in np.flatnonzero(valid < 0):
@@ -1360,6 +1526,8 @@ def verify_between_nodes(
                         ):
                             valid[candidate] = 0.0
                     k = valid.argmin()
+                if valid[k] < 0:
+                    issue(row.index, "violated", name, component)
                 if worst >= 0 and valid[k] < worst:
                     worst, j, label = float(valid[k]), k, name
         witness = None
@@ -1379,6 +1547,15 @@ def verify_between_nodes(
             verdict = "proven"
         else:
             verdict = "sampled"
+        if verdict != "proven":
+            if method == "sample":
+                issue.blocked(range(len(constraints)), "sampling only")
+            elif enclosed:
+                issue.blocked(range(len(constraints)), "joint enclosure unresolved")
+            elif native and any(
+                item.kind in ("native", "clock", "path") for item in issue.items
+            ):
+                issue.blocked(native_indices, "grouped native check")
         stages.append(
             StageReport(
                 i,
@@ -1388,9 +1565,13 @@ def verify_between_nodes(
                 exact,
                 tuple(reasons),
                 label if verdict == "violated" else None,
+                tuple(issue.items),
             )
         )
-    return InterNodeReport(tuple(stages))
+    report = InterNodeReport(tuple(stages))
+    if strict_enclose:
+        _require_proof((report,))
+    return report
 
 
 def refine_grid(

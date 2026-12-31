@@ -73,6 +73,9 @@ class EnclosedPath(AbstractGeometricPath):
     result.diagnostics.internode.stages is sampled or violated. Re-solve
     with the same endpoints, mu and safety margin and fresh bounds. Stop
     on proof, missing contracts, failure, no progress or the node/round cap.
+    Inspect report.unproven_constraints for missing row providers, path
+    and clock blockers. A short-circuited check leaves other rows unassessed.
+    Use strict_enclose=True to require proof for each available trajectory.
     """
 
     path: object
