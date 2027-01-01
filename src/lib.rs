@@ -25,6 +25,7 @@ pub mod dynamics;
 pub mod grid;
 pub mod interior;
 pub mod jerk;
+pub mod joint_candidate;
 pub mod ldlt;
 #[cfg(feature = "metal")]
 pub mod metal;
