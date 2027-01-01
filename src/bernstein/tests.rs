@@ -267,3 +267,35 @@ fn restriction_preserves_parent_basis_and_constant_derivative() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn supplied_derivative_bounds_keep_original_units() -> Result<()> {
+    let span = [7., 7.25];
+    let bounds = [[-3., -2.], [4., 5.]];
+    let qs = Bernstein::from_controls(&bounds, span)?;
+    assert!(qs.controls().eq(bounds));
+    let child = qs.restrict([7.0625, 7.125])?;
+    for a in bounds[0] {
+        for b in bounds[1] {
+            let slope = (exact(b) - exact(a)) * integer(4);
+            check_controls(&child, &[exact(a), slope], 7.);
+        }
+    }
+    let qss = Bernstein::from_controls(&[[24., 32.]], span)?;
+    assert_eq!(qss.restrict([7.1, 7.2])?.hull(), [24., 32.]);
+    for bad in [[1., 0.], [f64::NAN, 1.], [0., f64::INFINITY]] {
+        assert_eq!(
+            Bernstein::from_controls(&[bad], span).unwrap_err(),
+            Error::InvalidInput
+        );
+    }
+    assert_eq!(
+        Bernstein::from_controls(&[], span).unwrap_err(),
+        Error::InvalidInput
+    );
+    assert_eq!(
+        Bernstein::from_controls(&[span; MAX_DEGREE + 2], span).unwrap_err(),
+        Error::UnsupportedDegree
+    );
+    Ok(())
+}

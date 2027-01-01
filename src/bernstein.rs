@@ -106,6 +106,24 @@ impl Bernstein {
         Ok([Interval::point(lo)?, Interval::point(hi)?])
     }
 
+    pub(crate) fn from_controls(bounds: &[[f64; 2]], span: [f64; 2]) -> Result<Self> {
+        Self::endpoints(span)?;
+        if bounds.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        if bounds.len() > MAX_DEGREE + 1 {
+            return Err(Error::UnsupportedDegree);
+        }
+        let mut controls = Vec::with_capacity(bounds.len());
+        for &[lo, hi] in bounds {
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                return Err(Error::InvalidInput);
+            }
+            controls.push(Interval(lo, hi));
+        }
+        Ok(Self { span, controls })
+    }
+
     pub(crate) fn from_linear(values: [f64; 2], span: [f64; 2]) -> Result<Self> {
         Self::endpoints(span)?;
         Ok(Self {
