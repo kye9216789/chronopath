@@ -16,6 +16,7 @@ pub(crate) fn finite(x: f64) -> Result<f64, Error> {
 pub mod barrier;
 mod bernstein;
 pub mod budget;
+pub mod certificate;
 pub mod cone;
 #[cfg(feature = "cuda")]
 pub mod cuda;
