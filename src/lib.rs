@@ -14,6 +14,7 @@ pub(crate) fn finite(x: f64) -> Result<f64, Error> {
     x.is_finite().then_some(x).ok_or(Error::Numerical)
 }
 pub mod barrier;
+mod bernstein;
 pub mod budget;
 pub mod cone;
 #[cfg(feature = "cuda")]
