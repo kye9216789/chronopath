@@ -46,6 +46,15 @@ class RefinementResult:
         return self.checks[-1].grid
 
 
+def _budget(value, minimum):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+        raise ValueError("expected integer budget")
+    value = int(value)
+    if not minimum <= value <= np.iinfo(np.intp).max:
+        raise ValueError(f"expected representable integer budget >= {minimum}")
+    return value
+
+
 def _rows(evaluate, positions, expected=None):
     fields = evaluate(positions.copy())
     if (
@@ -68,6 +77,8 @@ def _rows(evaluate, positions, expected=None):
         ):
             raise ValueError(f"expected (positions, rows) for {name}")
         for a in values:
+            if np.ma.is_masked(a):
+                raise ValueError(f"masked entries in {name} rows")
             if (
                 not isinstance(a, np.ndarray)
                 or a.dtype != np.float64
@@ -79,7 +90,7 @@ def _rows(evaluate, positions, expected=None):
                 )
         if np.any(values[-2] > values[-1]):
             raise ValueError(f"reversed {name} bounds")
-        result[name] = values
+        result[name] = tuple(np.asarray(a) for a in values)
     if expected is not None and (
         result.keys() != expected.keys()
         or any(v[0].shape[1] != expected[k][0].shape[1] for k, v in result.items())
@@ -91,6 +102,9 @@ def _rows(evaluate, positions, expected=None):
 def _check(grid, profile, evaluate, fields, samples, atol):
     n = len(grid)
     x, u = profile[:n], profile[n:-1]
+    width = max(values[0].shape[1] for values in fields.values())
+    if (n - 1) * (samples + 2) * width * x.itemsize > np.iinfo(np.intp).max:
+        raise ValueError("sample array exceeds addressable size")
     positions = np.linspace(grid[:-1], grid[1:], samples + 2, axis=1)
     if not np.all(np.diff(positions) > 0):
         raise ValueError("insufficient resolution for interior samples")
@@ -178,8 +192,9 @@ def refine_constraints(
     of velocity=(q_s, lo, hi) and/or linear=(a, b, c, lo, hi). Bounds
     apply to q_s * sqrt(x) and a*u + b*x + c respectively. Every entry
     must be a finite NumPy float64 array of shape (positions, rows). Keep
-    row counts fixed. Include known spline knots and jumps in the grid.
-    Both adjacent accelerations use the same row values at a shared node.
+    row counts fixed. Masked entries are invalid. Include known spline knots
+    and jumps in the initial grid. Both adjacent accelerations use the same
+    node rows. At jumps, supply rows covering both one-sided limits.
     Packed or node-only data cannot supply interior rows.
 
     >>> import numpy as np
@@ -197,6 +212,11 @@ def refine_constraints(
     bisect offending stages up to max_rounds times. Without a candidate,
     retry grid infeasibility or boundary-only results by subdivision.
     A grid failure does not establish physical infeasibility.
+
+    Allow up to max_rounds + 2 solves. Each successful solve checks
+    (nodes - 1) * (interior_samples + 1) + 1 distinct positions. Temporary
+    row storage scales with positions times rows. Both computation time and
+    trajectory duration can increase.
 
     Only 'sampled' returns [x, u, T]. It checks both endpoints and equally
     spaced interiors per stage to absolute atol in each row's own units.
@@ -218,20 +238,16 @@ def refine_constraints(
             raise ValueError("expected finite mu and atol")
     if mu <= 0 or atol < 0:
         raise ValueError("expected positive mu and nonnegative atol")
+    if np.ma.is_masked(grid) or (
+        isinstance(grid, (list, tuple)) and any(np.ma.is_masked(s) for s in grid)
+    ):
+        raise ValueError("masked gridpoints are invalid")
     if np.iscomplexobj(grid):
         raise ValueError("expected real gridpoints")
     grid = _mesh(grid).copy()
-    for value, minimum in (
-        (interior_samples, 1),
-        (max_rounds, 0),
-        (max_nodes, len(grid)),
-    ):
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, Integral)
-            or value < minimum
-        ):
-            raise ValueError(f"expected integer budget >= {minimum}")
+    interior_samples = _budget(interior_samples, 1)
+    max_rounds = _budget(max_rounds, 0)
+    max_nodes = _budget(max_nodes, len(grid))
     checks = []
     mode = "collocation"
     initial = fields = _rows(evaluate, grid)

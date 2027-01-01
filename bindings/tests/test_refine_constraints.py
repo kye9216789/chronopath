@@ -213,3 +213,83 @@ def test_signed_velocity_and_affine_terms():
     assert np.sqrt(result.profile[1]) <= 0.99
     x, u = result.profile[:3], result.profile[3:-1]
     assert np.all(u + 0.1 * np.maximum(x[:-1], x[1:]) + 0.2 <= 1)
+
+
+@pytest.mark.parametrize(
+    "samples", [np.uint8(254), np.uint8(255), np.int8(126), np.int8(127), np.uint64(31)]
+)
+def test_numpy_budgets_match_python_int_and_cover_each_stage(samples):
+    def check(k):
+        calls = []
+
+        def varying(s):
+            calls.append(s.copy())
+            fields = rows(s)
+            fields["velocity"][-1][:, 0] = 0.5 + 100 * (s - 0.75) ** 2
+            fields["linear"][-1][:, 0] = 1 - 0.9 * s**10
+            return fields
+
+        result = refine(
+            varying,
+            grid=(0.0, 0.5, 1.0),
+            interior_samples=k,
+            max_rounds=type(k)(0),
+            max_nodes=type(k)(3),
+        )
+        assert result.status == "round_limit" and result.profile is None
+        expected = np.linspace(0.0, 1.0, 2 * (int(k) + 1) + 1)
+        assert len(calls) == 3
+        for points in calls[1:]:
+            np.testing.assert_allclose(points, expected, rtol=0, atol=2e-16)
+        return [c.violations for c in result.checks]
+
+    assert check(samples) == check(int(samples))
+
+
+@pytest.mark.parametrize("name", ["interior_samples", "max_rounds", "max_nodes"])
+@pytest.mark.parametrize(
+    "value", [True, np.bool_(True), np.int8(-1), np.uint64(2**64 - 1)]
+)
+def test_invalid_integer_budgets(name, value):
+    with pytest.raises(ValueError, match="budget"):
+        refine(rows, **{name: value})
+
+
+def test_unrepresentable_sample_array():
+    with pytest.raises(ValueError, match="sample array"):
+        refine(rows, grid=(0.0, 0.5, 1.0), interior_samples=np.iinfo(np.intp).max // 8)
+
+
+@pytest.mark.parametrize("family, count", [("velocity", 3), ("linear", 5)])
+@pytest.mark.parametrize("position", [0.5, 0.75])
+@pytest.mark.parametrize("value", [np.nan, 0.1])
+def test_masked_coefficients_and_bounds_rejected(family, count, position, value):
+    for index in range(count):
+
+        def missing(s):
+            fields = rows(s)
+            arrays = list(fields[family])
+            mask = (s == position)[:, None]
+            arrays[index] = np.ma.array(np.where(mask, value, arrays[index]), mask=mask)
+            fields[family] = tuple(arrays)
+            return fields
+
+        with pytest.raises(ValueError, match="masked"):
+            refine(missing, grid=(0.0, 0.5, 1.0))
+
+
+def test_masked_grid_and_complete_masked_arrays():
+    grid = np.ma.array([0.0, 0.5, 1.0], mask=[False, True, False])
+    for invalid in (grid, list(grid)):
+        with pytest.raises(ValueError, match="masked"):
+            refine(rows, grid=invalid)
+
+    def complete(s):
+        return {
+            k: tuple(np.ma.array(a, mask=False) for a in v) for k, v in rows(s).items()
+        }
+
+    grid.mask = False
+    np.testing.assert_array_equal(
+        refine(complete, grid=grid).profile, refine(rows, grid=grid.data).profile
+    )
