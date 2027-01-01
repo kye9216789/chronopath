@@ -367,10 +367,11 @@ fn tight_acceleration_verdict_does_not_transfer_to_solver_clock() {
     let mut tight = js.clone();
     tight[0].limits[0].acceleration = [exact, exact];
     let check = |js: &[Joint], u| {
+        let controls = [u];
         let p = certificate::Problem {
             joints: js,
             solver: Some(SolverClock {
-                u: &[u],
+                u: &controls,
                 total_time: 1.,
             }),
             ..result.problem()
