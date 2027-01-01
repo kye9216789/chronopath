@@ -5,24 +5,26 @@ pub struct Interval {
 }
 
 #[derive(Clone, Debug)]
-pub struct Joint {
-    pub pieces: Vec<Piece>,
-    pub limits: Vec<Limits>,
-}
-
-#[derive(Clone, Debug)]
+#[doc = "Ascending powers of s - origin, valid on the closed span."]
 pub struct Piece {
     pub span: [f64; 2],
     pub origin: f64,
     pub coefficients: Vec<f64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
+#[doc = "Constant inner bands over the entire closed span, including each one-sided limit."]
 pub struct Limits {
     pub span: [f64; 2],
     pub position: [f64; 2],
     pub velocity: [f64; 2],
     pub acceleration: [f64; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct Joint {
+    pub pieces: Vec<Piece>,
+    pub limits: Vec<Limits>,
 }
 
 impl From<[f64; 2]> for Interval {
@@ -110,7 +112,7 @@ pub struct Report {
 
 type Check<T> = Result<T, Reason>;
 
-fn point(x: f64) -> Interval {
+pub(crate) fn point(x: f64) -> Interval {
     Interval { lo: x, hi: x }
 }
 
@@ -184,21 +186,21 @@ impl Interval {
         self.valid().then_some(self).ok_or(Reason::Arithmetic)
     }
 
-    fn plus(self, b: Self) -> Check<Self> {
+    pub(crate) fn plus(self, b: Self) -> Check<Self> {
         Ok(Self {
             lo: sum(self.lo, b.lo)?.lo,
             hi: sum(self.hi, b.hi)?.hi,
         })
     }
 
-    fn minus(self, b: Self) -> Check<Self> {
+    pub(crate) fn minus(self, b: Self) -> Check<Self> {
         self.plus(Self {
             lo: -b.hi,
             hi: -b.lo,
         })
     }
 
-    fn times(self, b: Self) -> Check<Self> {
+    pub(crate) fn times(self, b: Self) -> Check<Self> {
         let mut out = product(self.lo, b.lo)?;
         for (a, b) in [(self.lo, b.hi), (self.hi, b.lo), (self.hi, b.hi)] {
             let p = product(a, b)?;
@@ -208,7 +210,7 @@ impl Interval {
         Ok(out)
     }
 
-    fn over_positive(self, b: Self) -> Check<Self> {
+    pub(crate) fn over_positive(self, b: Self) -> Check<Self> {
         if b.lo <= 0.0 {
             return Err(Reason::Arithmetic);
         }
@@ -263,7 +265,7 @@ impl Problem<'_> {
             || !self
                 .endpoint_x
                 .iter()
-                .all(|&b| Interval::from(b).valid() && b[0] >= 0.)
+                .all(|&b| b[0].is_finite() && b[0] >= 0. && b[1] >= b[0])
             || self.solver.is_some_and(|c| {
                 c.u.len() != n - 1
                     || !c.u.iter().all(|u| u.is_finite())
@@ -540,6 +542,9 @@ impl Cell<'_> {
 }
 
 fn run(p: &Problem<'_>, budget: Budget, report: &mut Report) -> Check<Verdict> {
+    if !supported_arithmetic() {
+        return Err(Reason::Arithmetic);
+    }
     p.validate()?;
     let last = p.grid.len() - 1;
     for (i, &x) in p.x.iter().enumerate() {
@@ -632,6 +637,18 @@ fn run(p: &Problem<'_>, budget: Budget, report: &mut Report) -> Check<Verdict> {
     Ok(unresolved.map_or(Verdict::VerifiedNodal, Verdict::Inconclusive))
 }
 
+pub(crate) fn supported_arithmetic() -> bool {
+    use std::hint::black_box;
+    let half = black_box(0.5);
+    let tiny = black_box(f64::MIN_POSITIVE) * half;
+    let tie = black_box(f64::EPSILON) * half;
+    tiny.to_bits() == 1 << 51
+        && black_box(tiny) * black_box(2.) == f64::MIN_POSITIVE
+        && black_box(1.) + tie == 1.
+        && black_box(1_f64.next_up()) + tie == 1_f64.next_up().next_up()
+}
+
+#[doc = "Checks only the exact-real nodal interpolant described by [crate::joint_candidate::generate_and_verify]. Optional solver data are diagnostics. Endpoint upper bounds may be +infinity. Requires strict IEEE binary64 with gradual underflow and ties to even throughout."]
 pub fn verify_nodal(problem: &Problem<'_>, budget: Budget) -> Report {
     let mut report = Report {
         nodal_verdict: Verdict::Inconclusive(Reason::InvalidInput),

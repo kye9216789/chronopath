@@ -4,28 +4,9 @@ use crate::{
     reachability::{Interval, Reachability, Status},
 };
 
-#[derive(Clone, Debug)]
-#[doc = "Ascending powers of s - origin, valid on the closed span."]
-pub struct Piece {
-    pub span: [f64; 2],
-    pub origin: f64,
-    pub coefficients: Vec<f64>,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[doc = "Constant inner bands over the entire closed span, including each one-sided limit."]
-pub struct Limits {
-    pub span: [f64; 2],
-    pub position: [f64; 2],
-    pub velocity: [f64; 2],
-    pub acceleration: [f64; 2],
-}
-
-#[derive(Clone, Debug)]
-pub struct Joint {
-    pub pieces: Vec<Piece>,
-    pub limits: Vec<Limits>,
-}
+mod checked;
+pub use crate::certificate::{Joint, Limits, Piece};
+pub use checked::{BandResidual, CheckedCandidate, RowResidual, generate_and_verify};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -283,6 +264,9 @@ fn diagnostics(
     cells: usize,
     splits: usize,
 ) -> Result<Candidate> {
+    if r.u.len() != grid.spans.len() || !r.u.iter().all(|u| u.is_finite()) {
+        return Err(Failure::Arithmetic);
+    }
     let mut max_lp_excess: f64 = 0.;
     let mut max_clock_residual: f64 = 0.;
     for (i, w) in r.x.windows(2).enumerate() {
@@ -303,6 +287,9 @@ fn diagnostics(
                 .max(row.bounds.lower - value);
         }
     }
+    if !max_lp_excess.is_finite() {
+        return Err(Failure::Arithmetic);
+    }
     Ok(Candidate {
         x: r.x,
         solver_u: r.u,
@@ -322,6 +309,19 @@ pub fn generate(
     end: Interval,
     budget: Budget,
 ) -> Result<Candidate> {
+    solve(nodes, joints, start, end, budget).map(|(candidate, _)| candidate)
+}
+
+fn solve(
+    nodes: &[f64],
+    joints: &[Joint],
+    start: Interval,
+    end: Interval,
+    budget: Budget,
+) -> Result<(Candidate, ReachGrid)> {
+    if !crate::certificate::supported_arithmetic() {
+        return Err(Failure::Arithmetic);
+    }
     for bound in [start, end] {
         Interval::new(bound.lo, bound.hi).map_err(|_| Failure::InvalidInput)?;
     }
@@ -351,7 +351,7 @@ pub fn generate(
                 {
                     return Err(Failure::Arithmetic);
                 }
-                return diagnostics(&grid, r, cells.len(), splits);
+                return Ok((diagnostics(&grid, r, cells.len(), splits)?, grid));
             }
             let stage = r
                 .greedy_stop_stage
