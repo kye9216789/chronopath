@@ -930,6 +930,30 @@ def test_ordered_smooth_validation():
             replace(problem, rows=bad)
 
 
+@pytest.mark.parametrize("column", range(4))
+@pytest.mark.parametrize("hidden", [1.0, np.nan])
+def test_ordered_smooth_masked_entry(column, hidden):
+    problem = ordered_problem()
+    rows = np.ma.array(np.tile([1.0, 0.1, -4.0, 4.0], (2, 18, 1)), mask=False)[:, ::2]
+    rows[1, 8, column] = hidden
+    rows[1, 8, column] = np.ma.masked
+    with pytest.raises(ValueError, match="masked"):
+        resident.pack_smooth_rows(problem, rows)
+
+
+def test_ordered_smooth_inactive_mask():
+    problem = ordered_problem()
+    rows = np.tile([1.0, 0.1, -4.0, 4.0], (2, 9, 1))
+    rows[1, 2, 3] = np.nan
+    expected = resident.solve(*resident.pack_smooth_rows(problem, rows))
+    np.testing.assert_array_equal(expected.feasible, [True, False])
+    for mask in (np.ma.nomask, False):
+        values = np.ma.array(rows, mask=mask)
+        actual = resident.solve(*resident.pack_smooth_rows(problem, values))
+        np.testing.assert_array_equal(actual.feasible, expected.feasible)
+        np.testing.assert_array_equal(actual.profile, expected.profile)
+
+
 if "torch" in globals():
 
     @pytest.mark.parametrize(

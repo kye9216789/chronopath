@@ -70,6 +70,7 @@ def pack_smooth_rows(problem, values):
     cuda), shaped (..., len(problem.rows), 4). Each [a, b, lo, hi] bounds
     a*u[i] + b*x[i + right] at the corresponding (stage i, right) entry.
     Order by stage, left before right. Repeated rows remain independent.
+    Any masked NumPy entry raises ValueError for the entire input.
     Nonfinite entries or inverted bounds invalidate their lane.
 
     Only free interiors, two stopped ends and no quadratic cost are supported.
@@ -97,6 +98,8 @@ def pack_smooth_rows(problem, values):
 
     torch = sys.modules.get("torch")
     if isinstance(values, np.ndarray):
+        if np.ma.is_masked(values):
+            raise ValueError("expected smooth rows without masked entries")
         xp = np
     elif (
         torch is not None
