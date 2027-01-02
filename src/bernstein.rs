@@ -10,13 +10,13 @@ pub(crate) enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Interval(f64, f64);
+pub(crate) struct Interval(pub(crate) f64, pub(crate) f64);
 
 impl Interval {
     const ZERO: Self = Self(0., 0.);
     const ONE: Self = Self(1., 1.);
 
-    fn point(x: f64) -> Result<Self> {
+    pub(crate) fn point(x: f64) -> Result<Self> {
         x.is_finite()
             .then_some(Self(x, x))
             .ok_or(Error::InvalidInput)
@@ -31,7 +31,7 @@ impl Interval {
         }
     }
 
-    fn add(self, rhs: Self) -> Result<Self> {
+    pub(crate) fn add(self, rhs: Self) -> Result<Self> {
         if self == Self::ZERO {
             return Ok(rhs);
         }
@@ -41,14 +41,14 @@ impl Interval {
         Self::outward(self.0 + rhs.0, self.1 + rhs.1)
     }
 
-    fn sub(self, rhs: Self) -> Result<Self> {
+    pub(crate) fn sub(self, rhs: Self) -> Result<Self> {
         if self.0 == self.1 && self == rhs {
             return Ok(Self::ZERO);
         }
         self.add(Self(-rhs.1, -rhs.0))
     }
 
-    fn mul(self, rhs: Self) -> Result<Self> {
+    pub(crate) fn mul(self, rhs: Self) -> Result<Self> {
         if self == Self::ZERO || rhs == Self::ZERO {
             return Ok(Self::ZERO);
         }
@@ -65,7 +65,7 @@ impl Interval {
         Self::outward(a.min(b).min(c.min(d)), a.max(b).max(c.max(d)))
     }
 
-    fn div_positive(self, rhs: Self) -> Result<Self> {
+    pub(crate) fn div_positive(self, rhs: Self) -> Result<Self> {
         if rhs.0 <= 0. {
             return Err(Error::Inconclusive);
         }
