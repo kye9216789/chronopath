@@ -190,7 +190,7 @@ struct Stage {
         add(v);
         add(-v);
     }
-    FN void build(Face *, bool, double);
+    FN void build(Face *, bool, double, bool knownAbsent = false);
     FN int slice(double, Range &, bool = false, bool = false) const;
     FN int domain(Range &, Range) const;
     FN int project(Range &, Range) const;
@@ -266,8 +266,14 @@ struct Lane {
     FN int verify(const double *);
     FN int seed(double);
     FN int assemble(const double *, double, bool, bool, double &, double &);
-    FN int solve();
-    FN int product();
+    D bool spanEligible();
+    D void prefix();
+    FN int right(const double *, double, bool, bool);
+    FN int ordered(const double *, double, bool, bool, double &, double &);
+    D int bounds(const double *, double, bool, bool, double &);
+    template <bool spans> FN int solve();
+    FN int productStart();
+    template <bool spans> FN int product();
     FN int substitute(bool);
     D void add(int i, double v) {
         g[i] += v;
@@ -382,7 +388,7 @@ FN bool parabolic(const Face &f) {
     }
     return first >= 0;
 }
-FN void Stage::build(Face *start, bool reverse, double margin) {
+FN void Stage::build(Face *start, bool reverse, double margin, bool knownAbsent) {
     np = nc = 0;
     rev = reverse;
     head = start;
@@ -408,12 +414,14 @@ FN void Stage::build(Face *start, bool reverse, double margin) {
             if (!margin && !f->soc && f->side < 2) {
                 p.side = f->side;
                 p.orig = f->raw.flip();
-                for (int j = 0; j < np; j++) {
-                    Vec u, v;
-                    if (p.pair(planes[j], u, v) && u.b * v.b < 0 && cut(u, v) == Vec{}) {
-                        p.t = -planes[j].t;
-                        opposing = true;
-                        break;
+                if (!knownAbsent) {
+                    for (int j = 0; j < np; j++) {
+                        Vec u, v;
+                        if (p.pair(planes[j], u, v) && u.b * v.b < 0 && cut(u, v) == Vec{}) {
+                            p.t = -planes[j].t;
+                            opposing = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -980,6 +988,7 @@ FN int Lane::verify(const double *v) {
 }
 FN int Lane::seed(double margin) {
     int last = a.n - 1;
+    const bool reuse = a.k == 0 && margin == 0;
     bool boundary = false, unbounded = false;
     for (int i = 0; i <= last; i++) {
         Range &r = ranges[i];
@@ -994,13 +1003,15 @@ FN int Lane::seed(double margin) {
     }
     for (int i = last - 1; i >= 0; i--) {
         stage.build(lists[i].head, false, margin);
+        if (reuse)
+            logs[i] = stage.opposing ? 0. : 1.;
         boundary |= stage.opposing;
         for (Face *f = lists[i].head; f; f = f->next)
             boundary |= f->equality;
         TRY(stage.project(ranges[i], ranges[i + 1]));
     }
     for (int i = 0; i < last; i++) {
-        stage.build(lists[i].head, true, margin);
+        stage.build(lists[i].head, true, margin, reuse && logs[i] == 1.);
         TRY(stage.project(ranges[i + 1], ranges[i]));
     }
     for (int i = 0; i <= last; i++) {
@@ -1011,7 +1022,7 @@ FN int Lane::seed(double margin) {
         return Boundary;
     x[0] = middle(ranges[0]);
     for (int i = 0; i < last; i++) {
-        stage.build(lists[i].head, false, margin);
+        stage.build(lists[i].head, false, margin, reuse && logs[i] == 1.);
         Range r = ranges[i + 1];
         TRY(stage.slice(x[i], r));
         if (checked(r))
@@ -1023,6 +1034,124 @@ FN int Lane::seed(double margin) {
 }
 D double ratio(double v, double t, double norm) {
     return 2 * (v / (t + norm)) / (t - norm);
+}
+D bool Lane::spanEligible() {
+    int i = threadIdx.x;
+    if (a.h[i] != 1. / 64 || a.p[0] || a.p[1] || a.p[2] || a.p[3])
+        return false;
+    for (int j = 0; j < 119; j++) {
+        int row = 119 * i + j;
+        Row r = a.rows[row];
+        if (r.x != i || r.y != (j >= 112) || r.z || r.w ||
+            !isfinite(a.p[4 * row + 6]) || !isfinite(a.p[4 * row + 7]))
+            return false;
+    }
+    return true;
+}
+D void Lane::prefix() {
+    int i = threadIdx.x, count = 0;
+    Plane *spans = stage.planes + a.capacity;
+    for (Face *f = lists[i].head; f; f = f->next)
+        count++;
+    spans[i].side = count;
+    __syncthreads();
+    if (!i) {
+        int start = 0;
+        for (int j = 0; j < 128; j++) {
+            int length = spans[j].side;
+            spans[j].side = start;
+            start += length;
+        }
+        spans[128].side = start;
+    }
+    __syncthreads();
+}
+FN int Lane::right(const double *v, double mu, bool ad, bool change) {
+    int i = threadIdx.x;
+    Plane &span = stage.planes[a.capacity + i];
+    double u = v[i], w = v[i + 1], l = sqrt(u), r = sqrt(w), sum = l + r, time = a.h[i] / sum;
+    if (!isfinite(time))
+        return Failure;
+    if (change)
+        span.t.c = time - times[i];
+    else
+        times[i] = time;
+    if (l) {
+        double b = .5 * time / l / sum;
+        span.t.a = b;
+        span.t.b = b * (.5 / u + 1 / l / sum);
+        if (r > 0)
+            off[i] += b / sum / r;
+    }
+    if (r) {
+        double b = .5 * time / r / sum;
+        tx[i + 1] -= b;
+        add(i + 1, -b);
+        diag[i + 1] += b * (.5 / w + 1 / r / sum);
+    }
+    int q = span.side;
+    for (Face *f = lists[i].head; f; f = f->next, q++) {
+        double t = f->eval(-1, u, w);
+        if (t <= 0 || !isfinite(t))
+            return Unresolved;
+        Vec &left = stage.planes[q].t;
+        if (change)
+            left.c = log1p((t - logs[q]) / logs[q]);
+        else
+            logs[q] = t;
+        double ga = f->t.a / t, gb = f->t.b / t;
+        left.a = -mu * ga;
+        left.b = mu * fma(ga, ga, -0.);
+        off[i] += mu * fma(ga, gb, -0.);
+        add(i + 1, -mu * gb);
+        diag[i + 1] += mu * fma(gb, gb, -0.);
+        if (ad)
+            for (int j = 0; j < f->np; j++) {
+                Partial p = f->part[j];
+                double gp = p.v.value(u, w) / t;
+                for (int k = 0; k < 2; k++)
+                    mixed(i + k, p.slot, mu * fma(k ? gb : ga, gp, -(p.v[k] / t)));
+            }
+    }
+    return Ok;
+}
+FN int Lane::ordered(const double *v, double mu, bool ad, bool change, double &dt, double &dl) {
+    int i = threadIdx.x;
+    Plane *spans = stage.planes + a.capacity;
+    for (int j = i; j < a.n; j += 128)
+        g[j] = mag[j] = diag[j] = off[j] = tx[j] = 0;
+    __syncthreads();
+    int code = right(v, mu, ad, change);
+    spans[129 + i].side = code;
+    if (__syncthreads_or(code)) {
+        if (!i)
+            for (int j = 0; j < 128; j++)
+                if (spans[129 + j].side)
+                    return spans[129 + j].side;
+        return Failure;
+    }
+    if (v[i]) {
+        tx[i] -= spans[i].t.a;
+        add(i, -spans[i].t.a);
+        diag[i] += spans[i].t.b;
+    }
+    for (int q = spans[i].side; q < spans[i + 1].side; q++) {
+        Vec &left = stage.planes[q].t;
+        add(i, left.a);
+        diag[i] += left.b;
+    }
+    __syncthreads();
+    if (i)
+        return Ok;
+    dt = dl = 0;
+    logsCount = spans[128].side;
+    if (change)
+        for (int j = 0; j < 128; j++) {
+            dt += spans[j].t.c;
+            for (int q = spans[j].side; q < spans[j + 1].side; q++)
+                dl += stage.planes[q].t.c;
+        }
+    return bounds(v, mu, ad, change, dl);
 }
 FN int Lane::assemble(const double *v, double mu, bool ad, bool change, double &dt, double &dl) {
     int n = a.n;
@@ -1110,6 +1239,10 @@ FN int Lane::assemble(const double *v, double mu, bool ad, bool change, double &
                 }
         }
     }
+    return bounds(v, mu, ad, change, dl);
+}
+D int Lane::bounds(const double *v, double mu, bool ad, bool change, double &dl) {
+    int n = a.n;
     for (int i = 0; i < n; i++) {
         Range r = windows[i];
         if (r.pinned())
@@ -1122,7 +1255,11 @@ FN int Lane::assemble(const double *v, double mu, bool ad, bool change, double &
                 return Unresolved;
             if (!isfinite(slack))
                 return Failure;
-            logGap(slack);
+            if (change)
+                dl += log1p((slack - logs[logsCount]) / logs[logsCount]);
+            else
+                logs[logsCount] = slack;
+            logsCount++;
             double b = mu / slack;
             add(i, j ? b : -b);
             diag[i] += b / slack;
@@ -1168,84 +1305,101 @@ FN int Lane::substitute(bool ad) {
         rhs[i] *= scale[i];
     return Ok;
 }
-FN int Lane::solve() {
+template <bool spans> FN int Lane::solve() {
+    bool leader = !spans || !threadIdx.x;
+    if (spans)
+        prefix();
     int n = a.n;
     double mu = n == 2 && windows[0].pinned() && windows[1].pinned() ? a.mu : fmax(a.mu, 1e-3);
     for (unsigned iter = 0; iter < a.iterations; iter++) {
-        double dt, dl;
-        TRY(assemble(x, mu, false, false, dt, dl));
-        bool done = true;
-        double floorPivot = 1, total = 0;
-        for (int i = 0; i < n; i++) {
-            if (i < n - 1)
-                total += times[i];
-            if (windows[i].pinned()) {
-                scale[i] = 1;
-                g[i] = 0;
-            } else {
-                double target = (mu == a.mu ? a.tol : 1e-3) * mag[i],
-                       round = 4 * eps * diag[i] * x[i];
-                if (fabs(g[i]) > fmax(target, fmin(round, 1e-7 * mag[i])))
-                    done = false;
-                scale[i] = 1 / sqrt(diag[i]);
-                if (!normal(scale[i]))
-                    return Failure;
+        double dt = 0, dl = 0, slope = 0, noise = 0;
+        int result = spans ? ordered(x, mu, false, false, dt, dl)
+                           : assemble(x, mu, false, false, dt, dl);
+        bool done = false;
+        auto factor = [&]() -> int {
+            done = true;
+            double floorPivot = 1, total = 0;
+            for (int i = 0; i < n; i++) {
+                if (i < n - 1)
+                    total += times[i];
+                if (windows[i].pinned()) {
+                    scale[i] = 1;
+                    g[i] = 0;
+                } else {
+                    double target = (mu == a.mu ? a.tol : 1e-3) * mag[i],
+                           round = 4 * eps * diag[i] * x[i];
+                    if (fabs(g[i]) > fmax(target, fmin(round, 1e-7 * mag[i])))
+                        done = false;
+                    scale[i] = 1 / sqrt(diag[i]);
+                    if (!normal(scale[i]))
+                        return Failure;
+                }
+                rhs[i] = -g[i];
+                piv[i] = 1;
+                if (i) {
+                    double e = windows[i - 1].pinned() || windows[i].pinned()
+                                   ? 0.
+                                   : off[i - 1] * scale[i - 1] * scale[i];
+                    double l = e / piv[i - 1];
+                    if (e && !normal(l))
+                        return Failure;
+                    floorPivot =
+                        e ? nextafter(fma(-nextafter(fabs(e) / floorPivot, INF), fabs(e), 1.), -INF)
+                          : 1.;
+                    mult[i - 1] = l;
+                    piv[i] = fma(-l, e, 1.);
+                    if (!isfinite(floorPivot) || floorPivot <= 8 * eps || !normal(piv[i]) ||
+                        piv[i] <= 0)
+                        return Failure;
+                }
             }
-            rhs[i] = -g[i];
-            piv[i] = 1;
-            if (i) {
-                double e = windows[i - 1].pinned() || windows[i].pinned()
-                               ? 0.
-                               : off[i - 1] * scale[i - 1] * scale[i];
-                double l = e / piv[i - 1];
-                if (e && !normal(l))
-                    return Failure;
-                floorPivot =
-                    e ? nextafter(fma(-nextafter(fabs(e) / floorPivot, INF), fabs(e), 1.), -INF)
-                      : 1.;
-                mult[i - 1] = l;
-                piv[i] = fma(-l, e, 1.);
-                if (!isfinite(floorPivot) || floorPivot <= 8 * eps || !normal(piv[i]) ||
-                    piv[i] <= 0)
-                    return Failure;
-            }
-        }
-        if (done) {
+            if (done)
+                return Ok;
+            TRY(substitute(false));
+            for (int i = 0; i < n; i++)
+                slope += g[i] * rhs[i];
+            if (!isfinite(slope) || slope >= 0)
+                return Failure;
+            noise = 16 * eps * (total + mu * logsCount);
+            return Ok;
+        };
+        if (leader && !result)
+            result = factor();
+        if (spans ? __syncthreads_or(leader && result) : result)
+            return result;
+        if (spans ? __syncthreads_or(done) : done) {
             if (mu > a.mu) {
                 mu = fmax(mu * .05, a.mu);
                 continue;
             }
             return Ok;
         }
-        TRY(substitute(false));
-        double slope = 0;
-        for (int i = 0; i < n; i++)
-            slope += g[i] * rhs[i];
-        if (!isfinite(slope) || slope >= 0)
-            return Failure;
-        double noise = 16 * eps * (total + mu * logsCount);
         for (double step = 1;; step *= .5) {
             if (step < eps)
                 return NonConverged;
-            bool same = true;
-            for (int i = 0; i < n; i++) {
-                trial[i] = fma(rhs[i], step, x[i]);
-                same &= trial[i] == x[i];
-            }
-            if (same)
+            bool same = leader;
+            if (leader)
+                for (int i = 0; i < n; i++) {
+                    trial[i] = fma(rhs[i], step, x[i]);
+                    same &= trial[i] == x[i];
+                }
+            if (spans ? __syncthreads_or(same) : same)
                 return NonConverged;
-            if (!assemble(trial, mu, false, true, dt, dl) &&
-                dt - mu * dl <= .01 * step * slope + noise) {
+            result = spans ? ordered(trial, mu, false, true, dt, dl)
+                           : assemble(trial, mu, false, true, dt, dl);
+            bool accept = leader && !result && dt - mu * dl <= .01 * step * slope + noise;
+            if (accept) {
                 double *tmp = x;
                 x = trial;
                 trial = tmp;
-                break;
             }
+            if (spans ? __syncthreads_or(accept) : accept)
+                break;
         }
     }
     return NonConverged;
 }
-FN int Lane::product() {
+FN int Lane::productStart() {
     int n = a.n;
     const double *s = a.state, *seed = a.seed;
     if (!regular)
@@ -1286,7 +1440,6 @@ FN int Lane::product() {
             rhs[i] += wt * savedTx[i];
         TRY(substitute(true));
     }
-    double dt, dl;
     if (a.mode == 2)
         for (int j = 0; j < 2; j++) {
             int i = j * (n - 1), slot = 2 * j, neighbor = j ? n - 2 : 1;
@@ -1299,7 +1452,24 @@ FN int Lane::product() {
             for (int k = slot; k < slot + 2; k++)
                 a.out[k] += wt * b;
         }
-    TRY(assemble(x, a.mu, true, false, dt, dl));
+    return Ok;
+}
+template <bool spans> FN int Lane::product() {
+    int n = a.n;
+    const double *savedTx = a.state + 4 * n - 1, *seed = a.seed;
+    double dt, dl;
+    if (spans) {
+        int result = threadIdx.x ? Ok : productStart();
+        if (__syncthreads_or(result))
+            return Failure;
+        prefix();
+        result = ordered(x, a.mu, true, false, dt, dl);
+        if (threadIdx.x || result)
+            return result;
+    } else {
+        TRY(productStart());
+        TRY(assemble(x, a.mu, true, false, dt, dl));
+    }
     for (int j = 0; j < 2; j++) {
         int i = j * (n - 1), slot = 2 * j, neighbor = j ? n - 2 : 1;
         if (!windows[i].pinned())
@@ -1381,8 +1551,20 @@ extern "C" __global__ void smooth_phase(Args a) {
 }
 extern "C" __global__ void smooth_newton(Args a) {
     int i = index();
+    if (blockDim.x == 128) {
+        i = blockIdx.x;
+        Lane *l = lane(a, i);
+        if (__syncthreads_and(!a.status[i] && l->spanEligible())) {
+            int result = l->solve<true>();
+            if (!threadIdx.x)
+                a.status[i] = result;
+            return;
+        }
+        if (threadIdx.x)
+            return;
+    }
     if (i < a.batch && !a.status[i])
-        a.status[i] = lane(a, i)->solve();
+        a.status[i] = lane(a, i)->solve<false>();
 }
 extern "C" __global__ void smooth_pack(Args a) {
     int i = index();
@@ -1421,14 +1603,20 @@ extern "C" __global__ void smooth_pack(Args a) {
     a.status[i] = code;
 }
 extern "C" __global__ void smooth_product(Args a) {
-    int i = index();
+    bool block = blockDim.x == 128;
+    int i = block ? blockIdx.x : index();
     if (i >= a.batch)
         return;
     Lane *l = lane(a, i);
     int width = a.mode == 1 ? 2 * a.n : a.d;
-    for (int j = 0; j < width; j++)
-        l->a.out[j] = 0;
-    if (!a.status[i] && l->product()) {
+    if (!block || !threadIdx.x)
+        for (int j = 0; j < width; j++)
+            l->a.out[j] = 0;
+    bool spans = block && __syncthreads_and(!a.status[i] && l->spanEligible());
+    if (block && !spans && threadIdx.x)
+        return;
+    int result = spans ? l->product<true>() : (a.status[i] ? Ok : l->product<false>());
+    if ((!block || !threadIdx.x) && result) {
         a.status[i] = Failure;
         for (int j = 0; j < width; j++)
             l->a.out[j] = 0;
