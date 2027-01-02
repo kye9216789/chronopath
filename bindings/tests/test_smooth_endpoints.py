@@ -891,3 +891,121 @@ def test_tensor_source_precision(arrays, source):
 
         with pytest.raises(ValueError, match="device"):
             host_solve(callback_row(source, foreign), (make(0.1), DEVICE))
+
+
+def ordered_problem(stages=3, left=2, right=1, **options):
+    return cp.Problem(
+        tuple(i / stages for i in range(stages + 1)),
+        ("stop",) + ("free",) * (stages - 1) + ("stop",),
+        tuple((i, j >= left) for i in range(stages) for j in range(left + right)),
+        mu=1e-5,
+        **options,
+    )
+
+
+def test_ordered_smooth_validation():
+    from dataclasses import replace
+
+    problem = ordered_problem()
+    rows = np.tile([1.0, 0.1, -4.0, 4.0], (9, 1))
+    result = resident.solve(*resident.pack_smooth_rows(problem, rows))
+    np.testing.assert_allclose(result.profile, problem.solve(rows.ravel()).require())
+    for invalid in (
+        replace(problem, kinds=("fixed", "free", "free", "stop")),
+        replace(problem, kinds=("stop", "stop", "free", "stop")),
+        replace(problem, quadratic=True),
+        replace(problem, iterations=0),
+        replace(problem, backend="metal"),
+        replace(problem, rows=((0, True), (0, False)) + problem.rows[2:]),
+    ):
+        with pytest.raises(ValueError):
+            resident.pack_smooth_rows(invalid, rows)
+    for invalid in (rows.ravel(), rows[:-1], rows.T, rows[None][:0], rows.astype("f")):
+        with pytest.raises(ValueError):
+            resident.pack_smooth_rows(problem, invalid)
+    with pytest.raises(TypeError):
+        resident.pack_smooth_rows(None, rows)
+    for bad in (((3, False),), ((0, 1),), ((1, False), (0, True))):
+        with pytest.raises(ValueError):
+            replace(problem, rows=bad)
+
+
+@pytest.mark.parametrize("column", range(4))
+@pytest.mark.parametrize("hidden", [1.0, np.nan])
+def test_ordered_smooth_masked_entry(column, hidden):
+    problem = ordered_problem()
+    rows = np.ma.array(np.tile([1.0, 0.1, -4.0, 4.0], (2, 18, 1)), mask=False)[:, ::2]
+    rows[1, 8, column] = hidden
+    rows[1, 8, column] = np.ma.masked
+    with pytest.raises(ValueError, match="masked"):
+        resident.pack_smooth_rows(problem, rows)
+
+
+def test_ordered_smooth_inactive_mask():
+    problem = ordered_problem()
+    rows = np.tile([1.0, 0.1, -4.0, 4.0], (2, 9, 1))
+    rows[1, 2, 3] = np.nan
+    expected = resident.solve(*resident.pack_smooth_rows(problem, rows))
+    np.testing.assert_array_equal(expected.feasible, [True, False])
+    for mask in (np.ma.nomask, False):
+        values = np.ma.array(rows, mask=mask)
+        actual = resident.solve(*resident.pack_smooth_rows(problem, values))
+        np.testing.assert_array_equal(actual.feasible, expected.feasible)
+        np.testing.assert_array_equal(actual.profile, expected.profile)
+
+
+if "torch" in globals():
+
+    @pytest.mark.parametrize(
+        "batch,stages,left,right",
+        [(1, 3, 2, 1), (1, 128, 112, 7), (16, 128, 112, 7)],
+    )
+    def test_ordered_smooth_vjp(batch, stages, left, right):
+        from dataclasses import replace
+
+        problem = ordered_problem(stages, left, right)
+        i, j = np.indices((stages, left + right))
+        rows = np.empty((batch, stages, left + right, 4))
+        rows[..., 0] = 1 + j / 128
+        rows[..., 1] = 0.125
+        rows[..., 2] = -4
+        rows[..., 3] = 4 + (i + np.arange(batch)[:, None, None]) / 256
+        rows = rows.reshape(batch, -1, 4)
+        cot = np.random.default_rng(161).normal(size=(batch, problem.outputs))
+        cot[:, stages + 1:-1] /= stages
+        baseline = problem.prepare(rows.reshape(batch, -1))
+        expected = baseline.result.require()
+        grad = baseline.vjp(cot).require().reshape(rows.shape)
+        values = tensor(rows.transpose(0, 2, 1).copy()).transpose(1, 2).requires_grad_()
+        spec, params = resident.pack_smooth_rows(replace(problem, backend=DEVICE), values)
+        assert params.device == values.device and params.dtype == torch.float64
+        assert torch.equal(params[:, 4:], values.flatten(1))
+        seed = torch.arange(params.numel(), dtype=params.dtype, device=DEVICE).view_as(params)
+        (pullback,) = torch.autograd.grad(params, values, seed, retain_graph=True)
+        assert torch.equal(pullback.flatten(1), seed[:, 4:])
+        result = resident.solve(spec, params)
+        assert result.feasible.all()
+        (actual,) = torch.autograd.grad(result.profile, values, tensor(cot))
+        profile = result.profile.detach().cpu().numpy()
+        np.testing.assert_allclose(profile, expected, atol=1e-9, rtol=1e-9)
+        x = profile[:, : stages + 1]
+        u = (stages / 2) * np.diff(x, axis=1)
+        speed = np.sqrt(x)
+        duration = (2 / stages / (speed[:, 1:] + speed[:, :-1])).sum(axis=1)
+        np.testing.assert_allclose(profile[:, stages + 1 : -1], u, atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(profile[:, -1], duration, atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(actual.cpu(), grad, atol=1e-10, rtol=1e-9)
+
+    def test_ordered_smooth_bad_neighbors():
+        problem = ordered_problem(backend=DEVICE)
+        rows = np.tile([1.0, 0.1, -4.0, 4.0], (2, 2, 9, 1))
+        rows[0, 1, 1, 3] = -5.0
+        rows[1, 0, 2, 3] = np.inf
+        rows[1, 1, 3, 0] = np.nan
+        values = tensor(rows).requires_grad_()
+        result = resident.solve(*resident.pack_smooth_rows(problem, values))
+        (grad,) = torch.autograd.grad(result.duration.sum(), values)
+        np.testing.assert_array_equal(result.feasible.cpu(), [[True, False], [False, False]])
+        assert result.profile[~result.feasible].isnan().all()
+        assert not grad[~result.feasible].any()
+        assert grad[0, 0].isfinite().all() and grad[0, 0].any()
