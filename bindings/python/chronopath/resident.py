@@ -63,6 +63,61 @@ def solve(spec, params, terminal=None):
     return Result(profile, ok)
 
 
+def pack_smooth_rows(problem, values):
+    """Pack a stopped Problem's independent two-sided rows for smooth FP64.
+
+    Supply a NumPy CPU array or a Torch tensor on problem.backend (cpu or
+    cuda), shaped (..., len(problem.rows), 4). Each [a, b, lo, hi] bounds
+    a*u[i] + b*x[i + right] at the corresponding (stage i, right) entry.
+    Order by stage, left before right. Repeated rows remain independent.
+    Nonfinite entries or inverted bounds invalidate their lane.
+
+    Only free interiors, two stopped ends and no quadratic cost are supported.
+    The target mu, tolerance and iteration limit come from problem. Use
+    spec, params = resident.pack_smooth_rows(problem, values) followed by
+    result = resident.solve(spec, params). Check result.feasible per lane.
+    """
+    import numpy as np
+
+    from . import Problem
+    from ._smooth_v2 import Spec, validate_arrays
+
+    if not isinstance(problem, Problem):
+        raise TypeError("expected a Problem")
+    kinds = ("stop",) + ("free",) * (len(problem.nodes) - 2) + ("stop",)
+    if problem.quadratic or problem.kinds != kinds:
+        raise ValueError("expected stopped ends, free interiors and no quadratic cost")
+    if not 0 < problem.iterations < 2**32:
+        raise ValueError("expected a positive uint32 iteration limit")
+    if any(a > b for a, b in zip(problem.rows, problem.rows[1:])):
+        raise ValueError("expected left rows before right rows within each stage")
+    h = tuple(2 * (b - a) for a, b in zip(problem.nodes, problem.nodes[1:]))
+    if not np.isfinite(h).all():
+        raise ValueError("expected finite doubled grid spans")
+
+    torch = sys.modules.get("torch")
+    if isinstance(values, np.ndarray):
+        xp = np
+    elif (
+        torch is not None
+        and isinstance(values, torch.Tensor)
+        and values.layout == torch.strided
+    ):
+        xp = torch
+    else:
+        raise TypeError("expected a NumPy array or strided Torch tensor")
+    if values.shape[-2:] != (len(problem.rows), 4) or 0 in values.shape:
+        raise ValueError("expected nonempty (..., rows, 4) values")
+    validate_arrays(problem.backend, values)
+    rows = tuple((i, int(right), 0, 0) for i, right in problem.rows)
+    options = (problem.mu, problem.tolerance, problem.iterations)
+    spec = Spec(h, rows, len(rows), 0, options, problem.backend)
+    stops = xp.zeros_like(values[..., 0, :])
+    flat = values.reshape(*values.shape[:-2], -1)
+    finite_rows = xp.where(xp.isfinite(flat), flat, xp.nan)
+    return spec, xp.concatenate((stops, finite_rows), -1)
+
+
 def retime(
     nodes,
     *,
