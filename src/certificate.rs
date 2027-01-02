@@ -254,11 +254,85 @@ fn covers(spans: impl Iterator<Item = [f64; 2]>, start: f64, end: f64) -> bool {
     boundary == end
 }
 
-impl Problem<'_> {
-    fn validate(&self) -> Check<()> {
+#[derive(Debug, Clone, Copy)]
+pub struct CubicProblem<'a> {
+    pub grid: &'a [f64],
+    pub x: &'a [f64],
+    pub endpoint_x: [[f64; 2]; 2],
+    pub path: &'a crate::cubic::CubicPath,
+    pub limits: &'a [Vec<Limits>],
+}
+
+struct Clock<'a> {
+    grid: &'a [f64],
+    x: &'a [f64],
+    endpoint_x: [[f64; 2]; 2],
+    solver: Option<SolverClock<'a>>,
+}
+
+#[derive(Clone, Copy)]
+enum Pieces<'a> {
+    Power(&'a [Piece]),
+    Cubic(&'a [crate::cubic::Span], usize),
+}
+
+impl Pieces<'_> {
+    fn span(self, i: usize) -> [f64; 2] {
+        match self {
+            Self::Power(p) => p[i].span,
+            Self::Cubic(p, _) => p[i].bounds(),
+        }
+    }
+
+    fn valid(self, start: f64, end: f64) -> bool {
+        match self {
+            Self::Power(p) => {
+                covers(p.iter().map(|p| p.span), start, end)
+                    && p.iter().all(|p| {
+                        p.origin.is_finite()
+                            && !p.coefficients.is_empty()
+                            && p.coefficients.iter().all(|v| v.is_finite())
+                    })
+            }
+            Self::Cubic(p, _) => p[0].bounds()[0] == start && p[p.len() - 1].bounds()[1] == end,
+        }
+    }
+
+    fn jet(self, i: usize, s: Interval) -> Check<[Interval; 3]> {
+        match self {
+            Self::Power(p) => jet(&p[i].coefficients, s.minus(point(p[i].origin))?),
+            Self::Cubic(p, axis) => {
+                let values = if s.lo == s.hi {
+                    p[i].point(axis, s.lo)
+                } else {
+                    p[i].restrict(axis, [s.lo, s.hi])
+                        .map(|jets| jets.rows.map(|row| row.hull()))
+                };
+                Ok(values.map_err(|_| Reason::Arithmetic)?.map(Interval::from))
+            }
+        }
+    }
+
+    fn continuity(self, i: usize) -> [bool; 2] {
+        match self {
+            Self::Power(p) => {
+                [p[i - 1].origin == p[i].origin && p[i - 1].coefficients == p[i].coefficients; 2]
+            }
+            Self::Cubic(p, _) => {
+                [0, 1].map(|order| p[i - 1].join_after().is_some_and(|j| j.continuous(order)))
+            }
+        }
+    }
+}
+
+impl Clock<'_> {
+    fn validate<'a>(
+        &self,
+        axes: impl ExactSizeIterator<Item = (Pieces<'a>, &'a [Limits])>,
+    ) -> Check<()> {
         let n = self.grid.len();
         if n < 2
-            || self.joints.is_empty()
+            || axes.len() == 0
             || self.x.len() != n
             || !self.grid.iter().chain(self.x).all(|v| v.is_finite())
             || !self.grid.windows(2).all(|w| w[0] < w[1])
@@ -276,15 +350,10 @@ impl Problem<'_> {
             return Err(Reason::InvalidInput);
         }
         let (start, end) = (self.grid[0], self.grid[n - 1]);
-        for joint in self.joints {
-            if !covers(joint.pieces.iter().map(|p| p.span), start, end)
-                || !covers(joint.limits.iter().map(|l| l.span), start, end)
-                || !joint.pieces.iter().all(|p| {
-                    p.origin.is_finite()
-                        && !p.coefficients.is_empty()
-                        && p.coefficients.iter().all(|v| v.is_finite())
-                })
-                || !joint.limits.iter().all(|l| {
+        for (pieces, limits) in axes {
+            if !pieces.valid(start, end)
+                || !covers(limits.iter().map(|l| l.span), start, end)
+                || !limits.iter().all(|l| {
                     [l.position, l.velocity, l.acceleration]
                         .into_iter()
                         .all(|b| Interval::from(b).valid())
@@ -309,7 +378,7 @@ struct Stage {
 }
 
 impl Stage {
-    fn new(p: &Problem<'_>, i: usize) -> Check<Self> {
+    fn new(p: &Clock<'_>, i: usize) -> Check<Self> {
         let (left, right) = (p.grid[i], p.grid[i + 1]);
         let (x, y) = (p.x[i], p.x[i + 1]);
         if x == 0.0 && y == 0.0 {
@@ -403,28 +472,23 @@ impl Location {
 
 struct Cell<'a> {
     stage: &'a Stage,
-    piece: &'a Piece,
+    pieces: Pieces<'a>,
+    index: usize,
     limits: &'a Limits,
     location: Location,
 }
 
 impl Cell<'_> {
     fn bounds(&self, s: Interval) -> Check<(bool, Option<Witness>)> {
-        let t = s.minus(point(self.piece.origin))?;
         let x = self.stage.squared_speed(s)?;
         let speed = x.sqrt()?;
         let mut safe = true;
-        let [mut q, mut d, e] = jet(&self.piece.coefficients, t)?;
+        let [mut q, mut d, e] = self.pieces.jet(self.index, s)?;
         if s.lo < s.hi
             && !q.inside(self.limits.position.into())
             && (d.fixed_sign() || e.fixed_sign())
         {
-            let at = |s| {
-                jet(
-                    &self.piece.coefficients,
-                    point(s).minus(point(self.piece.origin))?,
-                )
-            };
+            let at = |s| self.pieces.jet(self.index, point(s));
             let [ql, dl, _] = at(s.lo)?;
             let [qr, dr, _] = at(s.hi)?;
             if e.fixed_sign() {
@@ -454,25 +518,23 @@ impl Cell<'_> {
         Ok((safe, None))
     }
 
-    fn join(&self, previous: &Piece, unresolved: &mut Option<Reason>) -> Check<Option<Witness>> {
-        if previous.origin == self.piece.origin && previous.coefficients == self.piece.coefficients
-        {
+    fn join(&self, unresolved: &mut Option<Reason>) -> Check<Option<Witness>> {
+        let [position, tangent] = self.pieces.continuity(self.index);
+        if position && tangent {
             return Ok(None);
         }
-        let s = self.piece.span[0];
+        let s = self.pieces.span(self.index)[0];
         let speed = self.stage.squared_speed(point(s))?.sqrt()?;
-        let [q0, d0, _] = jet(
-            &previous.coefficients,
-            point(s).minus(point(previous.origin))?,
-        )?;
-        let [q1, d1, _] = jet(
-            &self.piece.coefficients,
-            point(s).minus(point(self.piece.origin))?,
-        )?;
-        for (kind, delta) in [
-            (Quantity::PositionJump, q1.minus(q0)?),
-            (Quantity::VelocityJump, d1.minus(d0)?.times(speed)?),
+        let [q0, d0, _] = self.pieces.jet(self.index - 1, point(s))?;
+        let [q1, d1, _] = self.pieces.jet(self.index, point(s))?;
+        for (kind, proved, left, right, scale) in [
+            (Quantity::PositionJump, position, q0, q1, point(1.)),
+            (Quantity::VelocityJump, tangent, d0, d1, speed),
         ] {
+            if proved || scale == point(0.) {
+                continue;
+            }
+            let delta = right.minus(left)?.times(scale)?;
             if let Some(w) = self.location.witness(s, kind, delta, point(0.))? {
                 return Ok(Some(w));
             }
@@ -493,12 +555,12 @@ impl Cell<'_> {
             lo: self
                 .stage
                 .left
-                .max(self.piece.span[0])
+                .max(self.pieces.span(self.index)[0])
                 .max(self.limits.span[0]),
             hi: self
                 .stage
                 .right
-                .min(self.piece.span[1])
+                .min(self.pieces.span(self.index)[1])
                 .min(self.limits.span[1]),
         };
         let mut stack = vec![(domain, 0)];
@@ -541,11 +603,16 @@ impl Cell<'_> {
     }
 }
 
-fn run(p: &Problem<'_>, budget: Budget, report: &mut Report) -> Check<Verdict> {
+fn run<'a>(
+    p: &Clock<'_>,
+    axes: impl ExactSizeIterator<Item = (Pieces<'a>, &'a [Limits])> + Clone,
+    budget: Budget,
+    report: &mut Report,
+) -> Check<Verdict> {
     if !supported_arithmetic() {
         return Err(Reason::Arithmetic);
     }
-    p.validate()?;
+    p.validate(axes.clone())?;
     let last = p.grid.len() - 1;
     for (i, &x) in p.x.iter().enumerate() {
         let (kind, band) = if x < 0. {
@@ -597,15 +664,16 @@ fn run(p: &Problem<'_>, budget: Budget, report: &mut Report) -> Check<Verdict> {
         });
     }
     let mut unresolved = None;
-    for (axis, joint) in p.joints.iter().enumerate() {
+    for (axis, (pieces, bands)) in axes.enumerate() {
         let (mut i, mut j, mut k) = (0, 0, 0);
         while i < stages.len() {
             let stage = &stages[i];
-            let piece = &joint.pieces[j];
-            let limits = &joint.limits[k];
+            let span = pieces.span(j);
+            let limits = &bands[k];
             let cell = Cell {
                 stage,
-                piece,
+                pieces,
+                index: j,
                 limits,
                 location: Location {
                     stage: i,
@@ -614,19 +682,19 @@ fn run(p: &Problem<'_>, budget: Budget, report: &mut Report) -> Check<Verdict> {
                     axis: Some(axis),
                 },
             };
-            if j > 0 && piece.span[0] >= stage.left && piece.span[0] >= limits.span[0] {
-                if let Some(w) = cell.join(&joint.pieces[j - 1], &mut unresolved)? {
+            if j > 0 && span[0] >= stage.left && span[0] >= limits.span[0] {
+                if let Some(w) = cell.join(&mut unresolved)? {
                     return Ok(Verdict::Violated(w));
                 }
             }
             if let Some(w) = cell.verify(budget, &mut report.cells, &mut unresolved)? {
                 return Ok(Verdict::Violated(w));
             }
-            let end = stage.right.min(piece.span[1]).min(limits.span[1]);
+            let end = stage.right.min(span[1]).min(limits.span[1]);
             if stage.right == end {
                 i += 1;
             }
-            if piece.span[1] == end {
+            if span[1] == end {
                 j += 1;
             }
             if limits.span[1] == end {
@@ -650,13 +718,60 @@ pub(crate) fn supported_arithmetic() -> bool {
 
 #[doc = "Checks only the exact-real nodal interpolant described by [crate::joint_candidate::generate_and_verify]. Optional solver data are diagnostics. Endpoint upper bounds may be +infinity. Requires strict IEEE binary64 with gradual underflow and ties to even throughout."]
 pub fn verify_nodal(problem: &Problem<'_>, budget: Budget) -> Report {
-    let mut report = Report {
+    let clock = Clock {
+        grid: problem.grid,
+        x: problem.x,
+        endpoint_x: problem.endpoint_x,
+        solver: problem.solver,
+    };
+    verify(
+        clock,
+        problem
+            .joints
+            .iter()
+            .map(|j| (Pieces::Power(&j.pieces), j.limits.as_slice())),
+        budget,
+    )
+}
+
+pub fn verify_cubic(problem: &CubicProblem<'_>, budget: Budget) -> Report {
+    let clock = Clock {
+        grid: problem.grid,
+        x: problem.x,
+        endpoint_x: problem.endpoint_x,
+        solver: None,
+    };
+    if problem.path.axes() != problem.limits.len() {
+        return invalid_report();
+    }
+    verify(
+        clock,
+        problem
+            .limits
+            .iter()
+            .enumerate()
+            .map(|(axis, l)| (Pieces::Cubic(problem.path.spans(), axis), l.as_slice())),
+        budget,
+    )
+}
+
+fn invalid_report() -> Report {
+    Report {
         nodal_verdict: Verdict::Inconclusive(Reason::InvalidInput),
         nodal_duration: None,
         solver_residuals: None,
         cells: 0,
-    };
-    report.nodal_verdict = run(problem, budget, &mut report).unwrap_or_else(Verdict::Inconclusive);
+    }
+}
+
+fn verify<'a>(
+    clock: Clock<'_>,
+    axes: impl ExactSizeIterator<Item = (Pieces<'a>, &'a [Limits])> + Clone,
+    budget: Budget,
+) -> Report {
+    let mut report = invalid_report();
+    report.nodal_verdict =
+        run(&clock, axes, budget, &mut report).unwrap_or_else(Verdict::Inconclusive);
     report
 }
 
@@ -996,3 +1111,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod cubic_tests;

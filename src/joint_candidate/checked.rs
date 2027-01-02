@@ -1,4 +1,7 @@
-use super::{Budget, Candidate, Failure, Interval, Joint, ReachGrid, Result, solve};
+use super::{
+    Axis, Budget, Candidate, CubicPath, Failure, Interval, Joint, Limits, ReachGrid, Result,
+    solve_with_rows,
+};
 use crate::{
     certificate::{self, Interval as Enclosure, Problem, Reason, Report, SolverClock, point},
     physical::Row,
@@ -39,8 +42,13 @@ pub struct CheckedCandidate<'a> {
     grid: &'a [f64],
     joints: &'a [Joint],
     endpoint_x: [[f64; 2]; 2],
-    candidate: Candidate,
+    proposal: Proposal,
     report: Report,
+}
+
+#[derive(Debug)]
+pub struct Proposal {
+    candidate: Candidate,
     rows: Vec<RowResidual>,
     endpoints: [BandResidual; 2],
 }
@@ -67,11 +75,11 @@ impl Candidate {
 
 impl CheckedCandidate<'_> {
     pub fn candidate(&self) -> &Candidate {
-        &self.candidate
+        &self.proposal.candidate
     }
 
     pub fn problem(&self) -> Problem<'_> {
-        self.candidate
+        self.candidate()
             .problem(self.grid, self.joints, self.endpoint_x)
     }
 
@@ -80,11 +88,11 @@ impl CheckedCandidate<'_> {
     }
 
     pub fn rows(&self) -> &[RowResidual] {
-        &self.rows
+        &self.proposal.rows
     }
 
     pub fn endpoints(&self) -> &[BandResidual; 2] {
-        &self.endpoints
+        &self.proposal.endpoints
     }
 }
 
@@ -165,25 +173,144 @@ pub fn generate_and_verify<'a>(
     generation: Budget,
     verification: certificate::Budget,
 ) -> Result<CheckedCandidate<'a>> {
-    let (candidate, lp) = solve(grid, joints, start, end, generation)?;
+    generate_with_rows(
+        grid,
+        joints,
+        [start, end],
+        generation,
+        verification,
+        |_, _, _| Ok(()),
+    )
+}
+
+pub(crate) fn generate_with_rows<'a, E: From<Failure>>(
+    grid: &'a [f64],
+    joints: &'a [Joint],
+    [start, end]: [Interval; 2],
+    generation: Budget,
+    verification: certificate::Budget,
+    add_rows: impl FnMut(&mut ReachGrid, usize, [f64; 2]) -> std::result::Result<(), E>,
+) -> std::result::Result<CheckedCandidate<'a>, E> {
+    let proposal = propose(
+        grid,
+        joints.iter().map(Axis::Power),
+        [start, end],
+        generation,
+        add_rows,
+    )?;
+    let endpoint_x = [[start.lo, start.hi], [end.lo, end.hi]];
+    let report = certificate::verify_nodal(
+        &proposal.candidate.problem(grid, joints, endpoint_x),
+        verification,
+    );
+    if report.solver_residuals.is_none() {
+        return Err(Failure::Arithmetic.into());
+    }
+    Ok(CheckedCandidate {
+        grid,
+        joints,
+        endpoint_x,
+        proposal,
+        report,
+    })
+}
+
+fn propose<'a, E: From<Failure>>(
+    grid: &[f64],
+    axes: impl Iterator<Item = Axis<'a>> + Clone,
+    [start, end]: [Interval; 2],
+    generation: Budget,
+    add_rows: impl FnMut(&mut ReachGrid, usize, [f64; 2]) -> std::result::Result<(), E>,
+) -> std::result::Result<Proposal, E> {
+    let (candidate, lp) = solve_with_rows(grid, axes, start, end, generation, add_rows)?;
     let endpoint_x = [[start.lo, start.hi], [end.lo, end.hi]];
     let rows = row_residuals(grid, &candidate, &lp).map_err(|_| Failure::Arithmetic)?;
     let endpoint = |i: usize, side: usize| {
         BandResidual::new(point(candidate.x[i]), endpoint_x[side]).map_err(|_| Failure::Arithmetic)
     };
     let endpoints = [endpoint(0, 0)?, endpoint(grid.len() - 1, 1)?];
-    let report =
-        certificate::verify_nodal(&candidate.problem(grid, joints, endpoint_x), verification);
-    if report.solver_residuals.is_none() {
-        return Err(Failure::Arithmetic);
-    }
-    Ok(CheckedCandidate {
-        grid,
-        joints,
-        endpoint_x,
+    Ok(Proposal {
         candidate,
-        report,
         rows,
         endpoints,
     })
+}
+
+fn needs_stop(path: &CubicPath, s: f64) -> Result<bool> {
+    let spans = path.spans();
+    let i = spans.partition_point(|p| p.bounds()[1] <= s);
+    if i == 0
+        || spans[i].bounds()[0] != s
+        || spans[i - 1].join_after().is_some_and(|j| j.continuous(1))
+    {
+        return Ok(false);
+    }
+    for axis in 0..path.axes() {
+        let tangent = |index: usize| {
+            spans[index]
+                .point(axis, s)
+                .map(|p| p[1])
+                .map_err(|_| Failure::Arithmetic)
+        };
+        let [a, b] = tangent(i - 1)?;
+        let [c, d] = tangent(i)?;
+        if b < c || d < a {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn cubic_with_rows<E: From<Failure>>(
+    grid: &[f64],
+    path: &CubicPath,
+    limits: &[Vec<Limits>],
+    endpoints: [Interval; 2],
+    generation: Budget,
+    mut add_rows: impl FnMut(&mut ReachGrid, usize, [f64; 2]) -> std::result::Result<(), E>,
+) -> std::result::Result<Proposal, E> {
+    if limits.len() != path.axes() {
+        return Err(Failure::InvalidInput.into());
+    }
+    let axes = limits
+        .iter()
+        .enumerate()
+        .map(|(axis, bands)| Axis::Cubic(path, axis, bands));
+    propose(grid, axes, endpoints, generation, |lp, stage, closed| {
+        if closed[0] == grid[stage] && needs_stop(path, closed[0])? {
+            lp.add(stage, 0., 1., 0., 0.)
+                .map_err(|_| Failure::Arithmetic)?;
+        }
+        add_rows(lp, stage, closed)
+    })
+}
+
+impl Proposal {
+    pub fn candidate(&self) -> &Candidate {
+        &self.candidate
+    }
+    pub fn rows(&self) -> &[RowResidual] {
+        &self.rows
+    }
+    pub fn endpoints(&self) -> &[BandResidual; 2] {
+        &self.endpoints
+    }
+
+    pub(crate) fn residuals(
+        &self,
+        grid: &[f64],
+        duration: Enclosure,
+    ) -> std::result::Result<certificate::Residuals, Reason> {
+        let c = self.candidate();
+        let mut recurrence = Vec::with_capacity(c.solver_u.len());
+        for (i, w) in grid.windows(2).enumerate() {
+            let twice_h = point(w[1]).minus(point(w[0]))?.times(point(2.))?;
+            let delta = point(c.x[i + 1]).minus(point(c.x[i]))?;
+            recurrence.push(delta.minus(twice_h.times(point(c.solver_u[i]))?)?);
+        }
+        Ok(certificate::Residuals {
+            delta_x_minus_two_h_u: recurrence,
+            solver_minus_nodal_time: point(c.seconds).minus(duration)?,
+        })
+    }
 }

@@ -1,12 +1,14 @@
 use crate::{
     bernstein::{Bernstein, Error as PolynomialError},
+    cubic::CubicPath,
     grid::ReachGrid,
     reachability::{Interval, Reachability, Status},
 };
 
 mod checked;
 pub use crate::certificate::{Joint, Limits, Piece};
-pub use checked::{BandResidual, CheckedCandidate, RowResidual, generate_and_verify};
+pub use checked::{BandResidual, CheckedCandidate, Proposal, RowResidual, generate_and_verify};
+pub(crate) use checked::{cubic_with_rows, generate_with_rows};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -73,8 +75,51 @@ fn partition(spans: impl Iterator<Item = [f64; 2]>, start: f64, end: f64) -> Res
     Ok(())
 }
 
-fn mesh(nodes: &[f64], joints: &[Joint], cap: usize) -> Result<Vec<Cell>> {
-    if nodes.len() < 2 || joints.is_empty() || !nodes[0].is_finite() {
+#[derive(Clone, Copy)]
+enum Axis<'a> {
+    Power(&'a Joint),
+    Cubic(&'a CubicPath, usize, &'a [Limits]),
+}
+
+impl<'a> From<&'a Joint> for Axis<'a> {
+    fn from(joint: &'a Joint) -> Self {
+        Self::Power(joint)
+    }
+}
+
+impl<'a> Axis<'a> {
+    fn limits(self) -> &'a [Limits] {
+        match self {
+            Self::Power(j) => &j.limits,
+            Self::Cubic(_, _, limits) => limits,
+        }
+    }
+
+    fn jets(self, span: [f64; 2]) -> Result<[Bernstein; 3]> {
+        match self {
+            Self::Power(j) => {
+                let p = &j.pieces[j.pieces.partition_point(|p| p.span[1] <= span[0])];
+                let jet = |order| {
+                    Bernstein::from_power(&p.coefficients, p.origin, p.span, order)?.restrict(span)
+                };
+                Ok([jet(0)?, jet(1)?, jet(2)?])
+            }
+            Self::Cubic(path, axis, _) => path
+                .span_for(span)
+                .and_then(|piece| piece.restrict(axis, span))
+                .map(|jets| jets.rows)
+                .map_err(|_| Failure::Arithmetic),
+        }
+    }
+}
+
+fn mesh<'a>(
+    nodes: &[f64],
+    joints: impl IntoIterator<Item = impl Into<Axis<'a>>>,
+    cap: usize,
+) -> Result<Vec<Cell>> {
+    let mut axes = joints.into_iter().map(Into::into).peekable();
+    if nodes.len() < 2 || axes.peek().is_none() || !nodes[0].is_finite() {
         return Err(Failure::InvalidInput);
     }
     let start = nodes[0];
@@ -91,22 +136,36 @@ fn mesh(nodes: &[f64], joints: &[Joint], cap: usize) -> Result<Vec<Cell>> {
     for &s in nodes {
         insert(s)?;
     }
-    for joint in joints {
-        partition(joint.pieces.iter().map(|p| p.span), start, end)?;
-        partition(joint.limits.iter().map(|p| p.span), start, end)?;
-        for p in &joint.pieces {
-            if p.coefficients.is_empty()
-                || !p.origin.is_finite()
-                || !p.coefficients.iter().all(|v| v.is_finite())
-            {
-                return Err(Failure::InvalidInput);
+    for axis in axes {
+        let limits = axis.limits();
+        partition(limits.iter().map(|p| p.span), start, end)?;
+        match axis {
+            Axis::Power(joint) => {
+                partition(joint.pieces.iter().map(|p| p.span), start, end)?;
+                for p in &joint.pieces {
+                    if p.coefficients.is_empty()
+                        || !p.origin.is_finite()
+                        || !p.coefficients.iter().all(|v| v.is_finite())
+                    {
+                        return Err(Failure::InvalidInput);
+                    }
+                    if p.coefficients.len() > 17 {
+                        return Err(Failure::UnsupportedDegree);
+                    }
+                    insert(p.span[0])?;
+                }
             }
-            if p.coefficients.len() > 17 {
-                return Err(Failure::UnsupportedDegree);
+            Axis::Cubic(path, 0, _) => {
+                if path.domain() != [start, end] {
+                    return Err(Failure::InvalidInput);
+                }
+                for piece in path.spans() {
+                    insert(piece.bounds()[0])?;
+                }
             }
-            insert(p.span[0])?;
+            Axis::Cubic(..) => {}
         }
-        for l in &joint.limits {
+        for l in limits {
             for [lo, hi] in [l.position, l.velocity, l.acceleration] {
                 if !lo.is_finite() || !hi.is_finite() || lo > hi {
                     return Err(Failure::InvalidInput);
@@ -204,23 +263,24 @@ fn constrain(
 }
 
 impl Cell {
-    fn add_rows(&self, grid: &mut ReachGrid, nodes: &[f64], joints: &[Joint]) -> Result<bool> {
+    fn add_rows<'a>(
+        &self,
+        grid: &mut ReachGrid,
+        nodes: &[f64],
+        axes: impl Iterator<Item = Axis<'a>>,
+    ) -> Result<bool> {
         let i = self.stage;
         let parent = [nodes[i], nodes[i + 1]];
         let offset = Bernstein::from_power(&[0., 2.], parent[0], parent, 0)?.restrict(self.span)?;
         let one = Bernstein::from_linear([1., 1.], self.span)?;
-        for joint in joints {
-            let p = &joint.pieces[joint.pieces.partition_point(|p| p.span[1] <= self.span[0])];
-            let l = &joint.limits[joint.limits.partition_point(|l| l.span[1] <= self.span[0])];
-            let jet = |order| {
-                Bernstein::from_power(&p.coefficients, p.origin, p.span, order)?.restrict(self.span)
-            };
-            let q = jet(0)?;
+        for axis in axes {
+            let limits = axis.limits();
+            let l = &limits[limits.partition_point(|l| l.span[1] <= self.span[0])];
+            let [q, mut d, dd] = axis.jets(self.span)?;
             let [qlo, qhi] = q.hull();
             if qlo < l.position[0] || qhi > l.position[1] {
                 return Ok(false);
             }
-            let mut d = jet(1)?;
             let [low, high] = d.hull();
             if low < 0. && high > 0. && l.velocity[0] != -l.velocity[1] {
                 let bounds: Vec<_> = d
@@ -243,7 +303,6 @@ impl Cell {
             )? {
                 return Ok(false);
             }
-            let dd = jet(2)?;
             if !constrain(
                 grid,
                 i,
@@ -319,22 +378,41 @@ fn solve(
     end: Interval,
     budget: Budget,
 ) -> Result<(Candidate, ReachGrid)> {
+    solve_with_rows(
+        nodes,
+        joints.iter().map(Axis::Power),
+        start,
+        end,
+        budget,
+        |_, _, _| Ok(()),
+    )
+}
+
+fn solve_with_rows<'a, E: From<Failure>>(
+    nodes: &[f64],
+    axes: impl Iterator<Item = Axis<'a>> + Clone,
+    start: Interval,
+    end: Interval,
+    budget: Budget,
+    mut add_rows: impl FnMut(&mut ReachGrid, usize, [f64; 2]) -> std::result::Result<(), E>,
+) -> std::result::Result<(Candidate, ReachGrid), E> {
     if !crate::certificate::supported_arithmetic() {
-        return Err(Failure::Arithmetic);
+        return Err(Failure::Arithmetic.into());
     }
     for bound in [start, end] {
         Interval::new(bound.lo, bound.hi).map_err(|_| Failure::InvalidInput)?;
     }
-    let mut cells = mesh(nodes, joints, budget.max_cells)?;
+    let mut cells = mesh(nodes, axes.clone(), budget.max_cells)?;
     let mut splits = 0;
     loop {
         let mut grid = ReachGrid::new(nodes).map_err(|_| Failure::Arithmetic)?;
         let mut obstruction = None;
         for (index, cell) in cells.iter().enumerate() {
-            if !cell.add_rows(&mut grid, nodes, joints)? {
+            if !cell.add_rows(&mut grid, nodes, axes.clone())? {
                 obstruction = Some(index);
                 break;
             }
+            add_rows(&mut grid, cell.stage, cell.span)?;
         }
         let (index, lp_status) = if let Some(index) = obstruction {
             (index, None)
@@ -349,7 +427,7 @@ fn solve(
                     || !(end.lo..=end.hi).contains(&r.x[nodes.len() - 1])
                     || !r.seconds.is_some_and(|t| t.is_finite() && t > 0.)
                 {
-                    return Err(Failure::Arithmetic);
+                    return Err(Failure::Arithmetic.into());
                 }
                 return Ok((diagnostics(&grid, r, cells.len(), splits)?, grid));
             }
@@ -388,12 +466,13 @@ fn solve(
                 stage,
                 splits,
                 lp_status,
-            });
+            }
+            .into());
         }
         let [a, b] = cell.span;
         let mid = a.midpoint(b);
         if !(a < mid && mid < b) {
-            return Err(Failure::NoProgress);
+            return Err(Failure::NoProgress.into());
         }
         let depth = cell.depth + 1;
         cells[index] = Cell {

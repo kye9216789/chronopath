@@ -18,6 +18,7 @@ mod bernstein;
 pub mod budget;
 pub mod certificate;
 pub mod cone;
+pub mod cubic;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod cuda_limits;
@@ -34,4 +35,5 @@ mod pentadiag;
 pub mod reachability;
 pub mod refine;
 pub mod smooth_v2;
+pub mod tray;
 pub mod validation;
