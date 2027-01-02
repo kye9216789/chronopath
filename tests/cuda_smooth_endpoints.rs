@@ -93,6 +93,26 @@ fn mixed_stages() {
     }
 }
 #[test]
+fn linear_opposition_by_span() {
+    let rows = [
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+        [1, 1, 0, 0],
+        [1, 1, 0, 0],
+        [2, 0, 0, 0],
+        [2, 0, 0, 0],
+    ];
+    let l = layout(&[1., 1., 1.], rows.len(), &rows);
+    for (lower, status) in [(-2., 0), (0., 3)] {
+        let mut p = vec![0.5, 0.5, 0.5, 0.5];
+        for (span, bound) in [-2., lower, -2.].into_iter().enumerate() {
+            let sign = if span == 1 { -1. } else { 1. };
+            p.extend([1., 0., bound, 2., sign, 0., bound, 2.]);
+        }
+        audit(&l, &p, status, status);
+    }
+}
+#[test]
 fn sizes_and_windows() {
     for n in [2, 3, 5, 17, 65] {
         let h: Vec<_> = (1..n).map(|i| 0.7 + 0.1 * (i % 7) as f64).collect();

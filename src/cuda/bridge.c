@@ -418,8 +418,10 @@ int cpc_smooth_launch(Engine *e, Handle stream, unsigned batch, int products, vo
     if (!stream || cuStreamGetCtx(stream, &ctx) || ctx != e->ctx || !enter(e)) return -1;
     int rc = 0;
     for (int i = 0; i < e->kernel_count && !rc; i++) {
-        if (i && (i == 4) != products) continue;
-        rc = cuLaunchKernel(e->functions[i], (batch + 63) / 64, 1, 1, 64, 1, 1, 0, stream, &args, NULL);
+        if (i && (i == 4) != (products & 1)) continue;
+        int spans = (products & 2) && (i == 2 || i == 4);
+        rc = cuLaunchKernel(e->functions[i], spans ? batch : (batch + 63) / 64, 1, 1,
+                            spans ? 128 : 64, 1, 1, 0, stream, &args, NULL);
     }
     cuCtxPopCurrent_v2(&popped);
     return rc;
