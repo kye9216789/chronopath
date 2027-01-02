@@ -7,6 +7,7 @@ from . import _native
 from .jerk import JerkConstraint as JerkConstraint, JerkResult as JerkResult, retime_jerk as retime_jerk
 from . import clock as clock
 from . import resident as resident
+from .refinement import refine_constraints as refine_constraints, RefinementResult as RefinementResult
 
 from .retime import RetimeResult as RetimeResult, RetimeStatus as RetimeStatus, retime as retime
 
