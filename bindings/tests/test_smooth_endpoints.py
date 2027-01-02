@@ -962,9 +962,14 @@ if "torch" in globals():
         result = resident.solve(spec, params)
         assert result.feasible.all()
         (actual,) = torch.autograd.grad(result.profile, values, tensor(cot))
-        np.testing.assert_allclose(
-            result.profile.detach().cpu(), expected, atol=1e-9, rtol=1e-9
-        )
+        profile = result.profile.detach().cpu().numpy()
+        np.testing.assert_allclose(profile, expected, atol=1e-9, rtol=1e-9)
+        x = profile[:, : stages + 1]
+        u = (stages / 2) * np.diff(x, axis=1)
+        speed = np.sqrt(x)
+        duration = (2 / stages / (speed[:, 1:] + speed[:, :-1])).sum(axis=1)
+        np.testing.assert_allclose(profile[:, stages + 1 : -1], u, atol=1e-12, rtol=1e-12)
+        np.testing.assert_allclose(profile[:, -1], duration, atol=1e-12, rtol=1e-12)
         np.testing.assert_allclose(actual.cpu(), grad, atol=1e-10, rtol=1e-9)
 
     def test_ordered_smooth_bad_neighbors():
